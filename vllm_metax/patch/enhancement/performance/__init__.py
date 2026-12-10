@@ -18,6 +18,7 @@ from . import gumbel_sample  # noqa: F401
 from . import pp_batch_balance  # noqa: F401
 
 from . import mrv2_hwq_balancing  # noqa: F401
+from . import mla_int8_masked_prefill  # noqa: F401
 
 from vllm_metax import envs as mx_envs
 

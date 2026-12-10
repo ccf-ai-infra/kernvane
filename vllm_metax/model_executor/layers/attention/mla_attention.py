@@ -981,6 +981,19 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 num_mqa_tokens = q.size(0)
                 num_mha_tokens = 0
 
+        if (
+            not use_mha
+            and quant_key is None
+            and q_dcp_replicated is None
+            and os.environ.get("KERNVANE_PREFILL_MASKED_INT8_BITMAP") == "1"
+        ):
+            from ._kernvane_prefill_int8_masked_serving import attempt
+
+            compact_out = attempt(self, q, kv_cache, attn_metadata)
+            if compact_out is not None:
+                output.copy_(compact_out)
+                return output_padded
+
         mha_use_quant_output = (
             quant_key is not None
             and self.prefill_backend is not None
@@ -1765,7 +1778,7 @@ def _use_masked_mha(
         and current_platform.is_maca()
         and (qk_head_dim, v_head_dim) == (256, 256)
         and backend_name == "FLASHMLA_SPARSE"
-        and tensor_parallel_size == 4
+        and tensor_parallel_size in (4, 8)
     ):
         if not has_context:
             return seq_len <= 48 * 1024
