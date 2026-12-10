@@ -38,6 +38,14 @@ The target top-k width contract remains `round_up(index_topk + index_kpool -
   4096, 64 Q/KV heads, QK/V dimensions 256, 288 routed experts, eight active
   experts, one shared expert, `index_topk=2048`, and `index_kpool=4`.
 - Runtime activation/weight quantization is compressed-tensors W8A8.
+- Fused MLA Q/KV-A resolves quantization rules on both checkpoint shards.
+  The registered MetaX MTP model aliases exact rules for its own layers from
+  the checkpoint or target model namespace to the draft namespace. It does
+  not mutate the target model's quantization configuration.
+- Declare backbone and draft-head pre-normalization rotations through the
+  checkpoint's text configuration. Both use the existing online rotation
+  module and load their own `hk` and `sign` weights through the normal loader.
+  Checkpoints without a rotation declaration retain the existing path.
 - Preserve fused routing, shared experts, KDA convolution/state mappings,
   multimodal projection, checkpoint names, and post-load repacking.
 - C500 executes BF16/INT8. FP8/FP4 branches are source-reviewed but unverified.

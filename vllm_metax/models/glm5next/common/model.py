@@ -100,6 +100,11 @@ from vllm_metax.models.glm5next.common.multimodal import (
     Glm5NextProcessingInfo,
     Glm5NextVisionTransformer,
 )
+from vllm_metax.model_executor.layers.online_rotation import (
+    build_rotation,
+    get_online_rotation_module_config,
+)
+from vllm_metax.models.glm5next.common.quantization import MLA_PACKED_MODULES_MAPPING
 
 logger = init_logger(__name__)
 
@@ -813,10 +818,18 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             self.layers, Glm5NextMoE, "mlp"
         )
 
+        rotation_spec = get_online_rotation_module_config(
+            config, "model.language_model.prenorm_hadamard_rotation"
+        )
+        self.prenorm_hadamard_rotation = None
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            if rotation_spec is not None:
+                self.prenorm_hadamard_rotation = build_rotation(rotation_spec)
         else:
             self.norm = PPMissingLayer()
+            if rotation_spec is not None:
+                self.prenorm_hadamard_rotation = PPMissingLayer()
 
         self.is_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
@@ -911,6 +924,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if self.is_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
+        if self.prenorm_hadamard_rotation is not None:
+            hidden_states = self.prenorm_hadamard_rotation(hidden_states)
         hidden_states = self.norm(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
@@ -1224,6 +1239,7 @@ class Glm5NextForConditionalGeneration(
     # would otherwise route the module to ``global_quant_config`` and mismatch
     # at load for mixed-precision Quark checkpoints.
     packed_modules_mapping = {
+        **MLA_PACKED_MODULES_MAPPING,
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 

@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable
+from copy import copy
 
 import torch
 import torch.nn as nn
@@ -26,6 +27,11 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.models.deepseek_mtp import SharedHead
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2MixtureOfExperts
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm_metax.model_executor.layers.online_rotation import (
+    build_rotation,
+    get_online_rotation_module_config,
+)
+from vllm_metax.models.glm5next.common.quantization import get_mtp_quant_config
 from vllm_metax.models.glm5next.metax.ops.fused_eh_norm import fused_eh_norm
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -69,6 +75,13 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         # from the prefix (e.g. "...layers.32") so the decoder builds an MLA
         # (DSA) layer rather than KDA for the MTP path.
         layer_idx = int(prefix.rsplit(".", 1)[-1])
+        rotation_spec = get_online_rotation_module_config(
+            config,
+            f"model.language_model.layers.{layer_idx}.shared_head.prenorm_hadamard_rotation",
+        )
+        self.shared_head.prenorm_hadamard_rotation = (
+            build_rotation(rotation_spec) if rotation_spec is not None else None
+        )
         self.mtp_block = Glm5NextDecoderLayer(
             vllm_config=vllm_config,
             config=config,
@@ -103,7 +116,13 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         hidden_states, residual, _, _ = self.mtp_block(
             positions=positions, hidden_states=hidden_states, residual=None
         )
-        hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
+        rotation = self.shared_head.prenorm_hadamard_rotation
+        if rotation is not None:
+            if residual is not None:
+                hidden_states = hidden_states + residual
+            hidden_states = self.shared_head.norm(rotation(hidden_states))
+        else:
+            hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
         return hidden_states, hidden_states
 
 
@@ -208,9 +227,18 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.model_config.hf_text_config
-        self.quant_config = vllm_config.quant_config
+        model_prefix = maybe_prefix(prefix, "model")
+        self.quant_config = get_mtp_quant_config(
+            vllm_config.quant_config,
+            model_prefix,
+            self.config.num_hidden_layers,
+            self.config.num_nextn_predict_layers,
+        )
+        if self.quant_config is not vllm_config.quant_config:
+            vllm_config = copy(vllm_config)
+            vllm_config.quant_config = self.quant_config
         self.model = Glm5NextMultiTokenPredictor(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+            vllm_config=vllm_config, prefix=model_prefix
         )
         self.set_moe_parameters()
         self.is_fused_shared_expert_enabled = is_model_fused_shared_expert_compatible(
