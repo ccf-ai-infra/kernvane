@@ -8,6 +8,8 @@ against an unmodified baseline.
 It builds on the [MetaX plugin](https://github.com/MetaX-MACA/vLLM-metax); it is
 not an official MetaX release and not a fork of the vLLM core repository.
 
+[Performance Dashboard](https://ccf-ai-infra.github.io/kernvane/) | [Publication guide](docs/performance/README.md)
+
 ## Contents
 
 - `engine/` — vLLM `v0.33.0` source, pinned at `4ba787e`

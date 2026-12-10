@@ -1,0 +1,53 @@
+name: Public performance dashboard
+
+on:
+  pull_request:
+    paths:
+    - docs/performance/**
+    - .github/workflows/public-performance.yml
+  push:
+    branches: [main]
+    paths:
+    - docs/performance/**
+    - .github/workflows/public-performance.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        persist-credentials: false
+        sparse-checkout: docs/performance
+    - name: Test and build public bundle
+      run: |
+        node --test docs/performance/build.test.mjs
+        node docs/performance/build.mjs "${RUNNER_TEMP}/public-perf"
+    - name: Upload the allowlisted bundle
+      if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+      with:
+        path: ${{ runner.temp }}/public-perf
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+    - name: Publish to GitHub Pages
+      id: publish
+      uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

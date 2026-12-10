@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "bf16_rmsnorm": {
+    "build_seconds": {
+      "first": { "extension": 76.558, "standalone": 4.621 },
+      "incremental": { "extension": 74.140, "standalone": 4.470 }
+    },
+    "parity": {
+      "cases": 10,
+      "exact_reference": 7,
+      "exact_formula": 10,
+      "within_tolerance": 10,
+      "max_abs_difference": 0.001953125
+    },
+    "latency_us": [
+      { "rows": 1, "hidden": 4096, "reference": 4.942, "standalone": 6.295 },
+      { "rows": 3, "hidden": 4096, "reference": 4.919, "standalone": 6.291 },
+      { "rows": 16, "hidden": 4096, "reference": 5.004, "standalone": 6.329 },
+      { "rows": 32, "hidden": 4096, "reference": 5.050, "standalone": 6.404 },
+      { "rows": 4, "hidden": 8192, "reference": 5.850, "standalone": 8.280 }
+    ]
+  }
+}
