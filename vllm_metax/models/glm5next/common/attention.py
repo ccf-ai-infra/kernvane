@@ -40,10 +40,9 @@ from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
 from vllm_metax.models.glm5next.metax.kpool_int8 import (
     fwht128_quant_int8,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
-    CompressedTensorsConfig,
+from vllm_metax.models.glm5next.common.quantization import (
+    is_dynamic_channelwise_int8_w8a8,
 )
-from compressed_tensors.quantization import QuantizationStrategy, QuantizationType
 
 
 logger = init_logger(__name__)
@@ -452,39 +451,6 @@ class Indexer(nn.Module):
         )
 
 
-def _is_dynamic_channelwise_int8_w8a8(
-    quant_config: CompressedTensorsConfig | None,
-) -> bool:
-    """Return whether a compressed-tensors config is the GLM W8A8 format.
-
-    GLM-5.3-Flash W8A8 stores Linear weights as symmetric INT8 per channel and
-    quantizes activations dynamically per token. Do not enable this path for
-    GLM's FP8 checkpoint: upstream intentionally keeps its MLA projections in
-    BF16 and dequantizes those special FP8 tensors while loading.
-    """
-    if not isinstance(quant_config, CompressedTensorsConfig):
-        return False
-    scheme = quant_config.target_scheme_map.get("Linear")
-    if not isinstance(scheme, dict):
-        return False
-    weight = scheme.get("weights")
-    activation = scheme.get("input_activations")
-    return bool(
-        weight is not None
-        and activation is not None
-        and weight.type == QuantizationType.INT
-        and weight.num_bits == 8
-        and weight.strategy == QuantizationStrategy.CHANNEL
-        and weight.symmetric
-        and not weight.dynamic
-        and activation.type == QuantizationType.INT
-        and activation.num_bits == 8
-        and activation.strategy == QuantizationStrategy.TOKEN
-        and activation.symmetric
-        and activation.dynamic
-    )
-
-
 class Glm5NextMLAAttention(nn.Module):
     def __init__(
         self,
@@ -508,7 +474,7 @@ class Glm5NextMLAAttention(nn.Module):
         super().__init__()
 
         # -------------metax modification
-        if quant_config is None and _is_dynamic_channelwise_int8_w8a8(
+        if quant_config is None and is_dynamic_channelwise_int8_w8a8(
             vllm_config.quant_config
         ):
             quant_config = vllm_config.quant_config
