@@ -647,18 +647,49 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 intermediate_cache1.view(-1, N)
             )
         else:
-            self.activation(
-                activation, intermediate_cache2, intermediate_cache1.view(-1, N)
-            )
+            fused_int8_act = None
+            if (
+                activation == MoEActivation.SILU
+                and self.activation_config.clamp_limit is not None
+                and (
+                    self.quant_config.use_int8_w8a8
+                    or getattr(self.quant_config, "use_int4_w4a8", False)
+                )
+                and self.quant_dtype in (torch.int8, "int8")
+                and self.block_shape is None
+                and self.per_act_token_quant
+                and not self.quantization_emulation
+                and a2_scale is None
+                and lora_context is None
+                and intermediate_cache1.dtype == torch.bfloat16
+                and intermediate_cache1.is_cuda
+                and intermediate_cache1.is_contiguous()
+                and (N % 2 == 0)
+                and (N // 2) <= 4096
+            ):
+                from vllm_metax.ops import c550_decode_ops as _c550_ops
 
-            qintermediate_cache2, a2q_scale = moe_kernel_quantize_input(
-                intermediate_cache2,
-                a2_scale,
-                self.quant_dtype,
-                self.per_act_token_quant,
-                self.block_shape,
-                quantization_emulation=self.quantization_emulation,
-            )
+                if _c550_ops.is_c550_fast_decode_ops_enabled():
+                    fused_int8_act = _c550_ops.fused_silu_mul_clamp_int8_quant(
+                        intermediate_cache1.view(-1, N),
+                        float(self.activation_config.clamp_limit),
+                    )
+
+            if fused_int8_act is not None:
+                qintermediate_cache2, a2q_scale = fused_int8_act
+            else:
+                self.activation(
+                    activation, intermediate_cache2, intermediate_cache1.view(-1, N)
+                )
+
+                qintermediate_cache2, a2q_scale = moe_kernel_quantize_input(
+                    intermediate_cache2,
+                    a2_scale,
+                    self.quant_dtype,
+                    self.per_act_token_quant,
+                    self.block_shape,
+                    quantization_emulation=self.quantization_emulation,
+                )
 
         if staged_configs[1]["BLOCK_SIZE_M"] != staged_configs[0]["BLOCK_SIZE_M"]:
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
