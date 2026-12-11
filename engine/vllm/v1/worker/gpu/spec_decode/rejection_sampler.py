@@ -289,6 +289,15 @@ class RejectionSampler:
             fly_window_size=self.fly_window_size,
             fly_entropy_threshold=self.fly_entropy_threshold,
             fly_entropy_top_k=self.fly_entropy_top_k,
+            all_greedy=(
+                idx_mapping_np.size > 0
+                and bool(
+                    (
+                        self.sampler.sampling_states.temperature.np[idx_mapping_np]
+                        == 0.0
+                    ).all()
+                )
+            ),
             **self._watermarking_kwargs(
                 draft_sampled, expanded_idx_mapping, expanded_local_pos
             ),

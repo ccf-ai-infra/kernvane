@@ -214,3 +214,24 @@ def test_int8_kv_656_source_and_opt_in_contract() -> None:
     assert "concat_and_cache_mla_int8_656" in sparse
     assert "cp_gather_and_upconvert_int8_656_kv_cache" in sparse
     assert "floor_rows = (num_rows // 64) * 64" in sparse
+
+
+def test_general_gate_linear_mma_contract() -> None:
+    assert dop.MAX_GATE_LINEAR_M == 64
+
+    cu = (CSRC_DIR / "sage21_decode_ops.cu").read_text(encoding="utf-8")
+    assert "fused_gate_linear_fp32_mma_v3_kernel" in cu
+    assert "fused_gate_reduce_sk_kernel" in cu
+    assert "if (M >= 8 && (K % 256 == 0) && (K >= 2048))" in cu
+
+    patch_mod = (
+        REPO_ROOT / "vllm_metax/patch/enhancement/performance/gate_linear_mma.py"
+    ).read_text(encoding="utf-8")
+    assert "try_gate_linear_fp32" in patch_mod
+    assert "GateLinear.forward = _kernvane_gate_linear_forward" in patch_mod
+
+    perf_init = (
+        REPO_ROOT / "vllm_metax/patch/enhancement/performance/__init__.py"
+    ).read_text(encoding="utf-8")
+    assert "from . import gate_linear_mma" in perf_init
+

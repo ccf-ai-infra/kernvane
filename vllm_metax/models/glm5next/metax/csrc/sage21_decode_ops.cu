@@ -305,6 +305,161 @@ void launch_gate_linear(const __maca_bfloat16* xp, const __maca_bfloat16* wp,
   }
 }
 
+typedef short bfloat16x4_vec __attribute__((ext_vector_type(4)));
+typedef float float32x4 __attribute__((ext_vector_type(4)));
+
+// Deterministic BF16xBF16 -> FP32 Tensor Core Router GEMM (BM in {16, 32},
+// BK=256, SPLIT_K=8) for general MoE routers (M >= 8, K % 256 == 0, any N).
+// Coalesced 128-bit LDS staging, zero mcMemset, zero atomicAdd, FP32 accum.
+template <int BM, int SPLIT_K>
+__global__ void fused_gate_linear_fp32_mma_v3_kernel(
+    const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+    float* __restrict__ Partial, int M, int N, int K) {
+  constexpr int BK = 256;
+  constexpr int LDS_STRIDE = BK + 8;
+  constexpr int M_TILES = BM / 16;
+  const int n_base = blockIdx.x * 16;
+  const int m_base = blockIdx.y * BM;
+  const int sk = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 6;
+  const int lane = tid & 63;
+  const int grp = lane >> 4;
+  const int row = lane & 15;
+
+  const int ld_r = tid >> 4;
+  const int ld_c = (tid & 15) << 3;
+
+  const int total_kb = K / BK;
+  const int kb_begin = (total_kb * sk) / SPLIT_K;
+  const int kb_end = (total_kb * (sk + 1)) / SPLIT_K;
+
+  __shared__ uint16_t sW[16][LDS_STRIDE];
+  __shared__ uint16_t sX[BM][LDS_STRIDE];
+
+  float32x4 acc[M_TILES];
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    acc[mt] = {0.0f, 0.0f, 0.0f, 0.0f};
+  }
+
+  const bool w_row_valid = (n_base + ld_r < N);
+  const uint16_t* w_base_ptr =
+      W + (size_t)(w_row_valid ? (n_base + ld_r) : 0) * K + ld_c;
+  const int k_warp_off = wid * 64 + grp * 4;
+
+  for (int kb = kb_begin; kb < kb_end; ++kb) {
+    const int k_g = kb * BK;
+    if (w_row_valid) {
+      *reinterpret_cast<uint4*>(&sW[ld_r][ld_c]) =
+          *reinterpret_cast<const uint4*>(w_base_ptr + k_g);
+      *reinterpret_cast<uint4*>(&sW[ld_r][ld_c + 128]) =
+          *reinterpret_cast<const uint4*>(w_base_ptr + k_g + 128);
+    } else {
+      *reinterpret_cast<uint4*>(&sW[ld_r][ld_c]) = make_uint4(0, 0, 0, 0);
+      *reinterpret_cast<uint4*>(&sW[ld_r][ld_c + 128]) = make_uint4(0, 0, 0, 0);
+    }
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+      int mr = m_base + mt * 16 + ld_r;
+      if (mr < M) {
+        const uint16_t* xp = X + (size_t)mr * K + k_g + ld_c;
+        *reinterpret_cast<uint4*>(&sX[mt * 16 + ld_r][ld_c]) =
+            *reinterpret_cast<const uint4*>(xp);
+        *reinterpret_cast<uint4*>(&sX[mt * 16 + ld_r][ld_c + 128]) =
+            *reinterpret_cast<const uint4*>(xp + 128);
+      } else {
+        *reinterpret_cast<uint4*>(&sX[mt * 16 + ld_r][ld_c]) =
+            make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sX[mt * 16 + ld_r][ld_c + 128]) =
+            make_uint4(0, 0, 0, 0);
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      int koff = k_warp_off + ks * 16;
+      uint2 wa = *reinterpret_cast<const uint2*>(&sW[row][koff]);
+      bfloat16x4_vec a_vec = *reinterpret_cast<bfloat16x4_vec*>(&wa);
+#pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        uint2 xb = *reinterpret_cast<const uint2*>(&sX[mt * 16 + row][koff]);
+        bfloat16x4_vec b_vec = *reinterpret_cast<bfloat16x4_vec*>(&xb);
+        acc[mt] = __builtin_mxc_mma_16x16x16bf16(a_vec, b_vec, acc[mt]);
+      }
+    }
+    __syncthreads();
+  }
+
+  float* sRed = reinterpret_cast<float*>(sX);
+  const int col_off = grp * 4;
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    int r = mt * 16 + row;
+    *reinterpret_cast<float4*>(sRed + (wid * BM + r) * 16 + col_off) =
+        make_float4(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3]);
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+      int r = mt * 16 + row;
+      int m_idx = m_base + r;
+      if (m_idx < M) {
+        float4 v0 =
+            *reinterpret_cast<const float4*>(sRed + (0 * BM + r) * 16 + col_off);
+        float4 v1 =
+            *reinterpret_cast<const float4*>(sRed + (1 * BM + r) * 16 + col_off);
+        float4 v2 =
+            *reinterpret_cast<const float4*>(sRed + (2 * BM + r) * 16 + col_off);
+        float4 v3 =
+            *reinterpret_cast<const float4*>(sRed + (3 * BM + r) * 16 + col_off);
+        float4 res = make_float4(v0.x + v1.x + v2.x + v3.x,
+                                 v0.y + v1.y + v2.y + v3.y,
+                                 v0.z + v1.z + v2.z + v3.z,
+                                 v0.w + v1.w + v2.w + v3.w);
+        float* out_ptr =
+            Partial + (size_t)(sk * M + m_idx) * N + n_base + col_off;
+        if (n_base + col_off + 3 < N) {
+          *reinterpret_cast<float4*>(out_ptr) = res;
+        } else {
+          if (n_base + col_off + 0 < N) out_ptr[0] = res.x;
+          if (n_base + col_off + 1 < N) out_ptr[1] = res.y;
+          if (n_base + col_off + 2 < N) out_ptr[2] = res.z;
+        }
+      }
+    }
+  }
+}
+
+template <int SK>
+__global__ void fused_gate_reduce_sk_kernel(const float* __restrict__ partial,
+                                            float* __restrict__ out,
+                                            int total) {
+  int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  if (i + 3 < total) {
+    float4 s = *reinterpret_cast<const float4*>(partial + i);
+#pragma unroll
+    for (int k = 1; k < SK; ++k) {
+      float4 v = *reinterpret_cast<const float4*>(partial + (size_t)k * total + i);
+      s.x += v.x;
+      s.y += v.y;
+      s.z += v.z;
+      s.w += v.w;
+    }
+    *reinterpret_cast<float4*>(out + i) = s;
+  } else {
+    for (int j = i; j < total && j < i + 4; ++j) {
+      float s = partial[j];
+      for (int k = 1; k < SK; ++k) {
+        s += partial[(size_t)k * total + j];
+      }
+      out[j] = s;
+    }
+  }
+}
+
 }  // namespace
 
 torch::Tensor fused_gate_linear_fp32(torch::Tensor x, torch::Tensor weight,
@@ -326,6 +481,27 @@ torch::Tensor fused_gate_linear_fp32(torch::Tensor x, torch::Tensor weight,
   const auto* xp = reinterpret_cast<const __maca_bfloat16*>(x.data_ptr());
   const auto* wp = reinterpret_cast<const __maca_bfloat16*>(weight.data_ptr());
   auto* op = out.data_ptr<float>();
+
+  if (M >= 8 && (K % 256 == 0) && (K >= 2048)) {
+    constexpr int SK = 8;
+    auto partial = torch::empty({SK, M, N}, x.options().dtype(torch::kFloat32));
+    auto* pp = partial.data_ptr<float>();
+    const auto* xu = reinterpret_cast<const uint16_t*>(x.data_ptr());
+    const auto* wu = reinterpret_cast<const uint16_t*>(weight.data_ptr());
+    int n_tiles = (N + 15) / 16;
+    if (M <= 16) {
+      fused_gate_linear_fp32_mma_v3_kernel<16, SK>
+          <<<dim3(n_tiles, 1, SK), 256, 0, stream>>>(xu, wu, pp, M, N, K);
+    } else {
+      int m_tiles = (M + 31) / 32;
+      fused_gate_linear_fp32_mma_v3_kernel<32, SK>
+          <<<dim3(n_tiles, m_tiles, SK), 256, 0, stream>>>(xu, wu, pp, M, N, K);
+    }
+    int tot = M * N;
+    int rb = ((tot + 3) / 4 + 255) / 256;
+    fused_gate_reduce_sk_kernel<SK><<<rb, 256, 0, stream>>>(pp, op, tot);
+    return out;
+  }
 
   if (block_threads == 128) {
     launch_gate_linear<128>(xp, wp, op, M, N, K, stream);
