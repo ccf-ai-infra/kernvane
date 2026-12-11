@@ -45,12 +45,20 @@ class MooncakePDStoreTest(unittest.TestCase):
         store = local_dram_store(19551, 16)
         self.assertEqual(store["master_server_address"], "127.0.0.1:19551")
         self.assertEqual(store["global_segment_size"], "16GB")
+        self.assertEqual(store["local_buffer_size"], "8GB")
         self.assertEqual(store["protocol"], "tcp")
         self.assertFalse(store["enable_offload"])
+        rdma_store = local_dram_store(
+            19551, 64, local_buffer_size="4GB", protocol="rdma"
+        )
+        self.assertEqual(rdma_store["local_buffer_size"], "4GB")
+        self.assertEqual(rdma_store["protocol"], "rdma")
         with self.assertRaises(ValueError):
             local_dram_store(80, 16)
         with self.assertRaises(ValueError):
             local_dram_store(19551, 0)
+        with self.assertRaises(ValueError):
+            local_dram_store(19551, 16, protocol="invalid")
 
 
 if __name__ == "__main__":

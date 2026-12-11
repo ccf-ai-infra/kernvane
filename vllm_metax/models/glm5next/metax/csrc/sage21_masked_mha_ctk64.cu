@@ -59,34 +59,60 @@ struct SparseCTK64Variant : AttentionVariantBase {
 };
 
 template <typename KTraits, bool CAUSAL>
-__device__ __forceinline__ void logits_mask_ctk64_fast(
+__device__ __forceinline__ void load_mask_words(
     const SparseCTK64Variant<CAUSAL>& variant,
     const uint32_t qo_packed_idx_base, const uint32_t kv_idx_base,
-    const uint32_t qo_len, const uint32_t kv_len,
-    float (*s_frag)[KTraits::NUM_MMA_KV][4]) {
+    const uint32_t qo_len, uint32_t& w0, uint32_t& w1) {
   const uint32_t lane_idx = threadIdx.x;
   const uint32_t q_idx = qo_packed_idx_base + (lane_idx & 15);
-  const uint32_t grp4 = (lane_idx >> 4) * 4;
   const uint32_t w_base = kv_idx_base >> 5;
-  uint32_t w0 = 0u, w1 = 0u;
+  w0 = 0u;
+  w1 = 0u;
   if (q_idx < qo_len) {
     const uint32_t* row_m =
         variant.mask_ptr + (int64_t)q_idx * variant.num_words + w_base;
     w0 = row_m[0];
     if (w_base + 1 < variant.num_words) w1 = row_m[1];
   }
+}
 
+template <typename KTraits, bool CAUSAL>
+__device__ __forceinline__ void logits_mask_ctk64_fast(
+    const uint32_t qo_packed_idx_base, const uint32_t kv_idx_base,
+    const uint32_t qo_len, const uint32_t kv_len, const uint32_t w0,
+    const uint32_t w1, const bool full_kv, const bool below_diag,
+    float (*s_frag)[KTraits::NUM_MMA_KV][4]) {
+  const uint32_t lane_idx = threadIdx.x;
+  const uint32_t q_idx = qo_packed_idx_base + (lane_idx & 15);
+  const uint32_t grp4 = (lane_idx >> 4) * 4;
+
+  // Tiles strictly below the causal diagonal need no per-element causal check;
+  // full-KV tiles need no bounds check either. Both flags are warp-uniform.
+  if (full_kv && (below_diag || !CAUSAL)) {
 #pragma unroll
-  for (uint32_t mma_kv = 0; mma_kv < 4; ++mma_kv) {
-    const uint32_t w = (mma_kv < 2) ? w0 : w1;
-    const uint32_t bit_base = ((mma_kv & 1) * 16) + grp4;
-    const uint32_t kv_star = kv_idx_base + mma_kv * 16 + grp4;
+    for (uint32_t mma_kv = 0; mma_kv < 4; ++mma_kv) {
+      const uint32_t w = (mma_kv < 2) ? w0 : w1;
+      const uint32_t bit_base = ((mma_kv & 1) * 16) + grp4;
 #pragma unroll
-    for (uint32_t reg_id = 0; reg_id < 4; ++reg_id) {
-      const uint32_t kv_idx = kv_star + reg_id;
-      bool ok = (kv_idx < kv_len) && (((w >> (bit_base + reg_id)) & 1u) != 0u);
-      if constexpr (CAUSAL) ok = ok && (kv_idx <= q_idx);
-      s_frag[0][mma_kv][reg_id] = ok ? s_frag[0][mma_kv][reg_id] : -5e4f;
+      for (uint32_t reg_id = 0; reg_id < 4; ++reg_id) {
+        const bool ok = (((w >> (bit_base + reg_id)) & 1u) != 0u);
+        s_frag[0][mma_kv][reg_id] = ok ? s_frag[0][mma_kv][reg_id] : -5e4f;
+      }
+    }
+  } else {
+#pragma unroll
+    for (uint32_t mma_kv = 0; mma_kv < 4; ++mma_kv) {
+      const uint32_t w = (mma_kv < 2) ? w0 : w1;
+      const uint32_t bit_base = ((mma_kv & 1) * 16) + grp4;
+      const uint32_t kv_star = kv_idx_base + mma_kv * 16 + grp4;
+#pragma unroll
+      for (uint32_t reg_id = 0; reg_id < 4; ++reg_id) {
+        const uint32_t kv_idx = kv_star + reg_id;
+        bool ok =
+            (kv_idx < kv_len) && (((w >> (bit_base + reg_id)) & 1u) != 0u);
+        if constexpr (CAUSAL) ok = ok && (kv_idx <= q_idx);
+        s_frag[0][mma_kv][reg_id] = ok ? s_frag[0][mma_kv][reg_id] : -5e4f;
+      }
     }
   }
 }
@@ -346,6 +372,9 @@ __global__ __launch_bounds__(
 
     uint32_t cur_tile = (uint32_t)my_tiles[0];
     uint32_t cur_kv_base = cur_tile * CTA_TILE_KV;
+    uint32_t cur_w0 = 0u, cur_w1 = 0u;
+    load_mask_words<KTraits, CAUSAL>(variant, qo_packed_idx_base, cur_kv_base,
+                                     qo_len, cur_w0, cur_w1);
     DTypeKV* k_ptr_cur = k_ptr_base + (int64_t)cur_kv_base * params.k_stride_n;
     produce_k_r_64b<KTraits>(&k_ptr_cur, params.k_stride_n, cur_kv_base, kv_len,
                              k_frag);
@@ -374,17 +403,23 @@ __global__ __launch_bounds__(
       uint32_t next_tile =
           (iter + 1 < n_active) ? (uint32_t)my_tiles[iter + 1] : cur_tile;
       uint32_t next_kv_base = next_tile * CTA_TILE_KV;
+      uint32_t next_w0 = 0u, next_w1 = 0u;
       if (iter + 1 < n_active) {
         DTypeKV* k_ptr_next =
             k_ptr_base + (int64_t)next_kv_base * params.k_stride_n;
         produce_k_r_64b<KTraits>(&k_ptr_next, params.k_stride_n, next_kv_base,
                                  kv_len, k_frag);
+        load_mask_words<KTraits, CAUSAL>(variant, qo_packed_idx_base,
+                                         next_kv_base, qo_len, next_w0,
+                                         next_w1);
       }
 
       sync_threads();
 
       logits_mask_ctk64_fast<KTraits, CAUSAL>(
-          variant, qo_packed_idx_base, cur_kv_base, qo_len, kv_len, s_frag);
+          qo_packed_idx_base, cur_kv_base, qo_len, kv_len, cur_w0, cur_w1,
+          (cur_kv_base + CTA_TILE_KV <= kv_len),
+          (cur_kv_base + CTA_TILE_KV <= qo_packed_idx_base), s_frag);
       update_mdo_states_safe<KTraits>(variant, s_frag, o_frag, m, d);
 
       enable_igroup_config<0>();
@@ -392,6 +427,8 @@ __global__ __launch_bounds__(
 
       cur_tile = next_tile;
       cur_kv_base = next_kv_base;
+      cur_w0 = next_w0;
+      cur_w1 = next_w1;
     }
   }
 

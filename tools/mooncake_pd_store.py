@@ -32,19 +32,33 @@ def prefill_connector(point_to_point: dict[str, Any]) -> dict[str, Any]:
     return configuration
 
 
-def local_dram_store(master_port: int, per_worker_gb: int) -> dict[str, Any]:
-    """Return the embedded CPU-memory Store settings; SSD is not enabled."""
+def local_dram_store(
+    master_port: int,
+    per_worker_gb: int,
+    *,
+    local_buffer_size: str = "8GB",
+    protocol: str = "tcp",
+) -> dict[str, Any]:
+    """Return the embedded CPU-memory Store settings; SSD is not enabled.
+
+    ``local_buffer_size`` defaults to ``8GB`` so 512K-context sub-batch reads
+    do not hit Mooncake ``-707`` staging buffer overflows.
+    """
     if not 1024 <= master_port <= 65535:
         raise ValueError("Choose an unprivileged Store master port")
     if per_worker_gb < 1:
         raise ValueError("Store memory per worker must be positive")
+    if not local_buffer_size:
+        raise ValueError("local_buffer_size must be non-empty")
+    if protocol not in ("tcp", "rdma"):
+        raise ValueError("protocol must be 'tcp' or 'rdma'")
     return {
         "mode": "embedded",
         "metadata_server": "P2PHANDSHAKE",
         "master_server_address": f"127.0.0.1:{master_port}",
         "global_segment_size": f"{per_worker_gb}GB",
-        "local_buffer_size": "512MB",
-        "protocol": "tcp",
+        "local_buffer_size": local_buffer_size,
+        "protocol": protocol,
         "device_name": "",
         "enable_offload": False,
     }

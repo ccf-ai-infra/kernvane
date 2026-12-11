@@ -1464,7 +1464,7 @@ class FlashMLASparseImpl(
             and attn_metadata.prefill.chunked_context is None
             and not uses_host_cache
             and self.dcp_world_size == 1
-            and actual_num_heads == 16
+            and actual_num_heads in (8, 16)
             and q.shape[-1] == 512
             and q.shape[0] >= 64
         ):
@@ -1693,7 +1693,7 @@ class FlashMLASparseImpl(
                     and attn_metadata.prefill is not None
                     and attn_metadata.prefill.chunked_context is None
                     and self.dcp_world_size == 1
-                    and actual_num_heads == 16
+                    and actual_num_heads in (8, 16)
                     and q.shape[-1] == 512
                     and num_prefill_tokens >= 64
                 ):
