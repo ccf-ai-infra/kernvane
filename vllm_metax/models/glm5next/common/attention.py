@@ -307,6 +307,7 @@ class Indexer(nn.Module):
         self.quant_block_size = 128  # TODO: get from config
         self.topk_indices_buffer = topk_indices_buffer
         self._wp_fp32: torch.Tensor | None = None
+        self._wp_bf16: torch.Tensor | None = None
 
         # FP8/INT8 store 128 value bytes plus one FP32 scale per cache entry.
         # BF16 stores the 128-dimensional vector directly with no scale payload.
@@ -365,14 +366,31 @@ class Indexer(nn.Module):
         # rankings on long-context tasks. Cache it after weights are loaded.
         kw, _ = self.wk_weights_proj(hidden_states)
         k = kw[:, : self.head_dim]
-        if self._wp_fp32 is None:
-            self._wp_fp32 = (
-                self.wk_weights_proj.weight.data[self.head_dim :, :]
-                .t()
-                .contiguous()
-                .float()
-            )
-        weights = torch.mm(hidden_states.float(), self._wp_fp32)
+        weights: torch.Tensor | None = None
+        if (
+            hidden_states.dtype == torch.bfloat16
+            and self.wk_weights_proj.weight.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 1 <= hidden_states.shape[0] <= 64
+            and (hidden_states.shape[1] & 7) == 0
+        ):
+            from vllm_metax.ops import c550_decode_ops as _c550_ops
+
+            if _c550_ops.is_c550_fast_decode_ops_enabled():
+                if self._wp_bf16 is None:
+                    self._wp_bf16 = self.wk_weights_proj.weight.data[
+                        self.head_dim :, :
+                    ].contiguous()
+                weights = _c550_ops.fused_gate_linear_fp32(hidden_states, self._wp_bf16)
+        if weights is None:
+            if self._wp_fp32 is None:
+                self._wp_fp32 = (
+                    self.wk_weights_proj.weight.data[self.head_dim :, :]
+                    .t()
+                    .contiguous()
+                    .float()
+                )
+            weights = torch.mm(hidden_states.float(), self._wp_fp32)
 
         k = _fused_indexer_k_norm(
             k, self.k_norm.weight, self.k_norm.bias, self.head_dim, self.k_norm.eps
