@@ -83,7 +83,6 @@ def _insert_resampled_kernel(
     req_idx = tl.program_id(0)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     start_idx = tl.load(cu_num_logits_ptr + req_idx)
-    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
     resample_token_idx = start_idx + num_sampled
     # /-------------------- MetaX Modification --------------------\
     idx_in_range = tl.minimum(
@@ -97,9 +96,8 @@ def _insert_resampled_kernel(
     )
     temp = tl.load(temp_ptr + state_in_range).to(tl.float32)
     # \-------------------- MetaX Modification --------------------/
-    is_bonus = resample_token_idx == end_idx - 1
-    if temp == 0.0 and not is_bonus:
-        # Greedy + non-bonus token. The target argmax is already
+    if temp == 0.0:
+        # Greedy token (rejected or bonus). The target argmax is already
         # in the sampled tensor.
         return
     # Insert the resampled token.
@@ -172,6 +170,7 @@ def rejection_sample(
     fly_window_size: int = 0,
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
+    all_greedy: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     assert draft_logits is None or (
@@ -402,6 +401,14 @@ def rejection_sample(
         FLY_WINDOW_SIZE=fly_window_size,
         num_warps=1,
     )
+
+    if all_greedy:
+        # All requests in this batch are greedy (temp == 0.0): both rejected
+        # and bonus argmax tokens were already stored into sampled by
+        # _rejection_kernel, so skip launching _resample_kernel and
+        # _insert_resampled_kernel altogether.
+        num_sampled.add_(1)
+        return sampled, num_sampled
 
     # Resample the rejected/bonus tokens.
     # /-------------------- MetaX Modification --------------------\

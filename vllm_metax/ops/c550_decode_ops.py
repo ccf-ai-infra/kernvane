@@ -26,6 +26,7 @@ _EXT_TRIED: bool = False
 _TUNED_CFG: dict[str, int] | None = None
 
 MAX_DECODE_M = 32
+MAX_GATE_LINEAR_M = 64
 MAX_RMSNORM_H = 8192
 MAX_SILU_D = 8192
 
@@ -159,6 +160,43 @@ def try_silu_and_mul_bf16(gate_up: torch.Tensor) -> torch.Tensor | None:
     m, two_d = gate_up.shape
     bt = select_block_threads("silu_and_mul_bf16", f"M={m},D={two_d // 2}")
     return fn(gate_up, bt)
+
+
+def can_use_gate_linear_fp32(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype = torch.float32,
+    no_bias: bool = True,
+) -> bool:
+    return (
+        no_bias
+        and out_dtype == torch.float32
+        and x.is_cuda
+        and weight.is_cuda
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.ndim == 2
+        and weight.ndim == 2
+        and weight.is_contiguous()
+        and 1 <= x.shape[0] <= MAX_GATE_LINEAR_M
+        and x.shape[1] == weight.shape[1]
+        and (x.shape[1] & 7) == 0
+    )
+
+
+def try_gate_linear_fp32(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype = torch.float32,
+    no_bias: bool = True,
+    block_threads: int | None = None,
+) -> torch.Tensor | None:
+    """Run C550 BF16->FP32 router linear (GEMV / MMA Split-K) if eligible."""
+    if not is_c550_fast_decode_ops_enabled():
+        return None
+    if not can_use_gate_linear_fp32(x, weight, out_dtype=out_dtype, no_bias=no_bias):
+        return None
+    return fused_gate_linear_fp32(x, weight, block_threads=block_threads)
 
 
 def fused_gate_linear_fp32(

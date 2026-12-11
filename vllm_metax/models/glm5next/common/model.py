@@ -261,10 +261,11 @@ class Glm5NextMLP(nn.Module):
 
 
 class _FastDecodeGateLinear(GateLinear):
-    """GateLinear subclass with opt-in C550 native BF16->FP32 GEMV for M <= 32."""
+    """GateLinear subclass with C550 BF16->FP32 GEMV / MMA fast path (M <= 64)."""
 
     def forward(self, x: torch.Tensor):
         from vllm_metax.models.glm5next.metax import sage21_decode_ops as dop
+        from vllm_metax.ops.c550_decode_ops import MAX_GATE_LINEAR_M
 
         if (
             dop.is_fast_decode_ops_enabled()
@@ -273,7 +274,7 @@ class _FastDecodeGateLinear(GateLinear):
             and self.out_dtype == torch.float32
             and x.dtype == torch.bfloat16
             and x.ndim == 2
-            and 1 <= x.shape[0] <= 32
+            and 1 <= x.shape[0] <= MAX_GATE_LINEAR_M
             and (x.shape[1] & 7) == 0
         ):
             out = dop.fused_gate_linear_fp32(x, self.weight)
