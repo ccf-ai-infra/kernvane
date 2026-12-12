@@ -141,7 +141,10 @@ def mhc_fused_post_pre_splits(hidden_size: int, hc_mult: int) -> tuple[int, ...]
         mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
         for num_tokens in range(1, _FUSED_POST_PRE_MAX_TOKENS + 1)
     )
-    return tuple(sorted({config[1] for config in configs if config is not None}))
+    splits = {config[1] for config in configs if config is not None}
+    if hidden_size == 4096 and hc_mult == 4:
+        splits.add(64)
+    return tuple(sorted(splits))
 
 
 pass_configs: dict[tilelang.PassConfigKey, Any] = {
