@@ -84,6 +84,18 @@ collective kernel, validate strictly in four stages:
 
 - **Pre-flight check**: Run `mx-smi` before multi-GPU runs to confirm all
   target GPUs are `Available` with no stray worker processes.
+- **Wave-wide fence before cross-GPU signal**: Every wave that writes to a P2P
+  staging buffer must execute `__threadfence_system()` prior to `__syncthreads()`
+  and signaling peers. Calling `__threadfence_system()` only on `threadIdx.x == 0`
+  leaves other waves' stores unflushed on Wave64 architectures.
+- **Strict two-phase IPC teardown**: Never call `cudaFree()` on an IPC-exported
+  buffer while any peer rank still holds an open mapping or in-flight stream
+  work. Always tear down in strict order:
+  `cudaDeviceSynchronize()` -> `dist.barrier()` -> `cudaIpcCloseMemHandle()` on
+  all peer pointers -> `dist.barrier()` -> `cudaFree()` on local buffers ->
+  `dist.destroy_process_group()`. Premature `cudaFree()` on fine-grained IPC
+  buffers can trigger a cross-GPU page fault that leaves the device queue
+  unrecoverable (`Not Available`) until a host reset.
 - **Clean distributed shutdown**: Call `dist.barrier()` before
   `dist.destroy_process_group()` in multi-process benchmarks so ranks do not
   tear down asynchronously and stall collective cleanup.
