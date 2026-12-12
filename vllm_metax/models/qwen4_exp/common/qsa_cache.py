@@ -725,13 +725,21 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         )
 
 
-# NOTE(metax): QSA side caches retain the MACA BF16 storage contract.
 class QSAStateBackend(AttentionBackend):
-    """Key-only dummy backend for out-of-band BF16 QSA side-cache operations."""
+    """Key-only dummy backend for out-of-band BF16/FP8 QSA side-cache operations."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
-    # NOTE(metax): QSA side caches retain the MACA BF16 storage contract.
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16"]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [
+        torch.bfloat16,
+        torch.uint8,
+        torch.float8_e4m3fn,
+    ]
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
+        "auto",
+        "bfloat16",
+        "fp8",
+        "fp8_e4m3",
+        "nvfp4",
+    ]
 
     @staticmethod
     def get_name() -> str:
@@ -793,8 +801,11 @@ class _QSAStateCache(nn.Module, AttentionLayerBase):
         """Adapt the unified [B, H, N, C] view to QSA's [B, N, H, C]."""
         if kv_cache.ndim != 4 or kv_cache.shape[1] != 1:
             raise ValueError("QSA state cache must be [blocks, 1, states, width]")
-        if kv_cache.dtype != torch.bfloat16 or kv_cache.shape[3] != self.head_size:
-            raise ValueError("QSA state cache does not match its packed BF16 spec")
+        if kv_cache.dtype != self.dtype or kv_cache.shape[3] != self.head_size:
+            raise ValueError(
+                f"QSA state cache dtype/width {kv_cache.dtype}/{kv_cache.shape[3]} "
+                f"does not match its spec {self.dtype}/{self.head_size}"
+            )
         super().bind_kv_cache(kv_cache.transpose(1, 2))
 
     def get_attn_backend(self) -> type[AttentionBackend]:
@@ -855,7 +866,7 @@ class QSAKeyStateCache(_QSAStateCache):
 
 # NOTE(metax): Preserve aggregate BLNHC page alignment for MACA sparse QSA.
 class QSACompressedKeyCache(_QSAStateCache):
-    """Normalized, group-first-RoPE BF16 key at one row per complete group."""
+    """Normalized, group-first-RoPE BF16 or FP8 key at one row per complete group."""
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config
@@ -867,7 +878,7 @@ class QSACompressedKeyCache(_QSAStateCache):
             self.cache_config.block_size
             // self.compress_ratio
             * self.head_size
-            * 2  # QSA state caches are BF16-only.
+            * self.dtype.itemsize
         )
         return MLAAttentionSpec(
             block_size=self.cache_config.block_size,

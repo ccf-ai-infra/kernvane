@@ -14,6 +14,11 @@ if TYPE_CHECKING:
     CMAKE_BUILD_TYPE: str | None
     VERBOSE: bool = False
     USE_PRECOMPILED_KERNEL: bool = True
+    VLLM_METAX_QSA_FUSED_QK_NORM: bool = True
+    VLLM_METAX_QSA_FUSED_PREPARE: bool = True
+    VLLM_METAX_QSA_HIST_TOPK: bool = True
+    VLLM_METAX_QSA_INDEXER_FP8: str | None
+    VLLM_METAX_QSA_NVFP4_FAST3OP: bool = True
     VLLM_METAX_OPTIMIZED_DP_ALL2ALL: bool = True
     VLLM_METAX_ENABLE_GEMMA_RMSNORM_WAVE64: bool = False
     MACA_VLLM_ENABLE_MCTLASS_FUSED_MOE: bool = True
@@ -63,6 +68,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.environ.get("USE_PRECOMPILED_KERNEL", "1"))
     ),
     # ================== Runtime Env Vars ==================
+    # Enable fused QSA QK-norm + RoPE + output-gate kernel.
+    "VLLM_METAX_QSA_FUSED_QK_NORM": lambda: (
+        os.environ.get("VLLM_METAX_QSA_FUSED_QK_NORM", "1") != "0"
+    ),
+    # Enable fused single-launch QSA prepare (indexer + QK-norm/RoPE + KV write).
+    "VLLM_METAX_QSA_FUSED_PREPARE": lambda: (
+        os.environ.get("VLLM_METAX_QSA_FUSED_PREPARE", "1") != "0"
+    ),
+    # Enable Wave64-safe 2-pass histogram TopK kernel for QSA indexer.
+    "VLLM_METAX_QSA_HIST_TOPK": lambda: (
+        os.environ.get("VLLM_METAX_QSA_HIST_TOPK", "1") != "0"
+    ),
+    # Override scale-free FP8 E4M3 storage for QSA indexer KV cache ("0"/"1").
+    "VLLM_METAX_QSA_INDEXER_FP8": lambda: os.environ.get(
+        "VLLM_METAX_QSA_INDEXER_FP8", None
+    ),
+    # Enable 3-op register unpack path for NVFP4 QSA KV attention kernels.
+    "VLLM_METAX_QSA_NVFP4_FAST3OP": lambda: (
+        os.environ.get("VLLM_METAX_QSA_NVFP4_FAST3OP", "1") != "0"
+    ),
     # Opt in to the exact eager Wave64 Gemma RMSNorm kernel.
     "VLLM_METAX_ENABLE_GEMMA_RMSNORM_WAVE64": lambda: (
         os.getenv("VLLM_METAX_ENABLE_GEMMA_RMSNORM_WAVE64", "0") == "1"

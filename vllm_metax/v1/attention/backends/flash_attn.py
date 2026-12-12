@@ -547,7 +547,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # NOTE(metax): still we don't support aot on FA3
         self.aot_schedule = False
 
-        if not is_fa_kernel_block_size_supported(self.block_size):
+        if "QSA" not in type(self).__name__ and not is_fa_kernel_block_size_supported(
+            self.block_size
+        ):
             raise ValueError(
                 f"Unsupported FlashAttention kernel block size {self.block_size}; "
                 f"expected a power of two of at least {FA_KERNEL_BLOCK_SIZES[0]}"
