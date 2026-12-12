@@ -34,6 +34,8 @@ MAX_FAST_MOE_ALIGN_EXPERTS = 512
 MAX_FAST_MOE_ALIGN_ELEMS = 1024
 MAX_FAST_MOE_ALIGN_BLOCK_SIZE = 64
 MAX_FAST_MHC_DECODE_M = 64
+MAX_SKINNY_GEMM_M = 4
+MAX_SKINNY_GEMM_N = 2048
 
 
 def _env_flag_enabled(name: str, default: str = "1") -> bool:
@@ -64,6 +66,13 @@ def is_c550_fast_mhc_decode_enabled() -> bool:
     """Return True when native SK=64 MMA mHC decode kernel is enabled."""
     return is_c550_fast_decode_ops_enabled() and _env_flag_enabled(
         "KERNVANE_C550_FAST_MHC_DECODE", "1"
+    )
+
+
+def is_c550_skinny_gemm_enabled() -> bool:
+    """Return True when opt-in wave64 skinny BF16/W8A8 GEMV (M<=4) is enabled."""
+    return is_c550_fast_decode_ops_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_SKINNY_GEMM", "0"
     )
 
 
@@ -249,7 +258,7 @@ def fused_gate_linear_fp32(
 
 def fused_silu_mul_clamp_int8_quant(
     gate_up: torch.Tensor,
-    limit: float,
+    limit: float = 0.0,
     block_threads: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     ext = get_decode_ops_ext()
@@ -279,6 +288,199 @@ def fused_rmsnorm_int8_quant(
         else select_block_threads("rmsnorm_int8", f"M={x.shape[0]},H={x.shape[1]}")
     )
     return ext.fused_rmsnorm_int8_quant(x.contiguous(), weight, float(eps), bt)
+
+
+def can_use_fused_add_rmsnorm_int8_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+) -> bool:
+    return (
+        x.is_cuda
+        and residual.is_cuda
+        and weight.is_cuda
+        and x.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.ndim == 2
+        and residual.shape == x.shape
+        and weight.ndim == 1
+        and weight.shape[0] == x.shape[1]
+        and x.is_contiguous()
+        and residual.is_contiguous()
+        and weight.is_contiguous()
+        and x.shape[1] <= MAX_RMSNORM_H
+        and (x.shape[1] % 8 == 0)
+    )
+
+
+def fused_add_rmsnorm_int8_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """3-in-1 in-place residual add + RMSNorm + dynamic symmetric INT8 quant."""
+    ext = get_decode_ops_ext()
+    if ext is None:
+        return None
+    fn = getattr(ext, "fused_add_rmsnorm_int8_quant", None)
+    if fn is None:
+        return None
+    return fn(x.contiguous(), residual, weight.contiguous(), float(eps))
+
+
+def try_fused_add_rmsnorm_int8_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if not is_c550_fast_decode_ops_enabled():
+        return None
+    if not can_use_fused_add_rmsnorm_int8_quant(x, residual, weight):
+        return None
+    return fused_add_rmsnorm_int8_quant(x, residual, weight, eps)
+
+
+def can_use_skinny_bf16_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+) -> bool:
+    if (
+        not x.is_cuda
+        or not weight.is_cuda
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or x.ndim != 2
+        or weight.ndim != 2
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+    ):
+        return False
+    m, k = x.shape
+    n, wk = weight.shape
+    if (
+        m < 1
+        or m > MAX_SKINNY_GEMM_M
+        or k != wk
+        or (k % 8 != 0)
+        or n < 1
+        or n > MAX_SKINNY_GEMM_N
+    ):
+        return False
+    if bias is not None and (
+        not bias.is_cuda
+        or bias.dtype != torch.bfloat16
+        or bias.shape != (n,)
+        or not bias.is_contiguous()
+    ):
+        return False
+    return residual is None or (
+        residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and residual.shape == (m, n)
+        and residual.is_contiguous()
+    )
+
+
+def try_skinny_bf16_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Run wave64 skinny BF16 GEMV (+bias+residual) for M<=4, small N."""
+    if not is_c550_skinny_gemm_enabled():
+        return None
+    if not can_use_skinny_bf16_gemm(x, weight, bias=bias, residual=residual):
+        return None
+    ext = get_decode_ops_ext()
+    if ext is None:
+        return None
+    fn = getattr(ext, "skinny_bf16_gemm", None)
+    if fn is None:
+        return None
+    return fn(x, weight, bias, residual)
+
+
+def can_use_skinny_w8a8_gemm(
+    x_i8: torch.Tensor,
+    w_i8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+) -> bool:
+    if (
+        not x_i8.is_cuda
+        or not w_i8.is_cuda
+        or not x_scale.is_cuda
+        or not w_scale.is_cuda
+        or x_i8.dtype != torch.int8
+        or w_i8.dtype != torch.int8
+        or x_scale.dtype != torch.float32
+        or w_scale.dtype != torch.float32
+        or x_i8.ndim != 2
+        or w_i8.ndim != 2
+        or not x_i8.is_contiguous()
+        or not w_i8.is_contiguous()
+        or not x_scale.is_contiguous()
+        or not w_scale.is_contiguous()
+    ):
+        return False
+    m, k = x_i8.shape
+    n, wk = w_i8.shape
+    if (
+        m < 1
+        or m > MAX_SKINNY_GEMM_M
+        or k != wk
+        or (k % 16 != 0)
+        or n < 1
+        or n > MAX_SKINNY_GEMM_N
+        or x_scale.numel() != m
+        or w_scale.numel() != n
+    ):
+        return False
+    if bias is not None and (
+        not bias.is_cuda
+        or bias.dtype != torch.bfloat16
+        or bias.shape != (n,)
+        or not bias.is_contiguous()
+    ):
+        return False
+    return residual is None or (
+        residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and residual.shape == (m, n)
+        and residual.is_contiguous()
+    )
+
+
+def try_skinny_w8a8_gemm(
+    x_i8: torch.Tensor,
+    w_i8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Run wave64 skinny W8A8 INT8 GEMV (+bias+residual) for M<=4, small N."""
+    if not is_c550_skinny_gemm_enabled():
+        return None
+    if not can_use_skinny_w8a8_gemm(
+        x_i8, w_i8, x_scale, w_scale, bias=bias, residual=residual
+    ):
+        return None
+    ext = get_decode_ops_ext()
+    if ext is None:
+        return None
+    fn = getattr(ext, "skinny_w8a8_gemm", None)
+    if fn is None:
+        return None
+    return fn(x_i8, w_i8, x_scale, w_scale, bias, residual)
 
 
 def can_use_sparse_mla_int8_decode(
