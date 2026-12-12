@@ -222,19 +222,21 @@ class Glm5NextMLP(nn.Module):
 
         if (
             dop.is_fast_decode_ops_enabled()
-            and self.swiglu_limit is not None
             and gate_up.dtype == torch.bfloat16
             and gate_up.ndim == 2
-            and (gate_up.shape[1] // 2) <= 4096
+            and (((gate_up.shape[1] // 2) % 8 == 0) or (gate_up.shape[1] // 2) <= 4096)
         ):
             can_fuse = getattr(self, "_sage21_can_fuse_silu_int8", None)
             if can_fuse is None:
                 scheme = getattr(self.down_proj, "scheme", None)
                 kernel = getattr(scheme, "kernel", None)
-                can_fuse = (
+                act_ok = isinstance(self.act_fn, SiluAndMul) or (
                     isinstance(self.act_fn, SiluAndMulWithClamp)
                     and self.act_fn.alpha == 1.0
                     and self.act_fn.beta == 0.0
+                )
+                can_fuse = (
+                    act_ok
                     and self.down_proj.bias is None
                     and kernel is not None
                     and hasattr(kernel, "can_use_prequantized_symmetric_dynamic")
@@ -242,9 +244,12 @@ class Glm5NextMLP(nn.Module):
                 )
                 self._sage21_can_fuse_silu_int8 = can_fuse
             if can_fuse:
-                res = dop.fused_silu_mul_clamp_int8_quant(
-                    gate_up, self.act_fn.swiglu_limit
+                limit = (
+                    float(self.act_fn.swiglu_limit)
+                    if isinstance(self.act_fn, SiluAndMulWithClamp)
+                    else 0.0
                 )
+                res = dop.fused_silu_mul_clamp_int8_quant(gate_up, limit)
                 if res is not None:
                     q_act, s_act = res
                     out = self.down_proj.scheme.kernel.apply_prequantized_weights(
