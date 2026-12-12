@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
+import os
 from collections.abc import Iterable
 from itertools import islice
 
@@ -181,7 +182,7 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
 
 
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
-    """Qwen3Next MoE with Qwen4Exp HC validation."""
+    """Qwen3Next MoE with Qwen4Exp HC validation and lossless MetaX MoE fusions."""
 
     def __init__(
         self,
@@ -198,6 +199,212 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             self.experts.moe_config.skip_final_all_reduce = False
         config = vllm_config.model_config.hf_text_config
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+        self._use_merged_gate = False
+        self._gate_out_dtype: torch.dtype | None = None
+        self._fused_shared_w8a8_checked = False
+        self._can_fuse_shared_w8a8 = False
+        self._shared_down_kernel = None
+
+    def maybe_merge_gates_after_loading(self) -> None:
+        """Losslessly merge router gate + shared_expert_gate into one BF16 GEMM."""
+        if os.environ.get("VLLM_METAX_MERGE_MOE_GATE", "1") == "0":
+            return
+        if (
+            self.is_fused_shared_expert_enabled
+            or self.replicate_shared_expert
+            or self.is_sequence_parallel
+            or self.tp_size > 1
+            or self.ep_size > 1
+            or self.shared_expert is None
+            or getattr(self.experts, "routed_input_transform", None) is not None
+            or getattr(self.experts, "routed_output_transform", None) is not None
+            or getattr(self.experts, "routed_scaling_factor", 1.0) != 1.0
+        ):
+            return
+        if not self._use_merged_gate and (
+            getattr(self.experts, "gate", None) is None
+            or getattr(self.shared_expert, "expert_gate", None) is None
+        ):
+            return
+        moe_cfg = getattr(self.experts, "moe_config", None)
+        if moe_cfg is not None and (
+            getattr(moe_cfg, "dp_size", 1) > 1 or getattr(moe_cfg, "pcp_size", 1) > 1
+        ):
+            return
+        if (
+            getattr(self.gate, "bias", None) is not None
+            or getattr(self.shared_expert_gate, "bias", None) is not None
+        ):
+            return
+        gw = getattr(self.gate, "weight", None)
+        sw = getattr(self.shared_expert_gate, "weight", None)
+        if gw is None or sw is None:
+            return
+        gw_data = gw.data
+        sw_data = sw.data
+        if (
+            gw_data.ndim != 2
+            or sw_data.ndim != 2
+            or gw_data.dtype != sw_data.dtype
+            or gw_data.shape[1] != sw_data.shape[1]
+            or gw_data.shape[0] != self.n_routed_experts
+            or sw_data.shape[0] != 1
+        ):
+            return
+        if not (torch.isfinite(gw_data).all() and torch.isfinite(sw_data).all()):
+            return
+
+        self._gate_out_dtype = getattr(self.gate, "out_dtype", None)
+        total_out = gw_data.shape[0] + sw_data.shape[0]
+        pad = (-total_out) % 16
+        parts = [gw_data, sw_data]
+        if pad:
+            parts.append(
+                torch.zeros(
+                    (pad, gw_data.shape[1]),
+                    dtype=gw_data.dtype,
+                    device=gw_data.device,
+                )
+            )
+        merged = torch.cat(parts, dim=0).contiguous()
+        self.register_buffer("_merged_gate_w", merged, persistent=False)
+
+        if not self._use_merged_gate:
+            self.experts.gate = None
+            self.experts._shared_experts = None
+            self.experts._forward_entry = self.experts._select_forward()
+            self.shared_expert.expert_gate = None
+            self._use_merged_gate = True
+
+    def _check_fused_shared_w8a8(self) -> bool:
+        """Lazily check post-process_weights_after_loading W8A8 shared down_proj."""
+        if self._fused_shared_w8a8_checked:
+            return self._can_fuse_shared_w8a8
+        self._fused_shared_w8a8_checked = True
+        dp = getattr(self.shared_expert, "down_proj", None)
+        if dp is None:
+            return False
+        scheme = getattr(dp, "scheme", None)
+        kernel = getattr(scheme, "kernel", None)
+        if (
+            getattr(dp, "weight", None) is not None
+            and dp.weight.dtype == torch.int8
+            and getattr(dp, "bias", None) is None
+            and getattr(dp, "input_size_per_partition", None) == 512
+            and getattr(dp, "output_size_per_partition", None) == 2048
+            and kernel is not None
+            and hasattr(kernel, "can_use_prequantized_symmetric_dynamic")
+            and hasattr(kernel, "apply_prequantized_weights")
+            and kernel.can_use_prequantized_symmetric_dynamic(dp)
+        ):
+            self._shared_down_kernel = kernel
+            self._can_fuse_shared_w8a8 = True
+        return self._can_fuse_shared_w8a8
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        already_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        if not self._use_merged_gate:
+            return super().forward(
+                hidden_states, already_sequence_parallel=already_sequence_parallel
+            )
+        orig_shape = hidden_states.shape
+        hidden_dim = hidden_states.shape[-1]
+        x = hidden_states.view(-1, hidden_dim)
+
+        merged = torch.nn.functional.linear(x, self._merged_gate_w)
+        router_slice = merged[:, : self.n_routed_experts]
+        if (
+            self._gate_out_dtype is not None
+            and router_slice.dtype != self._gate_out_dtype
+        ):
+            router_logits = router_slice.to(self._gate_out_dtype).contiguous()
+        else:
+            router_logits = router_slice.contiguous()
+        shared_gate = merged[:, self.n_routed_experts : self.n_routed_experts + 1]
+
+        use_fused_shared = os.environ.get("VLLM_METAX_FUSED_SHARED_EXPERT", "1") != "0"
+        if (
+            use_fused_shared
+            and x.is_cuda
+            and hidden_dim == 2048
+            and self._check_fused_shared_w8a8()
+        ):
+            from .ops.moe_fuse import silu_mul_int8_quant_512
+
+            gate_up, _ = self.shared_expert.gate_up_proj(x)
+            act_q, act_s = silu_mul_int8_quant_512(gate_up)
+            assert self._shared_down_kernel is not None
+            sh_out = self._shared_down_kernel.apply_prequantized_weights(
+                self.shared_expert.down_proj, act_q, act_s, x.dtype, None
+            )
+        else:
+            sh_out = self.shared_expert(x)
+
+        can_fuse_2048 = (
+            x.is_cuda
+            and hidden_dim == 2048
+            and x.dtype == torch.bfloat16
+            and sh_out.dtype == torch.bfloat16
+            and sh_out.shape == x.shape
+        )
+        use_fused_finalize = (
+            can_fuse_2048
+            and os.environ.get("VLLM_METAX_FUSED_MOE_FINALIZE", "1") != "0"
+            and not torch.compiler.is_compiling()
+        )
+        if use_fused_finalize:
+            from .ops.moe_fuse import (
+                clear_pending_moe_shared_add,
+                consume_pending_moe_shared_add_if_unused,
+                set_pending_moe_shared_add,
+                sigmoid_mul_add_2048,
+            )
+
+            set_pending_moe_shared_add(shared_gate, sh_out)
+            try:
+                final_hidden_states = self.experts(
+                    hidden_states=x, router_logits=router_logits
+                )
+            except BaseException:
+                clear_pending_moe_shared_add()
+                raise
+            if consume_pending_moe_shared_add_if_unused():
+                if use_fused_shared and final_hidden_states.dtype == torch.bfloat16:
+                    final_hidden_states = sigmoid_mul_add_2048(
+                        shared_gate, sh_out, final_hidden_states
+                    )
+                else:
+                    final_hidden_states = (
+                        final_hidden_states
+                        + torch.nn.functional.sigmoid(shared_gate) * sh_out
+                    )
+        else:
+            routed_out = self.experts(hidden_states=x, router_logits=router_logits)
+            if (
+                use_fused_shared
+                and can_fuse_2048
+                and routed_out.dtype == torch.bfloat16
+            ):
+                from .ops.moe_fuse import sigmoid_mul_add_2048
+
+                final_hidden_states = sigmoid_mul_add_2048(
+                    shared_gate, sh_out, routed_out
+                )
+            else:
+                final_hidden_states = (
+                    routed_out + torch.nn.functional.sigmoid(shared_gate) * sh_out
+                )
+        return final_hidden_states.view(orig_shape)
+
+
+def _maybe_merge_moe_gates(layers: Iterable[nn.Module]) -> None:
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        if isinstance(mlp, Qwen4ExpSparseMoeBlock):
+            mlp.maybe_merge_gates_after_loading()
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
@@ -926,7 +1133,10 @@ class Qwen4ExpForCausalLM(
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(weights, mapper=mapper)
+        loaded = loader.load_weights(weights, mapper=mapper)
+        if not getattr(self, "_defer_merge_gates", False):
+            _maybe_merge_moe_gates(self.model.layers)
+        return loaded
 
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
@@ -1035,6 +1245,9 @@ class Qwen4ExpForConditionalGeneration(
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
+            # Defer gate merging until Qwen4ExpForConditionalGeneration.load_weights
+            # finishes all shards (AutoWeightsLoader may invoke language_model per shard).
+            self.language_model._defer_merge_gates = True
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
@@ -1130,7 +1343,9 @@ class Qwen4ExpForConditionalGeneration(
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(weights, mapper=mapper)
+        loaded = loader.load_weights(weights, mapper=mapper)
+        _maybe_merge_moe_gates(self.language_model.model.layers)
+        return loaded
 
     @classmethod
     def get_mamba_state_dtype_from_config(
