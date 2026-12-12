@@ -150,6 +150,13 @@ def _make_draft_vllm_config(
                 "ignored_layers",
                 _remap_ignored_layers(ignored_layers, mtp_start_layer_idx),
             )
+        ignore = getattr(draft_quant_config, "ignore", None)
+        if ignore:
+            setattr(  # noqa: B010
+                draft_quant_config,
+                "ignore",
+                _remap_ignored_layers(ignore, mtp_start_layer_idx),
+            )
         exclude_modules = getattr(draft_quant_config, "exclude_modules", None)
         if exclude_modules:
             setattr(  # noqa: B010

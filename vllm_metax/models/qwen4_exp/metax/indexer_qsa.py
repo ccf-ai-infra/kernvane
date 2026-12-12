@@ -3,9 +3,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp weight-free QSA indexer."""
 
+import os
 from typing import TYPE_CHECKING, cast
 
 import torch
+
+_QSA_MTP_EXTRA_SLOTS = 24
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
@@ -15,6 +18,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
+from vllm.platforms import current_platform
 
 from vllm_metax.models.qwen4_exp.common.qsa_cache import (
     QSACompressedKeyCache,
@@ -22,7 +26,10 @@ from vllm_metax.models.qwen4_exp.common.qsa_cache import (
     QSAKeyStateCache,
     canonical_qsa_rope_positions,
 )
-from vllm_metax.models.qwen4_exp.metax.ops.qsa_prepare import qsa_prepare
+from vllm_metax.models.qwen4_exp.metax.ops.qsa_prepare import (
+    qsa_encode_fp8_e4m3_uint8,
+    qsa_prepare,
+)
 
 if TYPE_CHECKING:
     from vllm_metax.models.qwen4_exp.metax.qsa import Qwen4ExpQSAAttention
@@ -54,7 +61,7 @@ def apply_qsa_rope(
         )
         return tensor.reshape(shape)
 
-    rotated = rotary_emb.apply_rotary_emb.forward_cuda(
+    rotated = rotary_emb.apply_rotary_emb.forward_native(
         tensor[..., :rotary_dim],
         cos,
         sin,
@@ -129,6 +136,7 @@ class QSAIndexer(nn.Module):
         # MTP step 0 selects the target-aligned rows; later steps reuse them
         # while continuing to update the QSA side cache.
         self.skip_topk = False
+        self._last_shared_decode_query_len = 0
 
         self.index_qk_proj = ReplicatedLinear(
             int(config.hidden_size),
@@ -148,21 +156,52 @@ class QSAIndexer(nn.Module):
 
         cache_config = vllm_config.cache_config
         cache_prefix = f"{prefix}." if prefix else ""
-        # Plain e4m3 without scales: Q and the compressed K are RMSNormed
-        # before quantization, and the logits kernels dot fp8 x fp8 directly.
-        self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
-            "bf16"
+        # Scale-free IEEE E4M3FN indexer KV: Q and compressed K are RMSNormed
+        # before quantization (ReLU MQA scoring is scale-invariant).
+        # Controlled by VLLM_METAX_QSA_INDEXER_FP8:
+        #   - "1": force FP8 indexer KV
+        #   - "0": force BF16 indexer KV
+        #   - unset / "auto": default to FP8 when --kv-cache-dtype is fp8/fp8_e4m3/nvfp4,
+        #     else BF16 (still honoring explicit attention_config.indexer_kv_dtype).
+        env_indexer_fp8 = os.environ.get("VLLM_METAX_QSA_INDEXER_FP8")
+        kv_cache_is_low_prec = cache_config.cache_dtype in (
+            "fp8",
+            "fp8_e4m3",
+            "nvfp4",
         )
-        if self.indexer_kv_dtype == "fp8":
-            indexer_dtype = torch.float8_e4m3fn
+        if (
+            env_indexer_fp8 is not None
+            and env_indexer_fp8 != ""
+            and env_indexer_fp8.lower() != "auto"
+        ):
+            self.indexer_kv_dtype = "fp8" if env_indexer_fp8 != "0" else "bf16"
+        else:
+            default_indexer_dtype = "fp8" if kv_cache_is_low_prec else "bf16"
+            self.indexer_kv_dtype = (
+                vllm_config.attention_config.resolve_indexer_kv_dtype(
+                    default_indexer_dtype
+                )
+            )
+        if self.indexer_kv_dtype in ("fp8", "fp8_e4m3"):
+            if current_platform.has_device_capability(89):
+                indexer_cache_dtype = torch.float8_e4m3fn
+                indexer_query_dtype = torch.float8_e4m3fn
+            else:
+                # MetaX C550/C500 (sm < 8.9): store E4M3FN byte codes as uint8
+                # and score against FP16 Q via 5-op _e4m3_to_fp16_scaled256_u16 -> FP16 TC.
+                indexer_cache_dtype = torch.uint8
+                indexer_query_dtype = torch.float16
         elif self.indexer_kv_dtype == "bf16":
-            indexer_dtype = torch.bfloat16
+            indexer_cache_dtype = torch.bfloat16
+            indexer_query_dtype = torch.bfloat16
         else:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
                 "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
             )
-        self.indexer_dtype = indexer_dtype
+        self.indexer_cache_dtype = indexer_cache_dtype
+        self.indexer_query_dtype = indexer_query_dtype
+        self.indexer_dtype = indexer_cache_dtype
         self.raw_key_cache = QSAKeyStateCache(
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,
@@ -174,7 +213,7 @@ class QSAIndexer(nn.Module):
         )
         self.compressed_key_cache = QSACompressedKeyCache(
             head_size=self.index_head_dim,
-            dtype=indexer_dtype,
+            dtype=self.indexer_cache_dtype,
             compress_ratio=self.compress_ratio,
             prefix=f"{cache_prefix}compressed_key_cache",
             cache_config=cache_config,
@@ -183,8 +222,8 @@ class QSAIndexer(nn.Module):
 
     @property
     def output_width(self) -> int:
-        """Selection (index) columns per row."""
-        return self.token_topk + self.compress_ratio - 1
+        """Selection (index) columns per row, incl. +24 extra tail slots."""
+        return self.token_topk + self.compress_ratio - 1 + _QSA_MTP_EXTRA_SLOTS
 
     @property
     def packed_output_width(self) -> int:
@@ -255,6 +294,7 @@ class QSAIndexer(nn.Module):
         its Q and gate from ``qkv``, returned as the second element (None
         otherwise). ``qkv`` and ``slot_mapping`` are only read in that mode.
         """
+        self._last_shared_decode_query_len = 0
         metadata = self._metadata()
         if metadata is None:
             # Preserve step-0 indices when later MTP steps reuse the buffer.
@@ -278,11 +318,11 @@ class QSAIndexer(nn.Module):
             qsa_store_cache_rows,
         )
         from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import (
+            expand_qsa_anchor_shared_indices,
             expand_qsa_block_indices,
-        )
-        from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer_fallback import (
             qsa_select_paged_decode,
             qsa_select_paged_prefill,
+            use_qsa_index_share,
         )
 
         raw_metadata, compressed_metadata = metadata
@@ -308,10 +348,15 @@ class QSAIndexer(nn.Module):
                 num_tokens,
                 self.index_n_heads,
                 self.index_head_dim,
-                dtype=self.indexer_dtype,
+                dtype=self.indexer_query_dtype,
             )
+            # On MetaX C550/C500 (sm < 8.9), both fp8 and nvfp4 main KV caches
+            # remain torch.uint8 (nvfp4 has packed width 288 = 2 * (D//2 + D//16)).
             main_kv_cache = attn.kv_cache.transpose(1, 2)
-            if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+            if attn.kv_cache_dtype in (
+                "fp8",
+                "fp8_e4m3",
+            ) and current_platform.has_device_capability(89):
                 main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
             main_outputs = qsa_prepare(
                 projected_q,
@@ -357,7 +402,7 @@ class QSAIndexer(nn.Module):
                 self.q_layernorm.variance_epsilon,
             ).reshape_as(q)
             q = apply_qsa_rope(self.rotary_emb, positions, q)
-            q = q.to(self.indexer_dtype)
+            q = q.to(self.indexer_query_dtype)
 
             raw_key_cache = raw_key_state_cache.key_cache
             rope_position_cache = raw_key_state_cache.rope_position_cache
@@ -395,6 +440,10 @@ class QSAIndexer(nn.Module):
                 first_positions,
                 compressed_keys,
             )
+            if compressed_key_cache.dtype == torch.uint8:
+                compressed_keys = qsa_encode_fp8_e4m3_uint8(compressed_keys)
+            elif compressed_key_cache.dtype != compressed_keys.dtype:
+                compressed_keys = compressed_keys.to(compressed_key_cache.dtype)
             qsa_store_cache_rows(
                 compressed_key_cache,
                 compressed_metadata.slot_mapping,
@@ -430,54 +479,127 @@ class QSAIndexer(nn.Module):
         num_decode_tokens = compressed_metadata.num_decode_tokens
         decode_query_len = compressed_metadata.decode_query_len
         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
-        block_indices = torch.empty(
-            num_tokens,
-            self.token_topk // self.compress_ratio,
-            dtype=torch.int32,
-            device=q.device,
+        use_anchor_share = (
+            num_decode_tokens > 0 and decode_query_len >= 2 and use_qsa_index_share()
         )
 
-        # Decode requests occupy the leading rows and share one query length.
-        if num_decode_tokens:
+        if use_anchor_share:
             num_decodes = compressed_metadata.num_decodes
             if num_decodes * decode_query_len != num_decode_tokens:
                 raise ValueError("QSA decode rows must form a uniform request batch")
-            decode_slice = slice(0, num_decode_tokens)
+            anchor_block_indices = torch.empty(
+                num_decodes,
+                self.token_topk // self.compress_ratio,
+                dtype=torch.int32,
+                device=q.device,
+            )
+            q_anchor = q[:num_decode_tokens:decode_query_len].contiguous()
+            vis_anchor = visible_blocks[
+                :num_decode_tokens:decode_query_len
+            ].contiguous()
             qsa_select_paged_decode(
-                q[decode_slice],
+                q_anchor,
                 compressed_key_cache,
                 compressed_metadata.block_table[:num_decodes],
-                visible_blocks[decode_slice],
+                vis_anchor,
                 self.token_topk,
                 self.compress_ratio,
+                1,
+                anchor_block_indices,
+                max_seq_len=compressed_metadata.max_seq_len,
+            )
+            expand_qsa_anchor_shared_indices(
+                anchor_block_indices,
+                compressed_metadata.logical_positions[:num_decode_tokens],
+                visible_blocks[:num_decode_tokens],
+                self.compress_ratio,
+                self.token_topk,
                 decode_query_len,
-                block_indices[decode_slice],
+                out[:num_decode_tokens],
+            )
+            if num_decode_tokens == num_tokens:
+                self._last_shared_decode_query_len = decode_query_len
+            if num_decode_tokens < num_tokens:
+                self._last_shared_decode_query_len = 0
+                prefill_slice = slice(num_decode_tokens, num_tokens)
+                prefill_block_indices = torch.empty(
+                    num_tokens - num_decode_tokens,
+                    self.token_topk // self.compress_ratio,
+                    dtype=torch.int32,
+                    device=q.device,
+                )
+                qsa_select_paged_prefill(
+                    q[prefill_slice],
+                    compressed_key_cache,
+                    compressed_metadata.block_table[num_decodes:],
+                    compressed_metadata.query_start_loc[num_decodes:],
+                    visible_blocks[prefill_slice],
+                    self.token_topk,
+                    self.compress_ratio,
+                    compressed_metadata.max_query_len,
+                    prefill_block_indices,
+                    compressed_metadata.max_seq_len,
+                )
+                expand_qsa_block_indices(
+                    prefill_block_indices,
+                    compressed_metadata.logical_positions[prefill_slice],
+                    visible_blocks[prefill_slice],
+                    self.compress_ratio,
+                    self.token_topk,
+                    out[prefill_slice],
+                )
+        else:
+            block_indices = torch.empty(
+                num_tokens,
+                self.token_topk // self.compress_ratio,
+                dtype=torch.int32,
+                device=q.device,
             )
 
-        # Prefill requests follow the leading decode rows in the reordered batch.
-        if num_decode_tokens < num_tokens:
-            num_decodes = compressed_metadata.num_decodes
-            prefill_slice = slice(num_decode_tokens, num_tokens)
-            qsa_select_paged_prefill(
-                q[prefill_slice],
-                compressed_key_cache,
-                compressed_metadata.block_table[num_decodes:],
-                compressed_metadata.query_start_loc[num_decodes:],
-                visible_blocks[prefill_slice],
-                self.token_topk,
+            # Decode requests occupy the leading rows and share one query length.
+            if num_decode_tokens:
+                num_decodes = compressed_metadata.num_decodes
+                if num_decodes * decode_query_len != num_decode_tokens:
+                    raise ValueError(
+                        "QSA decode rows must form a uniform request batch"
+                    )
+                decode_slice = slice(0, num_decode_tokens)
+                qsa_select_paged_decode(
+                    q[decode_slice],
+                    compressed_key_cache,
+                    compressed_metadata.block_table[:num_decodes],
+                    visible_blocks[decode_slice],
+                    self.token_topk,
+                    self.compress_ratio,
+                    decode_query_len,
+                    block_indices[decode_slice],
+                    max_seq_len=compressed_metadata.max_seq_len,
+                )
+
+            # Prefill requests follow the leading decode rows in the reordered batch.
+            if num_decode_tokens < num_tokens:
+                num_decodes = compressed_metadata.num_decodes
+                prefill_slice = slice(num_decode_tokens, num_tokens)
+                qsa_select_paged_prefill(
+                    q[prefill_slice],
+                    compressed_key_cache,
+                    compressed_metadata.block_table[num_decodes:],
+                    compressed_metadata.query_start_loc[num_decodes:],
+                    visible_blocks[prefill_slice],
+                    self.token_topk,
+                    self.compress_ratio,
+                    compressed_metadata.max_query_len,
+                    block_indices[prefill_slice],
+                    compressed_metadata.max_seq_len,
+                )
+            expand_qsa_block_indices(
+                block_indices,
+                compressed_metadata.logical_positions[:num_tokens],
+                visible_blocks,
                 self.compress_ratio,
-                compressed_metadata.max_query_len,
-                block_indices[prefill_slice],
-                compressed_metadata.max_seq_len,
+                self.token_topk,
+                out,
             )
-        expand_qsa_block_indices(
-            block_indices,
-            compressed_metadata.logical_positions[:num_tokens],
-            visible_blocks,
-            self.compress_ratio,
-            self.token_topk,
-            out,
-        )
         return out, main_outputs
 
 

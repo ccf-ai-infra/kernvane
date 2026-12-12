@@ -6,6 +6,10 @@
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm_metax.models.qwen4_exp.metax.ops.qsa import (
+    _fp32_to_e4m3_uint8,
+    _quantize_nvfp4_row,
+)
 
 
 @triton.jit
@@ -83,9 +87,11 @@ def _norm_rope(
 
 @triton.jit
 def _to_dst_dtype(x, dst, scale):
-    """Round to BF16 like the unfused path, then scale for an FP8 destination."""
+    """Round to BF16 like the unfused path, then encode for FP8/uint8 dst."""
     out_ty = dst.dtype.element_ty
     x = x.to(tl.bfloat16)
+    if out_ty == tl.uint8:
+        return _fp32_to_e4m3_uint8(x.to(tl.float32) / scale)
     if out_ty == tl.float8e4nv:
         x = x.to(tl.float32) / scale
     return x.to(out_ty)
@@ -172,6 +178,7 @@ def _qsa_prepare_kernel(
     MAIN_HK: tl.constexpr,
     MAIN_D: tl.constexpr,
     MAIN_PAGE_SIZE: tl.constexpr,
+    MAIN_IS_NVFP4: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     num_index_work = num_k_work + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
@@ -226,9 +233,46 @@ def _qsa_prepare_kernel(
                     + (slot % MAIN_PAGE_SIZE) * main_cache_stride_token
                     + kv_head * main_cache_stride_head
                 )
-                _store_rotated(dst, y, o1, o2, main_k_scale)
                 v = tl.load(src + MAIN_HK * MAIN_D + dims)
-                tl.store(dst + MAIN_D + dims, _to_dst_dtype(v, dst, main_v_scale))
+                if MAIN_IS_NVFP4:
+                    NVFP4_PACKED_D: tl.constexpr = MAIN_D // 2
+                    NVFP4_SCALES_D: tl.constexpr = MAIN_D // 16
+                    NVFP4_HALF_STRIDE: tl.constexpr = NVFP4_PACKED_D + NVFP4_SCALES_D
+                    p_dims = tl.arange(0, NVFP4_PACKED_D)
+                    s_dims = tl.arange(0, NVFP4_SCALES_D)
+                    r_p_dims = tl.arange(0, HALF // 2)
+                    r_s_dims = tl.arange(0, HALF // 16)
+                    # Unrotated K tail dims [2*HALF : MAIN_D] (blocks 4..15 for D=256).
+                    k_tail_p, k_tail_s = _quantize_nvfp4_row(
+                        y.to(tl.bfloat16).to(tl.float32), main_k_scale, MAIN_D
+                    )
+                    tl.store(dst + p_dims, k_tail_p, mask=p_dims >= HALF)
+                    tl.store(
+                        dst + NVFP4_PACKED_D + s_dims,
+                        k_tail_s,
+                        mask=s_dims >= (2 * HALF) // 16,
+                    )
+                    # Rotated K halves o1 [0 : HALF] and o2 [HALF : 2*HALF].
+                    o1_p, o1_s = _quantize_nvfp4_row(
+                        o1.to(tl.bfloat16).to(tl.float32), main_k_scale, HALF
+                    )
+                    tl.store(dst + r_p_dims, o1_p)
+                    tl.store(dst + NVFP4_PACKED_D + r_s_dims, o1_s)
+                    o2_p, o2_s = _quantize_nvfp4_row(
+                        o2.to(tl.bfloat16).to(tl.float32), main_k_scale, HALF
+                    )
+                    tl.store(dst + (HALF // 2) + r_p_dims, o2_p)
+                    tl.store(dst + NVFP4_PACKED_D + (HALF // 16) + r_s_dims, o2_s)
+                    # Packed V [NVFP4_HALF_STRIDE : 2*NVFP4_HALF_STRIDE].
+                    v_p, v_s = _quantize_nvfp4_row(
+                        v.to(tl.bfloat16).to(tl.float32), main_v_scale, MAIN_D
+                    )
+                    v_dst = dst + NVFP4_HALF_STRIDE
+                    tl.store(v_dst + p_dims, v_p)
+                    tl.store(v_dst + NVFP4_PACKED_D + s_dims, v_s)
+                else:
+                    _store_rotated(dst, y, o1, o2, main_k_scale)
+                    tl.store(dst + MAIN_D + dims, _to_dst_dtype(v, dst, main_v_scale))
         else:
             out = (token * MAIN_HQ + head) * MAIN_D
             _store_rotated(main_q_out_ptr + out, y, o1, o2, None)
@@ -285,12 +329,17 @@ def _qsa_prepare_kernel(
             MROPE_H,
             MROPE_W,
         )
+        q_out_ty = q_out_ptr.dtype.element_ty
+        if q_out_ty == tl.uint8:
+            y_out = _fp32_to_e4m3_uint8(y.to(tl.float32))
+        else:
+            y_out = y.to(q_out_ty)
         tl.store(
             q_out_ptr
             + tokens[:, None, None] * q_out_stride_token
             + heads[None, :, None] * q_out_stride_head
             + dims[None, None, :],
-            y,
+            y_out,
             mask=mask,
         )
 
@@ -436,12 +485,18 @@ def _qsa_prepare_kernel(
             )
             compressed_block = (compressed_slot // COMP_PAGE_SIZE).to(tl.int64)
             compressed_row = compressed_slot % COMP_PAGE_SIZE
+            k_out_ty = compressed_cache_ptr.dtype.element_ty
+            k_vec = tl.reshape(y, (D,))
+            if k_out_ty == tl.uint8:
+                k_vec = _fp32_to_e4m3_uint8(k_vec.to(tl.float32))
+            else:
+                k_vec = k_vec.to(k_out_ty)
             tl.store(
                 compressed_cache_ptr
                 + compressed_block * compressed_cache_stride_block
                 + compressed_row * compressed_cache_stride_token
                 + dims,
-                tl.reshape(y, (D,)),
+                k_vec,
                 mask=valid,
             )
 
@@ -538,7 +593,14 @@ def qsa_prepare(
     and returns its Q and gate.
     """
     num_tokens = q.shape[0]
-    main_head_dim = main_kv_cache.shape[-1] // 2
+    main_head_dim = main_q_norm_weight.shape[0]
+    nvfp4_kv_width = 2 * (main_head_dim // 2 + main_head_dim // 16)
+    main_is_nvfp4 = (
+        main_kv_cache.dtype == torch.uint8 and main_kv_cache.shape[-1] == nvfp4_kv_width
+    )
+    assert main_kv_cache.shape[-1] == (
+        nvfp4_kv_width if main_is_nvfp4 else 2 * main_head_dim
+    )
     num_main_kv_heads = main_kv_cache.shape[2]
     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
     main_q_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
@@ -573,6 +635,8 @@ def qsa_prepare(
     assert main_qkv.shape == (num_tokens, qkv_width)
     assert main_qkv.stride(-1) == 1
     assert main_slot_mapping.shape == (num_tokens,)
+    if main_is_nvfp4:
+        assert main_head_dim % 16 == 0 and (head_dim // 4) % 16 == 0
 
     if num_tokens <= 4096:
         TILE_T_Q, TILE_H_Q = 2, 2
@@ -643,9 +707,36 @@ def qsa_prepare(
         MAIN_HK=num_main_kv_heads,
         MAIN_D=main_head_dim,
         MAIN_PAGE_SIZE=main_kv_cache.shape[1],
+        MAIN_IS_NVFP4=main_is_nvfp4,
         num_warps=1,
     )
     return main_q_out, main_gate_out
 
 
-__all__ = ["qsa_prepare"]
+@triton.jit
+def _encode_e4m3_uint8_kernel(src_ptr, dst_ptr, numel, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < numel
+    vals = tl.load(src_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    tl.store(dst_ptr + offsets, _fp32_to_e4m3_uint8(vals), mask=mask)
+
+
+def qsa_encode_fp8_e4m3_uint8(x: torch.Tensor) -> torch.Tensor:
+    """Encode a contiguous BF16/FP16/FP32 tensor to IEEE FP8 E4M3FN uint8 bytes."""
+    x_contig = x.contiguous()
+    out = torch.empty(x_contig.shape, dtype=torch.uint8, device=x_contig.device)
+    numel = x_contig.numel()
+    if numel == 0:
+        return out
+    block = 1024
+    _encode_e4m3_uint8_kernel[(triton.cdiv(numel, block),)](
+        x_contig,
+        out,
+        numel,
+        BLOCK=block,
+        num_warps=4,
+    )
+    return out
+
+
+__all__ = ["qsa_encode_fp8_e4m3_uint8", "qsa_prepare"]
