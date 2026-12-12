@@ -29,6 +29,15 @@ if TYPE_CHECKING:
     VLLM_METAX_SOURCE_PACKED_MOE: bool = False
     VLLM_METAX_NATIVE_MASKED_ACT: bool = False
     VLLM_METAX_MOONCAKE_EARLY_READY: bool = True
+    VLLM_METAX_GDN_FP16_SR: bool = True
+    VLLM_METAX_WY_GDN: bool = True
+    VLLM_METAX_GDN_WY_SPEC_BLKS0: bool = True
+    VLLM_METAX_GDN_NO_ZEROS: bool = True
+    VLLM_METAX_HC_FAST: bool = True
+    VLLM_METAX_MERGE_MOE_GATE: bool = True
+    VLLM_METAX_FUSED_SHARED_EXPERT: bool = True
+    VLLM_METAX_FUSED_MOE_FINALIZE: bool = True
+    VLLM_METAX_TARGET_LM_HEAD_INT8: bool = True
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Installation Time Env Vars ==================
@@ -130,6 +139,38 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # without waiting for the next batch metadata.
     "VLLM_METAX_MOONCAKE_EARLY_READY": lambda: bool(
         int(os.environ.get("VLLM_METAX_MOONCAKE_EARLY_READY", "1"))
+    ),
+    # Enable deterministic fused FP16 stochastic rounding for GDN SSM state.
+    "VLLM_METAX_GDN_FP16_SR": lambda: (
+        os.environ.get("VLLM_METAX_GDN_FP16_SR", "1") != "0"
+    ),
+    # Enable WY-GDN BK=64 fused spec-decode kernel with deferred SR commit.
+    "VLLM_METAX_WY_GDN": lambda: (os.environ.get("VLLM_METAX_WY_GDN", "1") != "0"),
+    # Enable spec_blks=0 fast path in WY-GDN kernel.
+    "VLLM_METAX_GDN_WY_SPEC_BLKS0": lambda: (
+        os.environ.get("VLLM_METAX_GDN_WY_SPEC_BLKS0", "1") != "0"
+    ),
+    # Skip redundant zero-initialization before fused GDN update kernels.
+    "VLLM_METAX_GDN_NO_ZEROS": lambda: (
+        os.environ.get("VLLM_METAX_GDN_NO_ZEROS", "1") != "0"
+    ),
+    # Enable lossless fused HyperConnection kernels.
+    "VLLM_METAX_HC_FAST": lambda: (os.environ.get("VLLM_METAX_HC_FAST", "1") != "0"),
+    # Enable lossless merged MoE router + shared-expert gate projection.
+    "VLLM_METAX_MERGE_MOE_GATE": lambda: (
+        os.environ.get("VLLM_METAX_MERGE_MOE_GATE", "1") != "0"
+    ),
+    # Enable fused shared-expert execution path for Qwen4Exp MoE layers.
+    "VLLM_METAX_FUSED_SHARED_EXPERT": lambda: (
+        os.environ.get("VLLM_METAX_FUSED_SHARED_EXPERT", "1") != "0"
+    ),
+    # Enable fused MoE finalize accumulation in Triton MoE kernels.
+    "VLLM_METAX_FUSED_MOE_FINALIZE": lambda: (
+        os.environ.get("VLLM_METAX_FUSED_MOE_FINALIZE", "1") != "0"
+    ),
+    # Share online per-row symmetric INT8 lm_head between target and MTP draft.
+    "VLLM_METAX_TARGET_LM_HEAD_INT8": lambda: (
+        os.environ.get("VLLM_METAX_TARGET_LM_HEAD_INT8", "1") != "0"
     ),
     # =================== Debug Env Vars ==================
     # if set, use vllm's fused_moe implementation instead of maca's one for debugging and comparison

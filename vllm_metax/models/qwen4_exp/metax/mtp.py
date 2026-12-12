@@ -67,6 +67,7 @@ from vllm_metax.models.qwen4_exp.metax.model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
+    _maybe_merge_moe_gates,
     is_hc_sequence_parallel_enabled,
 )
 
@@ -487,7 +488,9 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(remap_weight_names(), mapper=mapper)
+        loaded = loader.load_weights(remap_weight_names(), mapper=mapper)
+        _maybe_merge_moe_gates(self.model.layers)
+        return loaded
 
 
 __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]

@@ -5,12 +5,11 @@
 #
 # -----------------------------------------------------------------------------
 # Note: Reduce Triton `num_stages` in `chunk_delta_h` kernels to stay within
-#       MACA shared-memory limits.
+#       MACA shared-memory limits, and fuse deterministic FP32 -> FP16/BF16
+#       stochastic rounding + direct paged-state scatter on final state
+#       writeback (zero extra FP32 buffer, zero VGPR spill on C550).
 #
-# Affected versions: vLLM 0.32.0 (5df63a7203cd), reviewed 2026-10-21.
-#
-# Remove at: Upstream autotuning selects configurations within MACA shared-memory
-#     limits.
+# Affected versions: vLLM 0.32.0 (5df63a7203cd) / 0.33.0, reviewed 2026-12-10.
 # -----------------------------------------------------------------------------
 
 # This file contains code copied from the flash-linear-attention project.
@@ -19,10 +18,77 @@
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
 
+import os
+import torch
+
 from vllm.triton_utils import tl, triton
+from vllm.third_party.flash_linear_attention.ops.index import (
+    prepare_chunk_indices,
+    prepare_chunk_offsets,
+)
 from vllm.third_party.flash_linear_attention.ops.op import exp, exp2
-from vllm.third_party.flash_linear_attention.ops.utils import use_cuda_graph
+from vllm.third_party.flash_linear_attention.ops.utils import (
+    FLA_CHUNK_SIZE,
+)
 from vllm_metax.patch.utils import patch
+
+
+@triton.jit
+def _sr_mix_seed(token_pos, layer_id):
+    """Deterministic per-request, per-layer 32-bit seed (batch-invariant)."""
+    s = (token_pos.to(tl.uint32) * tl.full((), 0x9E3779B9, tl.uint32)) ^ (
+        layer_id.to(tl.uint32) * tl.full((), 0x85EBCA6B, tl.uint32)
+    )
+    s = (s ^ (s >> 16)) * tl.full((), 0x45D9F3B, tl.uint32)
+    return s ^ (s >> 16)
+
+
+@triton.jit
+def _sr_f32_to_f16(x_f32, seed_u32, elem_idx_u32):
+    """Unbiased bit-level FP32 -> FP16 stochastic rounding (zero Blackwell cvt.rs).
+
+    Because FP32 is sign-magnitude and max finite FP16 (65504.0 = 0x477FE000) has
+    all 13 LSBs equal to 0, adding a uniform 13-bit mask r13 in [0, 8191] and
+    truncating & 0xFFFFE000 is unbiased for both +/- signs, exact at +/-0.0,
+    overflow-proof at +/-65504.0, and converts bit-exact via .to(tl.float16).
+    """
+    h = seed_u32 ^ elem_idx_u32
+    h = (h ^ (h >> 16)) * tl.full((), 0x45D9F3B, tl.uint32)
+    h = (h ^ (h >> 16)) * tl.full((), 0x45D9F3B, tl.uint32)
+    r13 = (h ^ (h >> 16)) & tl.full((), 0x1FFF, tl.uint32)
+    xc = tl.minimum(tl.maximum(x_f32, -65504.0), 65504.0)
+    u_sr = (xc.to(tl.uint32, bitcast=True) + r13) & tl.full((), 0xFFFFE000, tl.uint32)
+    return u_sr.to(tl.float32, bitcast=True).to(tl.float16)
+
+
+@triton.jit
+def _sr_f32_to_bf16(x_f32, seed_u32, elem_idx_u32):
+    """Unbiased bit-level FP32 -> BF16 stochastic rounding (16 truncated bits)."""
+    h = seed_u32 ^ elem_idx_u32
+    h = (h ^ (h >> 16)) * tl.full((), 0x45D9F3B, tl.uint32)
+    h = (h ^ (h >> 16)) * tl.full((), 0x45D9F3B, tl.uint32)
+    r16 = (h ^ (h >> 16)) & tl.full((), 0xFFFF, tl.uint32)
+    xc = tl.minimum(tl.maximum(x_f32, -3.38953139e38), 3.38953139e38)
+    u_sr = (xc.to(tl.uint32, bitcast=True) + r16) & tl.full((), 0xFFFF0000, tl.uint32)
+    return u_sr.to(tl.float32, bitcast=True).to(tl.bfloat16)
+
+
+@triton.jit
+def _store_state_tile_sr(
+    p_ht,
+    b_h,
+    mask_ht,
+    seed_u32,
+    elem_idx_u32,
+    USE_SR: tl.constexpr,
+):
+    dst_ty: tl.constexpr = p_ht.dtype.element_ty
+    if USE_SR and (dst_ty == tl.float16):
+        tl.store(p_ht, _sr_f32_to_f16(b_h, seed_u32, elem_idx_u32), mask=mask_ht)
+    elif USE_SR and (dst_ty == tl.bfloat16):
+        tl.store(p_ht, _sr_f32_to_bf16(b_h, seed_u32, elem_idx_u32), mask=mask_ht)
+    else:
+        tl.store(p_ht, b_h.to(dst_ty), mask=mask_ht)
 
 
 @patch(
@@ -37,22 +103,12 @@ from vllm_metax.patch.utils import patch
         "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
         "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "HAS_INITIAL_STATE_INDICES": lambda args: args.get("h0_indices") is not None,
+        "HAS_FINAL_STATE_INDICES": lambda args: args.get("ht_indices") is not None,
+        "HAS_SEQ_LENS": lambda args: args.get("seq_lens") is not None,
     }
 )
-@triton.autotune(
-    configs=[
-        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        # ┌------------------------  Metax Modification -------------------------┐
-        # NOTE(metax): Single-stage launches fit MACA shared memory.
-        for num_stages in [1]
-        # └------------------------  Metax Modification -------------------------┘
-        for BV in [32, 64]
-    ],
-    key=["H", "K", "V", "BT"],
-    use_cuda_graph=use_cuda_graph,
-)
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "layer_id"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
     v,
@@ -79,6 +135,18 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_EXP2: tl.constexpr,
+    # Optional MetaX fused direct-scatter & deterministic SR arguments:
+    h0_indices=None,
+    has_initial_state_ptr=None,
+    ht_indices=None,
+    seq_lens=None,
+    stride_h0_slot: tl.int64 = 0,
+    stride_ht_slot: tl.int64 = 0,
+    layer_id: tl.int32 = 0,
+    HAS_INITIAL_STATE_INDICES: tl.constexpr = False,
+    HAS_FINAL_STATE_INDICES: tl.constexpr = False,
+    HAS_SEQ_LENS: tl.constexpr = False,
+    USE_SR: tl.constexpr = False,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -95,7 +163,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
 
-    # [BV, BK]
+    # [BV, BK] — kept strictly in FP32 registers across the entire NT chunk loop
     b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
     if K > 64:
         b_h2 = tl.zeros([BV, 64], dtype=tl.float32)
@@ -115,10 +183,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     stride_h = H * V * K
     stride_k = Hg * K
     stride_w = H * K
-    if USE_INITIAL_STATE:
-        h0 = h0 + i_nh * V * K
-    if STORE_FINAL_STATE:
-        ht = ht + i_nh * V * K
 
     # load initial state
     o_v = i_v * BV + tl.arange(0, BV)
@@ -131,22 +195,32 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     m_k3 = o_k3 < K
     o_k4 = 192 + o_k1
     m_k4 = o_k4 < K
+
     if USE_INITIAL_STATE:
-        p_h0_1 = h0 + o_v[:, None] * K + o_k1[None, :]
-        m_h0_1 = m_v[:, None] & m_k1[None, :]
-        b_h1 += tl.load(p_h0_1, mask=m_h0_1, other=0.0).to(tl.float32)
-        if K > 64:
-            p_h0_2 = h0 + o_v[:, None] * K + o_k2[None, :]
-            m_h0_2 = m_v[:, None] & m_k2[None, :]
-            b_h2 += tl.load(p_h0_2, mask=m_h0_2, other=0.0).to(tl.float32)
-        if K > 128:
-            p_h0_3 = h0 + o_v[:, None] * K + o_k3[None, :]
-            m_h0_3 = m_v[:, None] & m_k3[None, :]
-            b_h3 += tl.load(p_h0_3, mask=m_h0_3, other=0.0).to(tl.float32)
-        if K > 192:
-            p_h0_4 = h0 + o_v[:, None] * K + o_k4[None, :]
-            m_h0_4 = m_v[:, None] & m_k4[None, :]
-            b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
+        if HAS_INITIAL_STATE_INDICES:
+            do_load = tl.load(has_initial_state_ptr + i_n).to(tl.int1)
+            h0_slot = tl.load(h0_indices + i_n).to(tl.int64)
+            do_load = do_load & (h0_slot > 0)
+            h0_base = h0 + h0_slot * stride_h0_slot + i_h.to(tl.int64) * V * K
+        else:
+            do_load = True
+            h0_base = h0 + i_nh.to(tl.int64) * V * K
+        if do_load:
+            p_h0_1 = h0_base + o_v[:, None] * K + o_k1[None, :]
+            m_h0_1 = m_v[:, None] & m_k1[None, :]
+            b_h1 += tl.load(p_h0_1, mask=m_h0_1, other=0.0).to(tl.float32)
+            if K > 64:
+                p_h0_2 = h0_base + o_v[:, None] * K + o_k2[None, :]
+                m_h0_2 = m_v[:, None] & m_k2[None, :]
+                b_h2 += tl.load(p_h0_2, mask=m_h0_2, other=0.0).to(tl.float32)
+            if K > 128:
+                p_h0_3 = h0_base + o_v[:, None] * K + o_k3[None, :]
+                m_h0_3 = m_v[:, None] & m_k3[None, :]
+                b_h3 += tl.load(p_h0_3, mask=m_h0_3, other=0.0).to(tl.float32)
+            if K > 192:
+                p_h0_4 = h0_base + o_v[:, None] * K + o_k4[None, :]
+                m_h0_4 = m_v[:, None] & m_k4[None, :]
+                b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
     # main recurrence
     for i_t in tl.range(NT):
@@ -269,20 +343,200 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_k = k + o_k4[:, None] + o_t[None, :] * stride_k
             b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
             b_h4 += tl.trans(tl.dot(b_k, b_v))
-    # epilogue
+
+    # epilogue: fused deterministic stochastic rounding + optional direct paged scatter
     if STORE_FINAL_STATE:
-        p_ht = ht + o_v[:, None] * K + o_k1[None, :]
+        if HAS_FINAL_STATE_INDICES:
+            ht_slot = tl.load(ht_indices + i_n).to(tl.int64)
+            if ht_slot <= 0:
+                return
+            ht_base = ht + ht_slot * stride_ht_slot + i_h.to(tl.int64) * V * K
+        else:
+            ht_base = ht + i_nh.to(tl.int64) * V * K
+
+        if USE_SR:
+            token_pos = tl.load(seq_lens + i_n) if HAS_SEQ_LENS else T
+            seed_u32 = _sr_mix_seed(token_pos, layer_id)
+            head_elem_base = (i_h * V * K).to(tl.uint32)
+        else:
+            seed_u32 = tl.full((), 0, tl.uint32)
+            head_elem_base = tl.full((), 0, tl.uint32)
+
+        p_ht = ht_base + o_v[:, None] * K + o_k1[None, :]
         m_ht = m_v[:, None] & m_k1[None, :]
-        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_ht)
+        e_idx1 = head_elem_base + (o_v[:, None] * K + o_k1[None, :]).to(tl.uint32)
+        _store_state_tile_sr(p_ht, b_h1, m_ht, seed_u32, e_idx1, USE_SR=USE_SR)
         if K > 64:
-            p_ht = ht + o_v[:, None] * K + o_k2[None, :]
+            p_ht = ht_base + o_v[:, None] * K + o_k2[None, :]
             m_ht = m_v[:, None] & m_k2[None, :]
-            tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), mask=m_ht)
+            e_idx2 = head_elem_base + (o_v[:, None] * K + o_k2[None, :]).to(tl.uint32)
+            _store_state_tile_sr(p_ht, b_h2, m_ht, seed_u32, e_idx2, USE_SR=USE_SR)
         if K > 128:
-            p_ht = ht + o_v[:, None] * K + o_k3[None, :]
+            p_ht = ht_base + o_v[:, None] * K + o_k3[None, :]
             m_ht = m_v[:, None] & m_k3[None, :]
-            tl.store(p_ht, b_h3.to(p_ht.dtype.element_ty), mask=m_ht)
+            e_idx3 = head_elem_base + (o_v[:, None] * K + o_k3[None, :]).to(tl.uint32)
+            _store_state_tile_sr(p_ht, b_h3, m_ht, seed_u32, e_idx3, USE_SR=USE_SR)
         if K > 192:
-            p_ht = ht + o_v[:, None] * K + o_k4[None, :]
+            p_ht = ht_base + o_v[:, None] * K + o_k4[None, :]
             m_ht = m_v[:, None] & m_k4[None, :]
-            tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_ht)
+            e_idx4 = head_elem_base + (o_v[:, None] * K + o_k4[None, :]).to(tl.uint32)
+            _store_state_tile_sr(p_ht, b_h4, m_ht, seed_u32, e_idx4, USE_SR=USE_SR)
+
+
+# Thread-local / step-local direct-scatter context set by qwen_gdn_linear_attn
+# prefill patch so FLA chunk_gated_delta_rule writes directly into ssm_state
+# with deterministic SR and zero extra FP32 final_state buffer.
+_PREFILL_DIRECT_STATE_CTX: dict[str, object] = {}
+
+
+def set_prefill_direct_state_ctx(
+    ssm_state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+    seq_lens: torch.Tensor | None,
+    layer_id: int,
+) -> None:
+    if ssm_state is None:
+        _PREFILL_DIRECT_STATE_CTX.clear()
+        return
+    _PREFILL_DIRECT_STATE_CTX["ssm_state"] = ssm_state
+    _PREFILL_DIRECT_STATE_CTX["state_indices"] = state_indices
+    _PREFILL_DIRECT_STATE_CTX["has_initial_state"] = has_initial_state
+    _PREFILL_DIRECT_STATE_CTX["seq_lens"] = seq_lens
+    _PREFILL_DIRECT_STATE_CTX["layer_id"] = int(layer_id)
+
+
+def pop_prefill_direct_state_ctx() -> dict[str, object] | None:
+    if not _PREFILL_DIRECT_STATE_CTX:
+        return None
+    ctx = dict(_PREFILL_DIRECT_STATE_CTX)
+    _PREFILL_DIRECT_STATE_CTX.clear()
+    return ctx
+
+
+@patch(
+    "vllm.third_party.flash_linear_attention.ops.chunk_delta_h",
+    "chunk_gated_delta_rule_fwd_h",
+)
+def chunk_gated_delta_rule_fwd_h(
+    k: torch.Tensor,
+    w: torch.Tensor,
+    u: torch.Tensor,
+    g: torch.Tensor | None = None,
+    gk: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    chunk_size: int = FLA_CHUNK_SIZE,
+    save_new_value: bool = True,
+    cu_seqlens: torch.Tensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
+    use_exp2: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    B, T, Hg, K = k.shape
+    V = u.shape[-1]
+    H = u.shape[-2]
+    BT = chunk_size
+
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+    if cu_seqlens is None:
+        N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
+    else:
+        assert chunk_indices is not None
+        N, NT = len(cu_seqlens) - 1, len(chunk_indices)
+        if chunk_offsets is None:
+            chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
+    assert K <= 256, "current kernel does not support head dimension larger than 256."
+
+    h = k.new_empty(B, NT, H, V, K)
+    v_new = torch.empty_like(u) if save_new_value else None
+
+    ctx = pop_prefill_direct_state_ctx()
+    use_sr_env = os.environ.get("VLLM_METAX_GDN_FP16_SR", "1") != "0"
+
+    if (
+        ctx is not None
+        and output_final_state
+        and ctx["ssm_state"] is not None
+        and ctx["state_indices"] is not None
+        and ctx["has_initial_state"] is not None
+        and isinstance(ctx["state_indices"], torch.Tensor)
+        and ctx["state_indices"].numel() == N
+    ):
+        ssm_state: torch.Tensor = ctx["ssm_state"]  # type: ignore[assignment]
+        state_indices: torch.Tensor = ctx["state_indices"]  # type: ignore[assignment]
+        has_init: torch.Tensor = ctx["has_initial_state"]  # type: ignore[assignment]
+        seq_lens_t: torch.Tensor | None = ctx["seq_lens"]  # type: ignore[assignment]
+        layer_id: int = ctx["layer_id"]  # type: ignore[assignment]
+        use_sr = use_sr_env and ssm_state.dtype in (torch.float16, torch.bfloat16)
+
+        BV = 32 if V >= 32 else triton.next_power_of_2(V)
+        grid = (triton.cdiv(V, BV), N * H)
+
+        chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+            k=k,
+            v=u,
+            w=w,
+            v_new=v_new,
+            g=g,
+            gk=gk,
+            h=h,
+            h0=ssm_state,
+            ht=ssm_state,
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=BV,
+            USE_EXP2=use_exp2,
+            h0_indices=state_indices,
+            has_initial_state_ptr=has_init,
+            ht_indices=state_indices,
+            seq_lens=seq_lens_t,
+            stride_h0_slot=ssm_state.stride(0),
+            stride_ht_slot=ssm_state.stride(0),
+            layer_id=layer_id,
+            USE_SR=use_sr,
+            num_warps=4,
+            num_stages=1,
+        )
+        # Sentinel None indicates direct-scattered into ssm_state already.
+        return h, v_new, None
+
+    final_state = (
+        k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None
+    )
+
+    BV = 32 if V >= 32 else triton.next_power_of_2(V)
+    grid = (triton.cdiv(V, BV), N * H)
+
+    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+        k=k,
+        v=u,
+        w=w,
+        v_new=v_new,
+        g=g,
+        gk=gk,
+        h=h,
+        h0=initial_state,
+        ht=final_state,
+        cu_seqlens=cu_seqlens,
+        chunk_offsets=chunk_offsets,
+        T=T,
+        H=H,
+        Hg=Hg,
+        K=K,
+        V=V,
+        BT=BT,
+        BV=BV,
+        USE_EXP2=use_exp2,
+        USE_SR=False,
+        num_warps=4,
+        num_stages=1,
+    )
+    return h, v_new, final_state

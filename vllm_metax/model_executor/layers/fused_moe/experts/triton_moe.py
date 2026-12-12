@@ -214,6 +214,34 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         topk_ids: torch.Tensor | None = None,
         expert_map: torch.Tensor | None = None,
     ) -> None:
+        if (
+            expert_map is None
+            and expert_output.dim() == 3
+            and expert_output.shape[1] == 8
+            and expert_output.shape[2] == 2048
+            and expert_output.stride(2) == 1
+            and expert_output.dtype == torch.bfloat16
+            and output.dtype == torch.bfloat16
+            and output.dim() == 2
+            and output.shape[0] == expert_output.shape[0]
+            and output.shape[1] == 2048
+            and output.stride(1) == 1
+        ):
+            try:
+                from vllm_metax.models.qwen4_exp.metax.ops.moe_fuse import (
+                    moe_sum_sigmoid_mul_add_2048,
+                    pop_pending_moe_shared_add,
+                )
+
+                pending = pop_pending_moe_shared_add(output)
+                if pending is not None:
+                    shared_gate, sh_out = pending
+                    moe_sum_sigmoid_mul_add_2048(
+                        expert_output, shared_gate, sh_out, output
+                    )
+                    return
+            except ImportError:
+                pass
         self.moe_sum(expert_output, output, topk_ids, expert_map)
 
     def activation(
