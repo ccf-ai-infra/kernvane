@@ -2069,6 +2069,18 @@ class FlashMLASparseImpl(
         kernel_metadata: FlashMLASparseMetadata.FP8KernelMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # q shape: (batch, seq_len, num_heads, head_dim)
+        if is_int8_kv_656_enabled():
+            from vllm_metax.ops.c550_decode_ops import try_sparse_mla_int8_decode
+
+            fast_out = try_sparse_mla_int8_decode(
+                q,
+                kv_c_and_k_pe_cache,
+                topk_indices,
+                self.softmax_scale,
+            )
+            if fast_out is not None:
+                return fast_out
+
         actual_num_heads = q.size(2)
         padded_num_heads = self.fp8_decode_padded_heads
 

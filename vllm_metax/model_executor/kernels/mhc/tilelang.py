@@ -373,7 +373,22 @@ def mhc_fused_post_pre_delayed_tilelang(
         )
 
     fused_config = mhc_fused_post_pre_split_config(num_tokens, hidden_size, hc_mult)
-    if fused_config is not None:
+    from vllm_metax.ops.c550_decode_ops import try_fast_mhc_post_mma_sk64
+
+    fast_mhc_out = try_fast_mhc_post_mma_sk64(
+        comb_res_mix,
+        residual,
+        post_layer_mix.view(num_tokens, hc_mult),
+        x,
+        fn,
+        num_tokens=num_tokens,
+        hc_mult=hc_mult,
+        hidden_size=hidden_size,
+        mix_size=mix_size,
+    )
+    if fast_mhc_out is not None:
+        mixes, sqrsum, residual_cur = fast_mhc_out
+    elif fused_config is not None:
         mixes, sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
             comb_res_mix,
             residual,
@@ -918,17 +933,33 @@ def mhc_fused_post_pre_tilelang(
         device=residual.device,
     )
 
-    if fused_config is not None:
-        gemm_out_mul, gemm_out_sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
-            comb_res_mix_flat,
-            residual_flat,
-            post_layer_mix_flat,
-            x_flat,
-            fn.view(hc_mult3, hc_mult, hidden_size),
-            hc_mult,
-            hidden_size,
-            hc_mult3,
-        )
+    from vllm_metax.ops.c550_decode_ops import try_fast_mhc_post_mma_sk64
+
+    fast_mhc_out = try_fast_mhc_post_mma_sk64(
+        comb_res_mix_flat,
+        residual_flat,
+        post_layer_mix_flat,
+        x_flat,
+        fn,
+        num_tokens=num_tokens,
+        hc_mult=hc_mult,
+        hidden_size=hidden_size,
+        mix_size=hc_mult3,
+    )
+    if fast_mhc_out is not None or fused_config is not None:
+        if fast_mhc_out is not None:
+            gemm_out_mul, gemm_out_sqrsum, residual_cur = fast_mhc_out
+        else:
+            gemm_out_mul, gemm_out_sqrsum, residual_cur = _MHC_FUSED_TILELANG_KERNEL(
+                comb_res_mix_flat,
+                residual_flat,
+                post_layer_mix_flat,
+                x_flat,
+                fn.view(hc_mult3, hc_mult, hidden_size),
+                hc_mult,
+                hidden_size,
+                hc_mult3,
+            )
         _MHC_PRE_BIG_FUSE_TILELANG_KERNEL(
             gemm_out_mul,
             gemm_out_sqrsum,

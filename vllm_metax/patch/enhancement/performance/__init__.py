@@ -20,6 +20,7 @@ from . import pp_batch_balance  # noqa: F401
 from . import mrv2_hwq_balancing  # noqa: F401
 from . import mla_int8_masked_prefill  # noqa: F401
 from . import gate_linear_mma  # noqa: F401
+from . import fast_moe_align  # noqa: F401
 
 from vllm_metax import envs as mx_envs
 

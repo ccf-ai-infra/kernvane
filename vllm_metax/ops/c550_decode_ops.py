@@ -29,12 +29,42 @@ MAX_DECODE_M = 32
 MAX_GATE_LINEAR_M = 64
 MAX_RMSNORM_H = 8192
 MAX_SILU_D = 8192
+MAX_SPARSE_MLA_INT8_TOKENS = 65535
+MAX_FAST_MOE_ALIGN_EXPERTS = 512
+MAX_FAST_MOE_ALIGN_ELEMS = 1024
+MAX_FAST_MOE_ALIGN_BLOCK_SIZE = 64
+MAX_FAST_MHC_DECODE_M = 64
+
+
+def _env_flag_enabled(name: str, default: str = "1") -> bool:
+    val = os.environ.get(name, default).strip().lower()
+    return val not in ("0", "false", "no", "off")
 
 
 def is_c550_fast_decode_ops_enabled() -> bool:
     """Return True unless explicitly disabled via ``KERNVANE_C550_FAST_DECODE_OPS=0``."""
-    val = os.environ.get("KERNVANE_C550_FAST_DECODE_OPS", "1").strip().lower()
-    return val not in ("0", "false", "no", "off")
+    return _env_flag_enabled("KERNVANE_C550_FAST_DECODE_OPS", "1")
+
+
+def is_c550_mla_int8_decode_enabled() -> bool:
+    """Return True when native H=8/16 INT8 656B KV Sparse MLA kernel is enabled."""
+    return is_c550_fast_decode_ops_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_MLA_INT8_DECODE", "1"
+    )
+
+
+def is_c550_fast_moe_align_enabled() -> bool:
+    """Return True when single-CTA wave64 MoE align kernel is enabled."""
+    return is_c550_fast_decode_ops_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_FAST_MOE_ALIGN", "1"
+    )
+
+
+def is_c550_fast_mhc_decode_enabled() -> bool:
+    """Return True when native SK=64 MMA mHC decode kernel is enabled."""
+    return is_c550_fast_decode_ops_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_FAST_MHC_DECODE", "1"
+    )
 
 
 def _load_tuned_config() -> dict[str, int]:
@@ -249,3 +279,196 @@ def fused_rmsnorm_int8_quant(
         else select_block_threads("rmsnorm_int8", f"M={x.shape[0]},H={x.shape[1]}")
     )
     return ext.fused_rmsnorm_int8_quant(x.contiguous(), weight, float(eps), bt)
+
+
+def can_use_sparse_mla_int8_decode(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_indices: torch.Tensor,
+) -> bool:
+    return (
+        q.is_cuda
+        and kv_cache.is_cuda
+        and topk_indices.is_cuda
+        and q.ndim == 4
+        and kv_cache.ndim >= 2
+        and topk_indices.ndim == 3
+        and q.dtype == torch.bfloat16
+        and topk_indices.dtype == torch.int32
+        and q.size(2) in (8, 16)
+        and q.size(3) == 576
+        and kv_cache.size(-1) == 656
+        and topk_indices.size(0) == q.size(0)
+        and topk_indices.size(1) == q.size(1)
+        and 1 <= q.size(0) * q.size(1) <= MAX_SPARSE_MLA_INT8_TOKENS
+    )
+
+
+def try_sparse_mla_int8_decode(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_indices: torch.Tensor,
+    softmax_scale: float,
+    num_splits_override: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run native H=8/16 INT8 656B KV Sparse MLA kernel if eligible, else None."""
+    if not is_c550_mla_int8_decode_enabled():
+        return None
+    if not can_use_sparse_mla_int8_decode(q, kv_cache, topk_indices):
+        return None
+    ext = get_decode_ops_ext()
+    if ext is None:
+        return None
+    fn = getattr(ext, "sparse_mla_int8_decode", None)
+    if fn is None:
+        return None
+    return fn(
+        q.contiguous(),
+        kv_cache.contiguous(),
+        topk_indices.contiguous(),
+        float(softmax_scale),
+        int(num_splits_override),
+    )
+
+
+def can_use_fast_moe_align_block_size(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    block_size: int,
+    sorted_token_ids: torch.Tensor,
+    experts_ids: torch.Tensor,
+    num_tokens_post_pad: torch.Tensor,
+    expert_map: torch.Tensor | None = None,
+    scatter_idx: torch.Tensor | None = None,
+) -> bool:
+    return (
+        expert_map is None
+        and scatter_idx is None
+        and topk_ids.is_cuda
+        and sorted_token_ids.is_cuda
+        and experts_ids.is_cuda
+        and num_tokens_post_pad.is_cuda
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and sorted_token_ids.dtype == torch.int32
+        and experts_ids.dtype == torch.int32
+        and num_tokens_post_pad.dtype == torch.int32
+        and sorted_token_ids.is_contiguous()
+        and experts_ids.is_contiguous()
+        and num_tokens_post_pad.is_contiguous()
+        and 0 < num_experts <= MAX_FAST_MOE_ALIGN_EXPERTS
+        and 0 < block_size <= MAX_FAST_MOE_ALIGN_BLOCK_SIZE
+        and 0 <= topk_ids.numel() <= MAX_FAST_MOE_ALIGN_ELEMS
+    )
+
+
+def try_fast_moe_align_block_size(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    block_size: int,
+    sorted_token_ids: torch.Tensor,
+    experts_ids: torch.Tensor,
+    num_tokens_post_pad: torch.Tensor,
+    expert_map: torch.Tensor | None = None,
+    scatter_idx: torch.Tensor | None = None,
+) -> bool:
+    """Run single-CTA wave64 MoE align kernel if eligible; return True if handled."""
+    if not is_c550_fast_moe_align_enabled():
+        return False
+    if not can_use_fast_moe_align_block_size(
+        topk_ids,
+        num_experts,
+        block_size,
+        sorted_token_ids,
+        experts_ids,
+        num_tokens_post_pad,
+        expert_map=expert_map,
+        scatter_idx=scatter_idx,
+    ):
+        return False
+    ext = get_decode_ops_ext()
+    if ext is None:
+        return False
+    fn = getattr(ext, "fast_moe_align_block_size", None)
+    if fn is None:
+        return False
+    fn(
+        topk_ids.contiguous(),
+        int(num_experts),
+        int(block_size),
+        sorted_token_ids,
+        experts_ids,
+        num_tokens_post_pad,
+    )
+    return True
+
+
+def can_use_fast_mhc_post_mma_sk64(
+    comb_res_mix: torch.Tensor,
+    residual_in: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    x_in: torch.Tensor,
+    fn: torch.Tensor,
+    *,
+    num_tokens: int,
+    hc_mult: int,
+    hidden_size: int,
+    mix_size: int,
+) -> bool:
+    return (
+        1 <= num_tokens <= MAX_FAST_MHC_DECODE_M
+        and hc_mult == 4
+        and hidden_size == 4096
+        and mix_size == 24
+        and comb_res_mix.is_cuda
+        and residual_in.is_cuda
+        and post_layer_mix.is_cuda
+        and x_in.is_cuda
+        and fn.is_cuda
+        and comb_res_mix.dtype == torch.float32
+        and post_layer_mix.dtype == torch.float32
+        and fn.dtype == torch.float32
+        and residual_in.dtype == torch.bfloat16
+        and x_in.dtype == torch.bfloat16
+    )
+
+
+def try_fast_mhc_post_mma_sk64(
+    comb_res_mix: torch.Tensor,
+    residual_in: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    x_in: torch.Tensor,
+    fn: torch.Tensor,
+    *,
+    num_tokens: int,
+    hc_mult: int,
+    hidden_size: int,
+    mix_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Run native SK=64 MMA mHC Post+Sqrsum+Prenorm kernel if eligible, else None."""
+    if not is_c550_fast_mhc_decode_enabled():
+        return None
+    if not can_use_fast_mhc_post_mma_sk64(
+        comb_res_mix,
+        residual_in,
+        post_layer_mix,
+        x_in,
+        fn,
+        num_tokens=num_tokens,
+        hc_mult=hc_mult,
+        hidden_size=hidden_size,
+        mix_size=mix_size,
+    ):
+        return None
+    ext = get_decode_ops_ext()
+    if ext is None:
+        return None
+    kernel_fn = getattr(ext, "fast_mhc_post_mma_sk64", None)
+    if kernel_fn is None:
+        return None
+    return kernel_fn(
+        comb_res_mix.contiguous(),
+        residual_in.contiguous(),
+        post_layer_mix.contiguous(),
+        x_in.contiguous(),
+        fn.contiguous(),
+    )
