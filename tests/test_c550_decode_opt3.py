@@ -41,6 +41,7 @@ class _FakeCudaTensor:
         self.ndim = len(shape)
         self.dtype = dtype
         self.is_cuda = is_cuda
+        self.device = torch.device("cuda:0" if is_cuda else "cpu")
         self._contiguous = contiguous
 
     def size(self, dim: int) -> int:
@@ -163,8 +164,8 @@ def test_sparse_mla_int8_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_fast_moe_align_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     topk32 = _FakeCudaTensor((24, 8), torch.int32)
     topk64 = _FakeCudaTensor((128, 8), torch.int64)
-    sorted_ids = _FakeCudaTensor((2048,), torch.int32)
-    expert_ids = _FakeCudaTensor((128,), torch.int32)
+    sorted_ids = _FakeCudaTensor((33280,), torch.int32)
+    expert_ids = _FakeCudaTensor((520,), torch.int32)
     post_pad = _FakeCudaTensor((1,), torch.int32)
 
     assert dop.can_use_fast_moe_align_block_size(topk32, 288, 16, sorted_ids, expert_ids, post_pad) is True
@@ -181,10 +182,8 @@ def test_fast_moe_align_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     dispatched: list[tuple[int, int]] = []
     monkeypatch.setattr(
         dop,
-        "get_decode_ops_ext",
-        lambda: SimpleNamespace(
-            fast_moe_align_block_size=lambda t, ne, bs, s, e, p: dispatched.append((ne, bs))
-        ),
+        "_moe_align_kernel",
+        lambda device: lambda t, ne, bs, s, e, p: dispatched.append((ne, bs)),
     )
     assert dop.try_fast_moe_align_block_size(topk32, 288, 16, sorted_ids, expert_ids, post_pad) is True
     assert dispatched == [(288, 16)]

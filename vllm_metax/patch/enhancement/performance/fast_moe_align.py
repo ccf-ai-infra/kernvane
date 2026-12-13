@@ -19,10 +19,12 @@ import torch
 from vllm import _custom_ops as vllm_ops
 
 from vllm_metax.ops.c550_decode_ops import try_fast_moe_align_block_size
+from vllm_metax.patch.utils import patch
 
 _orig_moe_align_block_size = vllm_ops.moe_align_block_size
 
 
+@patch("vllm._custom_ops", "moe_align_block_size")
 def _kernvane_moe_align_block_size(
     topk_ids: torch.Tensor,
     num_experts: int,
@@ -54,8 +56,3 @@ def _kernvane_moe_align_block_size(
         expert_map,
         scatter_idx,
     )
-
-
-if not getattr(vllm_ops.moe_align_block_size, "__kernvane_fast_moe_align__", False):
-    _kernvane_moe_align_block_size.__kernvane_fast_moe_align__ = True  # type: ignore[attr-defined]
-    vllm_ops.moe_align_block_size = _kernvane_moe_align_block_size  # type: ignore[assignment]

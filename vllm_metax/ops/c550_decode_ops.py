@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -331,6 +332,22 @@ def try_sparse_mla_int8_decode(
     )
 
 
+@cache
+def _moe_align_kernel(device: torch.device) -> Any | None:
+    """Resolve once per device. Never compile in a worker or during capture."""
+    if not torch.cuda.get_device_name(device).upper().endswith("C550"):
+        return None
+    ext: Any | None
+    try:
+        ext = importlib.import_module("vllm_metax.ops._moe_align")
+    except ImportError:
+        ext = get_decode_ops_ext()
+    # Older binaries did not check caller-provided workspace bounds.
+    if not getattr(ext, "checked_moe_align", False):
+        return None
+    return getattr(ext, "fast_moe_align_block_size", None)
+
+
 def can_use_fast_moe_align_block_size(
     topk_ids: torch.Tensor,
     num_experts: int,
@@ -357,7 +374,7 @@ def can_use_fast_moe_align_block_size(
         and num_tokens_post_pad.is_contiguous()
         and 0 < num_experts <= MAX_FAST_MOE_ALIGN_EXPERTS
         and 0 < block_size <= MAX_FAST_MOE_ALIGN_BLOCK_SIZE
-        and 0 <= topk_ids.numel() <= MAX_FAST_MOE_ALIGN_ELEMS
+        and 0 < topk_ids.numel() <= MAX_FAST_MOE_ALIGN_ELEMS
     )
 
 
@@ -385,10 +402,7 @@ def try_fast_moe_align_block_size(
         scatter_idx=scatter_idx,
     ):
         return False
-    ext = get_decode_ops_ext()
-    if ext is None:
-        return False
-    fn = getattr(ext, "fast_moe_align_block_size", None)
+    fn = _moe_align_kernel(topk_ids.device)
     if fn is None:
         return False
     fn(

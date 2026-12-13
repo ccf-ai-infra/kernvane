@@ -9,7 +9,11 @@
 
 #include "c550_primitives.cuh"
 
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAException.h>
+#include <array>
+#include <limits>
 #include <torch/extension.h>
 
 using namespace kernvane::c550;
@@ -1002,7 +1006,7 @@ __global__ void fast_moe_align_block_size_1cta_kernel(
   __syncthreads();
 
   for (int i = tid; i < N; i += 256) {
-    int e = static_cast<int>(topk_ids[i]);
+    const auto e = topk_ids[i];
     if (e >= 0 && e < num_experts) {
       atomicAdd(&s_cnt[e], 1);
     }
@@ -1066,7 +1070,7 @@ __global__ void fast_moe_align_block_size_1cta_kernel(
   __syncthreads();
 
   for (int i = tid; i < N; i += 256) {
-    int e = static_cast<int>(topk_ids[i]);
+    const auto e = topk_ids[i];
     if (e >= 0 && e < num_experts) {
       int pos = s_off[e] + atomicAdd(&s_cur[e], 1);
       sorted_token_ids[pos] = i;
@@ -1358,9 +1362,39 @@ void fast_moe_align_block_size(torch::Tensor topk_ids, int64_t num_experts,
               num_tokens_post_pad.scalar_type() == torch::kInt32);
   TORCH_CHECK(num_experts > 0 && num_experts <= 512 &&
               topk_ids.numel() <= 1024 && block_size > 0 && block_size <= 64);
-  const int N = static_cast<int>(topk_ids.numel());
+  const auto n = topk_ids.numel();
+  const auto required =
+      std::min(n * block_size, n + num_experts * (block_size - 1));
+  TORCH_CHECK(
+      n > 0 && sorted_token_ids.numel() >= required &&
+          expert_ids.numel() >= (required + block_size - 1) / block_size &&
+          num_tokens_post_pad.numel() >= 1,
+      "MoE align: insufficient workspace");
+  TORCH_CHECK(
+      sorted_token_ids.numel() <= std::numeric_limits<int>::max() - 256 &&
+          expert_ids.numel() <= std::numeric_limits<int>::max() - 256,
+      "MoE align: workspace exceeds 32-bit indexing");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(sorted_token_ids.data_ptr()) % 16 == 0,
+      "MoE align: expected 16-byte alignment for int4 stores");
+  // The kernel fills the supplied views, including their padding.
+  const std::array<const torch::Tensor*, 4> buffers = {
+      &topk_ids, &sorted_token_ids, &expert_ids, &num_tokens_post_pad};
+  for (size_t i = 0; i < buffers.size(); ++i) {
+    TORCH_CHECK(buffers[i]->device() == topk_ids.device(),
+                "MoE align: expected all buffers on the same device");
+    const auto begin = reinterpret_cast<uintptr_t>(buffers[i]->data_ptr());
+    for (size_t j = 0; j < i; ++j) {
+      const auto other = reinterpret_cast<uintptr_t>(buffers[j]->data_ptr());
+      TORCH_CHECK(begin + buffers[i]->nbytes() <= other ||
+                      other + buffers[j]->nbytes() <= begin,
+                  "MoE align: overlapping buffers");
+    }
+  }
+  const int N = static_cast<int>(n);
   const int max_pad = static_cast<int>(sorted_token_ids.numel());
   const int max_blks = static_cast<int>(expert_ids.numel());
+  const c10::cuda::CUDAGuard guard(topk_ids.device());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   if (topk_ids.scalar_type() == torch::kInt32) {
     fast_moe_align_block_size_1cta_kernel<int32_t><<<1, 256, 0, stream>>>(
@@ -1378,6 +1412,7 @@ void fast_moe_align_block_size(torch::Tensor topk_ids, int64_t num_experts,
     TORCH_CHECK(false,
                 "fast_moe_align_block_size supports int32 or int64 topk_ids");
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
@@ -1418,6 +1453,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.attr("checked_moe_align") = true;
+  m.def("fast_moe_align_block_size", &fast_moe_align_block_size,
+        "Single-CTA Wave64 Fast MoE Align Block Size", py::arg("topk_ids"),
+        py::arg("num_experts"), py::arg("block_size"),
+        py::arg("sorted_token_ids"), py::arg("expert_ids"),
+        py::arg("num_tokens_post_pad"));
+#ifndef KERNVANE_MOE_ALIGN_ONLY
   m.def("fused_gate_linear_fp32", &fused_gate_linear_fp32,
         "Fused BF16->FP32 GateLinear GEMV", py::arg("x"), py::arg("weight"),
         py::arg("block_threads") = 256);
@@ -1441,13 +1483,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Native H=8/16 INT8 656B KV Sparse MLA Decode", py::arg("q"),
         py::arg("kv_cache"), py::arg("topk_indices"), py::arg("softmax_scale"),
         py::arg("num_splits_override") = 0);
-  m.def("fast_moe_align_block_size", &fast_moe_align_block_size,
-        "Single-CTA Wave64 Fast MoE Align Block Size", py::arg("topk_ids"),
-        py::arg("num_experts"), py::arg("block_size"),
-        py::arg("sorted_token_ids"), py::arg("expert_ids"),
-        py::arg("num_tokens_post_pad"));
   m.def("fast_mhc_post_mma_sk64", &fast_mhc_post_mma_sk64,
         "Fused mHC Post+Sqrsum+MMA Prenorm (SK=64)", py::arg("comb_res_mix"),
         py::arg("residual_in"), py::arg("post_layer_mix"), py::arg("x_in"),
         py::arg("fn"));
+#endif
 }
