@@ -522,6 +522,23 @@ def chunk_kda_scaled_dot_kkt_fwd(
     return A, Aqk
 
 
+def _prune_kda_wu_configs(configs, named_args, **kwargs):
+    # On C550, BF16 W/U recomputation corrupts `w` for (8, 2), (8, 4), and
+    # (4, 4) across H=4/8/16 (TP8/TP4/TP2) and lengths T=64..16384, and also
+    # corrupts (8, 3) when IS_VARLEN=False. Restrict C550 BF16 buckets to the
+    # verified-clean, faster 4-warp configs (num_stages in {2, 3}). T is not
+    # in the tuning key: guard the whole bucket, including short warmups.
+    args = {**named_args, **kwargs}
+    if (
+        (args["K"], args["V"]) == (128, 128)
+        and (args["BT"], args["BK"], args["BV"]) == (64, 64, 64)
+        and args["k"].dtype == torch.bfloat16
+        and "C550" in torch.cuda.get_device_name(args["k"].device).upper()
+    ):
+        return [c for c in configs if c.num_warps == 4 and c.num_stages in (2, 3)]
+    return configs
+
+
 @triton.heuristics(
     {
         "STORE_QG": lambda args: args["qg"] is not None,
@@ -535,6 +552,7 @@ def chunk_kda_scaled_dot_kkt_fwd(
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
+    prune_configs_by={"early_config_prune": _prune_kda_wu_configs},
     key=["H", "K", "V", "BT", "BK", "BV", "IS_VARLEN"],
 )
 @triton.jit(do_not_specialize=["T"])
