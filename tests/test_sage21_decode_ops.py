@@ -235,3 +235,55 @@ def test_general_gate_linear_mma_contract() -> None:
     ).read_text(encoding="utf-8")
     assert "from . import gate_linear_mma" in perf_init
 
+
+def test_universal_fused_ops_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    cu = (CSRC_DIR / "sage21_decode_ops.cu").read_text(encoding="utf-8")
+    for sym in (
+        "silu_mul_int8_quant_d256_kernel",
+        "silu_mul_int8_quant_w64_vec8_kernel",
+        "silu_mul_int8_quant_general_vec8_kernel",
+        "wave64_rmsnorm_int8_mega_kernel",
+        "fused_add_rmsnorm_int8_quant",
+        "skinny_bf16_gemv_w64_kernel",
+        "skinny_w8a8_gemv_w64_kernel",
+        "skinny_bf16_gemm",
+        "skinny_w8a8_gemm",
+    ):
+        assert sym in cu, f"missing kernel/binding {sym}"
+
+    # triton_moe should dispatch unclamped SwiGLU+INT8 as well (limit=0.0)
+    moe_src = (
+        REPO_ROOT
+        / "vllm_metax/model_executor/layers/fused_moe/experts/triton_moe.py"
+    ).read_text(encoding="utf-8")
+    assert "float(clamp_lim) if clamp_lim is not None else 0.0" in moe_src
+
+    # Opt-in gate for skinny GEMM defaults to disabled
+    monkeypatch.delenv("KERNVANE_C550_SKINNY_GEMM", raising=False)
+    monkeypatch.delenv("KERNVANE_C550_FAST_DECODE_OPS", raising=False)
+    assert dop.is_c550_skinny_gemm_enabled() is False
+
+    monkeypatch.setenv("KERNVANE_C550_SKINNY_GEMM", "1")
+    assert dop.is_c550_skinny_gemm_enabled() is True
+
+    monkeypatch.setenv("KERNVANE_C550_FAST_DECODE_OPS", "0")
+    assert dop.is_c550_skinny_gemm_enabled() is False
+
+    # CPU tensors must cleanly return False on CUDA guards
+    import torch
+
+    x = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    res = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    w = torch.ones(4096, dtype=torch.bfloat16)
+    assert dop.can_use_fused_add_rmsnorm_int8_quant(x, res, w) is False
+    assert dop.can_use_skinny_bf16_gemm(x, torch.zeros(512, 4096, dtype=torch.bfloat16)) is False
+    assert (
+        dop.can_use_skinny_w8a8_gemm(
+            torch.zeros(4, 4096, dtype=torch.int8),
+            torch.zeros(512, 4096, dtype=torch.int8),
+            torch.ones(4, dtype=torch.float32),
+            torch.ones(512, dtype=torch.float32),
+        )
+        is False
+    )
+

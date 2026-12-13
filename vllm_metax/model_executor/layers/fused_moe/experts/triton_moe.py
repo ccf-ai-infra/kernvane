@@ -650,7 +650,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             fused_int8_act = None
             if (
                 activation == MoEActivation.SILU
-                and self.activation_config.clamp_limit is not None
                 and (
                     self.quant_config.use_int8_w8a8
                     or getattr(self.quant_config, "use_int4_w4a8", False)
@@ -665,14 +664,15 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 and intermediate_cache1.is_cuda
                 and intermediate_cache1.is_contiguous()
                 and (N % 2 == 0)
-                and (N // 2) <= 4096
+                and (((N // 2) % 8 == 0) or (N // 2) <= 4096)
             ):
                 from vllm_metax.ops import c550_decode_ops as _c550_ops
 
                 if _c550_ops.is_c550_fast_decode_ops_enabled():
+                    clamp_lim = self.activation_config.clamp_limit
                     fused_int8_act = _c550_ops.fused_silu_mul_clamp_int8_quant(
                         intermediate_cache1.view(-1, N),
-                        float(self.activation_config.clamp_limit),
+                        float(clamp_lim) if clamp_lim is not None else 0.0,
                     )
 
             if fused_int8_act is not None:
