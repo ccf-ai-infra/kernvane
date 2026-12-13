@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Regression checks for C550 varlen KDA W/U config selection."""
 
 import ast
@@ -38,28 +39,29 @@ def prune():
     return cfgs, hooks["early_config_prune"]
 
 
+@pytest.mark.parametrize("heads", [4, 8, 16])
+@pytest.mark.parametrize("is_varlen", [True, False])
 @pytest.mark.parametrize("length", [64, 13604, 14790, 15040, 16384])
-def test_c550_wu_warmup_and_long_context(monkeypatch, prune, length):
+def test_c550_wu_warmup_and_long_context(monkeypatch, prune, heads, is_varlen, length):
     configs, select = prune
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "MetaX C550")
     args = dict(
-        H=8,
+        H=heads,
         K=128,
         V=128,
         BT=64,
         BK=64,
         BV=64,
-        IS_VARLEN=True,
+        IS_VARLEN=is_varlen,
         T=length,
         k=SimpleNamespace(dtype=torch.bfloat16, device=0),
     )
     chosen = select(configs, {}, **args)
-    assert [(c.num_warps, c.num_stages) for c in chosen] == [(8, 3)]
+    assert [(c.num_warps, c.num_stages) for c in chosen] == [(4, 2), (4, 3)]
     for key, value in [
-        ("H", 16),
-        ("IS_VARLEN", False),
         ("BT", 32),
         ("K", 64),
+        ("V", 64),
         ("k", SimpleNamespace(dtype=torch.float16, device=0)),
     ]:
         assert select(configs, {**args, key: value}) is configs
