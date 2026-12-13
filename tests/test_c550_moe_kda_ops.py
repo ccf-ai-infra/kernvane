@@ -330,9 +330,11 @@ def test_gpu_w8a8_moe_w2_and_w13_parity() -> None:
             for s in range(BM):
                 t = int(sorted_tok[blk * BM + s].item())
                 if t < num_valid:
-                    ot = t // topk
-                    dot = torch.matmul(a13[ot].float(), b13[e].float().t())
-                    ref13[t] = (dot * as13[ot, 0] * bs13[e, :, 0]).to(torch.bfloat16)
+                    orig_tok = t // topk
+                    dot = torch.matmul(a13[orig_tok].float(), b13[e].float().t())
+                    ref13[t] = (dot * as13[orig_tok, 0] * bs13[e, :, 0]).to(
+                        torch.bfloat16
+                    )
         assert (c13.float() - ref13.float()).abs().max().item() <= 5e-2
 
         # Test w2: [num_valid, K=256] x [E, N=512, K=256] with mul_routed_weight=True/False
