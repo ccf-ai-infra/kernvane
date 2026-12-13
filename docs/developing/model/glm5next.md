@@ -58,7 +58,7 @@ Disable globally with `KERNVANE_C550_FAST_DECODE_OPS=0`:
 
 | Switch | Effect |
 | :--- | :--- |
-| `KERNVANE_C550_FAST_MOE_W8A8_W2` | Zero-padding `sdot4` W8A8 MoE `w2` (`K=256, num_valid <= 128`) |
+| `KERNVANE_C550_FAST_MOE_W8A8_W2` | Zero-padding `sdot4` W8A8 MoE `w2` (`K=256, num_valid <= 64`) |
 | `KERNVANE_C550_FAST_MOE_W8A8_W13` | Zero-padding `sdot4` W8A8 MoE `w13` (`K % 2048 == 0, M <= 4`) |
 | `KERNVANE_C550_FAST_RMSNORM_GATED` | HalfWave32 `mxcc` (`rows <= 2048`) + Triton (`rows > 2048`) `FusedRMSNormGated` |
 | `KERNVANE_C550_FAST_KDA_RECURRENT` | Wave64 KDA recurrent decode v3 (`N <= 4` or `N >= 12`) |

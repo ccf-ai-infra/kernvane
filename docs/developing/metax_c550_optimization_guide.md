@@ -13,7 +13,7 @@ or launching any native `mxcc` kernel or multi-GPU benchmark.
 | :--- | :--- | :--- | :--- |
 | HBM Streaming | Large BF16 / INT8 GEMM (`LM_head 4096x19360`) | **1.57 TB/s** (`101 µs`) | `mcblas` ISA kernels with async DMA |
 | W8A8 MoE (`mctlassEx`) | `M >= 32` (`K=4096, N=512` / `K=256, N=4096`) | **1.41–1.46 TB/s** | Already near HBM saturation |
-| W8A8 MoE (`mctlassEx`) | Small `M <= 16` (`BM=16` padded) | **350–940 GB/s** | Padding waste; native zero-padding `sdot4` wins **1.2x–5.5x** |
+| W8A8 MoE (`mctlassEx`) | Small `M <= 8` (`BM=16` padded) | **350–940 GB/s** | Padding waste; native zero-padding `sdot4` wins **1.9x–5.5x** (`M >= 16` stays on Tensor Core `mctlassEx` for skewed routing) |
 | TileLang Elementwise/Fused | `mhc_pre` at 8K Prefill | **1.26 TB/s** (`266.8 µs`) | Decode already `10.04 µs` |
 | MCCL AllReduce (8× C550) | C=1 decode (32 KB), C=8 (256 KB–1 MB), 64 MB | **14.7 µs** / **32–42 µs** / **237 GB/s** BusBW | Default `FC8` + `FC8_LL` is optimal |
 
@@ -24,7 +24,7 @@ out-of-regime shapes transparently fall back to the vendor library.
 
 | Component | Module / Entry Point | Fast-Path Regime | Single-GPU Speedup | Default / Switch |
 | :--- | :--- | :--- | :--- | :--- |
-| W8A8 MoE `w2` (`sdot4` zero-padding) | `vllm_metax/ops/c550_moe_kda_ops.py` | `K=256, BM=16, topk=1, num_valid <= 128` (`M <= 16`) | **5.47x** (`M=1`), **2.68x** (`M=4`), **1.93x** (`M=8`), **1.16x–1.29x** (`M=16`, `1,259 GB/s`) | Default ON (`KERNVANE_C550_FAST_MOE_W8A8_W2`) |
+| W8A8 MoE `w2` (`sdot4` zero-padding) | `vllm_metax/ops/c550_moe_kda_ops.py` | `K=256, BM=16, topk=1, num_valid <= 64` (`M <= 8`) | **5.47x** (`M=1`), **2.68x** (`M=4`), **1.93x** (`M=8`); `M >= 16` (`num_valid >= 128`) falls back to `mctlassEx` | Default ON (`KERNVANE_C550_FAST_MOE_W8A8_W2`) |
 | W8A8 MoE `w13` (`sdot4` zero-padding) | `vllm_metax/ops/c550_moe_kda_ops.py` | `K % 2048 == 0, BM=16, topk > 1, M <= 4` | **2.12x** (`M=1`), **1.42x** (`M=4`) | Default ON (`KERNVANE_C550_FAST_MOE_W8A8_W13`) |
 | `FusedRMSNormGated` (HalfWave32 + Triton) | `vllm_metax/registry/custom_ops/layernorm.py` | `D=128, BF16`: `mxcc` for `rows <= 2048`, Triton for `rows > 2048` | **12.0x** vs PyTorch (`1.27x` vs Triton) on Decode; **7.76x** on 8K Prefill | Default ON (`KERNVANE_C550_FAST_RMSNORM_GATED`) |
 | Wave64 KDA Recurrent Decode v3 | `vllm_metax/models/glm5next/metax/ops/third_party/kda/kernels.py` | `K=128, V=128, BF16`, `N <= 4` or `N >= 12` | **1.59x** (`C=1`), **1.11x** (`C=4`), **1.37x** (`C=16`) | Default ON (`KERNVANE_C550_FAST_KDA_RECURRENT`) |
