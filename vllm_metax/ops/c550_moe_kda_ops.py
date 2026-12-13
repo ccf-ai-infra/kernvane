@@ -8,7 +8,7 @@ shared library is available, and fall back transparently when disabled or when
 inputs fall outside the verified fast-path regime.
 
 Environment controls (all default to ``1`` unless ``KERNVANE_C550_FAST_DECODE_OPS=0``):
-- ``KERNVANE_C550_FAST_MOE_W8A8_W2``: zero-padding active-block sdot4 MoE w2 (K=256, num_valid <= 128)
+- ``KERNVANE_C550_FAST_MOE_W8A8_W2``: zero-padding active-block sdot4 MoE w2 (K=256, num_valid <= 64)
 - ``KERNVANE_C550_FAST_MOE_W8A8_W13``: zero-padding active-block sdot4 MoE w13 (K % 2048 == 0, M <= 4)
 - ``KERNVANE_C550_FAST_RMSNORM_GATED``: HalfWave32 BF16 D=128 FusedRMSNormGated (and Triton prefill fallback)
 - ``KERNVANE_C550_FAST_KDA_RECURRENT``: Wave64 KDA recurrent decode (N <= 4 or N >= 12)
@@ -38,7 +38,7 @@ CSRC_PATH = Path(__file__).resolve().parent / "csrc" / "c550_moe_kda_ops.cu"
 DEFAULT_SO_PATH = Path(__file__).resolve().parent / "_c550_moe_kda_ops.so"
 
 MAX_RMSNORM_GATED_NATIVE_ROWS = 2048
-MAX_MOE_W2_VALID_TOKENS = 128
+MAX_MOE_W2_VALID_TOKENS = 64
 MAX_MOE_W13_M = 4
 MAX_KDA_BMM_TOKENS = 64
 

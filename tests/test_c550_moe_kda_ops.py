@@ -154,21 +154,36 @@ def test_w8a8_moe_w2_and_w13_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ops_mod.can_use_fast_w8a8_moe_w2(
         a_w2, b_w2, c_w2, as_w2, bs_w2, None, None, tok_ids, exp_ids, ntp, 1, False
     )
-    # Boundary: num_valid=129 should fall back to mctlass
-    assert not ops_mod.can_use_fast_w8a8_moe_w2(
-        _FakeCudaTensor((129, 256), torch.int8),
+    # Boundary: num_valid=64 hits fast path; num_valid=65 (and 128) fall back to mctlass
+    assert ops_mod.can_use_fast_w8a8_moe_w2(
+        _FakeCudaTensor((64, 256), torch.int8),
         b_w2,
-        _FakeCudaTensor((129, 4096), torch.bfloat16),
-        _FakeCudaTensor((129, 1), torch.float32),
+        _FakeCudaTensor((64, 4096), torch.bfloat16),
+        _FakeCudaTensor((64, 1), torch.float32),
         bs_w2,
         None,
-        _FakeCudaTensor((129,), torch.float32),
+        _FakeCudaTensor((64,), torch.float32),
         tok_ids,
         exp_ids,
         ntp,
         1,
         True,
     )
+    for over_valid in (65, 128):
+        assert not ops_mod.can_use_fast_w8a8_moe_w2(
+            _FakeCudaTensor((over_valid, 256), torch.int8),
+            b_w2,
+            _FakeCudaTensor((over_valid, 4096), torch.bfloat16),
+            _FakeCudaTensor((over_valid, 1), torch.float32),
+            bs_w2,
+            None,
+            _FakeCudaTensor((over_valid,), torch.float32),
+            tok_ids,
+            exp_ids,
+            ntp,
+            1,
+            True,
+        )
     # Non-null bias must fall back
     assert not ops_mod.can_use_fast_w8a8_moe_w2(
         a_w2, b_w2, c_w2, as_w2, bs_w2, bs_w2, tw_w2, tok_ids, exp_ids, ntp, 1, True
