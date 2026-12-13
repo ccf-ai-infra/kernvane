@@ -522,6 +522,22 @@ def chunk_kda_scaled_dot_kkt_fwd(
     return A, Aqk
 
 
+def _prune_kda_wu_configs(configs, named_args, **kwargs):
+    # On C550 the 8-warp, 2-stage variant can corrupt long varlen W/U
+    # recomputation. T is not in the tuning key: guard the whole bucket,
+    # including short warmups, rather than branching on the current length.
+    args = {**named_args, **kwargs}
+    if (
+        args["IS_VARLEN"]
+        and (args["H"], args["K"], args["V"]) == (8, 128, 128)
+        and (args["BT"], args["BK"], args["BV"]) == (64, 64, 64)
+        and args["k"].dtype == torch.bfloat16
+        and "C550" in torch.cuda.get_device_name(args["k"].device).upper()
+    ):
+        return [c for c in configs if c.num_warps == 8 and c.num_stages == 3]
+    return configs
+
+
 @triton.heuristics(
     {
         "STORE_QG": lambda args: args["qg"] is not None,
@@ -535,6 +551,7 @@ def chunk_kda_scaled_dot_kkt_fwd(
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
+    prune_configs_by={"early_config_prune": _prune_kda_wu_configs},
     key=["H", "K", "V", "BT", "BK", "BV", "IS_VARLEN"],
 )
 @triton.jit(do_not_specialize=["T"])
