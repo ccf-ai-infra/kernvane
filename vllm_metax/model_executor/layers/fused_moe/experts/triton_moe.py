@@ -28,6 +28,7 @@ from vllm_metax.model_executor.layers.fused_moe.fused_moe import (
     invoke_fused_moe_wna16_triton_kernel,
     try_get_optimal_moe_config,
 )
+from vllm_metax.ops.c550_prefill_ops import is_fast_moe_sum_enabled
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
@@ -829,7 +830,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         if expert_map is not None:
             ops.moe_sum(input, output, topk_ids, expert_map)
         elif (
-            os.environ.get("KERNVANE_SAGE21_FAST_MOE_SUM", "0") == "1"
+            is_fast_moe_sum_enabled()
             and input.ndim == 3
             and input.shape[1] == 8
             and input.shape[2] == 4096

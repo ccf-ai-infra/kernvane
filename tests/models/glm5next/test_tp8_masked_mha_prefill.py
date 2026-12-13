@@ -41,7 +41,7 @@ def test_tp8_gates_enabled_in_source():
         REPO_ROOT
         / "vllm_metax/model_executor/layers/attention/_kernvane_prefill_int8_masked_serving.py"
     ).read_text()
-    assert "q.shape[1] in (8,HEADS)" in serving
+    assert "q.shape[1] in (8, HEADS)" in serving
     assert "ctx <= 32768" in serving
     assert "hit_varlen" in serving
     assert "row_stride_blk" in serving

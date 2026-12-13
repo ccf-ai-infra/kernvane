@@ -68,15 +68,24 @@ Disable globally with `KERNVANE_C550_FAST_DECODE_OPS=0`:
 | `KERNVANE_C550_FAST_MHC_DECODE` | Native SK=64 MMA mHC post + prenorm decode |
 | `KERNVANE_MTP_LOCAL_ARGMAX` | Auto-enable vocab-parallel local argmax for TP > 1 greedy MTP/EAGLE drafting (`O(2*TP)` vs `O(vocab)`) |
 
-### Opt-In Prefill & Specialized Switches (Default OFF)
+### Default-ON C550 Prefill Ops
+
+Disable globally with `KERNVANE_C550_FAST_PREFILL_OPS=0` (or disable any single
+switch individually by setting it to `0`):
 
 | Switch | Effect |
 | :--- | :--- |
-| `KERNVANE_SAGE21_MASKED_MHA=1` | Block-skipping CTK64 Masked MHA (`D=256`) for sparse MLA Prefill (`3.8x` at 8K) |
-| `KERNVANE_SAGE21_FAST_KDA_KKT=1` | Balanced 10-pair Tensor-Core KDA intra-chunk KKT (`4.46x`) |
-| `KERNVANE_SAGE21_FAST_SOLVE_TRIL=1` | Parallel 4-block `16x16` triangular inverse (`1.30x–1.42x`) |
-| `KERNVANE_SAGE21_FAST_MHC=1` | Fused Triton mHC post + cached BF16 prenorm GEMM (`1.64x` on Prefill) |
-| `KERNVANE_SAGE21_FAST_MOE_SUM=1` | Vectorized top-8 MoE reduction (`H=4096, T >= 256`) |
+| `KERNVANE_SAGE21_FAST_KDA_KKT` | Balanced 10-pair Tensor-Core KDA intra-chunk KKT (`4.46x`) |
+| `KERNVANE_SAGE21_FAST_SOLVE_TRIL` | Parallel 4-block `16x16` triangular inverse (`1.30x–1.42x`) |
+| `KERNVANE_SAGE21_FAST_MHC` | Fused Triton mHC post + cached BF16 prenorm GEMM (`1.64x` on Prefill) |
+| `KERNVANE_SAGE21_FAST_MOE_SUM` | Vectorized top-8 MoE reduction (`H=4096, T >= 256`) |
+| `KERNVANE_PREFILL_MASKED_INT8_BITMAP` | INT8 656B KV Masked MHA prefill (single-shot capped at `ctx <= 32768` by default via `KERNVANE_PREFILL_MASKED_INT8_MAX_CTX`; `ctx > 32768` falls back cleanly to absorbed MQA) |
+
+### Opt-In Specialized Switches (Default OFF)
+
+| Switch | Effect |
+| :--- | :--- |
+| `KERNVANE_SAGE21_MASKED_MHA=1` | Block-skipping CTK64 Masked MHA (`D=256`) for BF16 sparse MLA Prefill (`3.8x` at 8K) |
 | `KERNVANE_SAGE21_W4A8_A2=1` | Multi-row SwiGLU + INT8 activation quant for TP4 W4A8 MoE |
 | `KERNVANE_SAGE21_DENSE_MLA_2K=1` | Dense causal FlashAttention prefix fast path for `<= 2K` sparse MLA |
 | `VLLM_METAX_KPOOL_PAGED_DECODE=1` | Fused KPool4 paged decode slot mapping (pure decode, batch size 1 only) |

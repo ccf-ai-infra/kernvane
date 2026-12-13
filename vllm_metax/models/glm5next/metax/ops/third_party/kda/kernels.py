@@ -11,8 +11,6 @@
 # ruff: noqa: E501
 
 
-import os
-
 import torch
 
 from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
@@ -32,6 +30,10 @@ from vllm_metax.models.glm5next.metax.ops.third_party.kda.fused_recurrent import
     token_stride,
 )
 from vllm_metax.ops.c550_moe_kda_ops import try_fast_kda_recurrent_k128
+from vllm_metax.ops.c550_prefill_ops import (
+    is_fast_kda_kkt_enabled,
+    is_fast_solve_tril_enabled,
+)
 
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if is_amd else [4, 8, 16, 32]
@@ -454,7 +456,7 @@ def chunk_kda_scaled_dot_kkt_fwd(
     NT = cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     if (
-        os.environ.get("KERNVANE_SAGE21_FAST_KDA_KKT", "0") == "1"
+        is_fast_kda_kkt_enabled()
         and BT == 64
         and K == 128
         and T >= 64
@@ -999,10 +1001,7 @@ def _chunk_kda_fwd_with_cumulative_g(
         chunk_size=chunk_size,
         output_dtype=torch.float32,
     )
-    if (
-        os.environ.get("KERNVANE_SAGE21_FAST_SOLVE_TRIL", "0") == "1"
-        and A.shape[-1] == 64
-    ):
+    if is_fast_solve_tril_enabled() and A.shape[-1] == 64:
         from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
             fast_solve_tril_64,
         )
