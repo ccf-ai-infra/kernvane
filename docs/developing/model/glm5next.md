@@ -66,6 +66,7 @@ Disable globally with `KERNVANE_C550_FAST_DECODE_OPS=0`:
 | `KERNVANE_C550_MLA_INT8_DECODE` | Native `H=8/16` INT8 656B KV Sparse MLA decode (`T <= 65535`) |
 | `KERNVANE_C550_FAST_MOE_ALIGN` | Single-CTA wave64 MoE align + sort |
 | `KERNVANE_C550_FAST_MHC_DECODE` | Native SK=64 MMA mHC post + prenorm decode |
+| `KERNVANE_MTP_LOCAL_ARGMAX` | Auto-enable vocab-parallel local argmax for TP > 1 greedy MTP/EAGLE drafting (`O(2*TP)` vs `O(vocab)`) |
 
 ### Opt-In Prefill & Specialized Switches (Default OFF)
 
