@@ -11,19 +11,17 @@ from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
-import re
 import shutil
 import sys
 from typing import Any
 
-_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTP]?B)\s*$", re.IGNORECASE)
-_SIZE_UNIT_GB = {
-    "KB": 1.0 / (1024.0 * 1024.0),
-    "MB": 1.0 / 1024.0,
-    "GB": 1.0,
-    "TB": 1024.0,
-    "PB": 1024.0 * 1024.0,
-}
+_SIZE_UNIT_GB = (
+    ("PB", 1024.0 * 1024.0),
+    ("TB", 1024.0),
+    ("GB", 1.0),
+    ("MB", 1.0 / 1024.0),
+    ("KB", 1.0 / (1024.0 * 1024.0)),
+)
 
 
 def standalone_store_connector() -> dict[str, str]:
@@ -59,13 +57,20 @@ def prefill_connector(point_to_point: dict[str, Any]) -> dict[str, Any]:
 
 def parse_size_gb(size_str: str) -> float:
     """Parse a human size string such as ``8GB`` or ``512MB`` into gigabytes."""
-    match = _SIZE_RE.match(size_str)
-    if not match:
-        raise ValueError(f"Invalid size string: {size_str!r} (expected e.g. '8GB')")
-    value = float(match.group(1))
-    if value <= 0:
-        raise ValueError(f"Size must be positive: {size_str!r}")
-    return value * _SIZE_UNIT_GB[match.group(2).upper()]
+    cleaned = size_str.strip().upper()
+    for suffix, factor in _SIZE_UNIT_GB:
+        if cleaned.endswith(suffix):
+            num_part = cleaned[: -len(suffix)].strip()
+            try:
+                value = float(num_part)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid size string: {size_str!r} (expected e.g. '8GB')"
+                ) from exc
+            if value <= 0:
+                raise ValueError(f"Size must be positive: {size_str!r}")
+            return value * factor
+    raise ValueError(f"Invalid size string: {size_str!r} (expected e.g. '8GB')")
 
 
 def local_dram_store(
