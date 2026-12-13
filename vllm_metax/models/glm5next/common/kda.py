@@ -54,6 +54,10 @@ from vllm_metax.models.glm5next.metax.ops.third_party.kda import (
     chunk_kda_with_fused_gate,
     fused_recurrent_kda,
 )
+from vllm_metax.ops.c550_moe_kda_ops import (
+    MAX_KDA_BMM_TOKENS,
+    is_c550_fast_kda_bmm_enabled,
+)
 
 
 class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
@@ -294,6 +298,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Lazily-built merged q|k|v conv weight (built on first forward, after
         # weights are loaded). See _forward.
         self._merged_conv_weight: torch.Tensor | None = None
+        # Lazily-built stacked [f_b_proj.weight.T, g_b_proj.weight.T] for small-M bmm.
+        self._merged_fg_b_weight: torch.Tensor | bool | None = None
 
         self.A_log = nn.Parameter(
             torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32)
@@ -471,12 +477,55 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # / spec-verify steps then skip the _cast_sigmoid kernel and its fp32
         # intermediate entirely.
         beta = beta_raw.unsqueeze(0)
-        g1 = self.f_b_proj(f_a)[0]
-        g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
 
-        g_proj_states = self.g_b_proj(g_a)[0]
-        # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
-        g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
+        merged_fg_b: torch.Tensor | bool | None = False
+        if (
+            num_tokens <= MAX_KDA_BMM_TOKENS
+            and is_c550_fast_kda_bmm_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            merged_fg_b = self._merged_fg_b_weight
+            if merged_fg_b is None:
+                fb = self.f_b_proj
+                gb = self.g_b_proj
+                if (
+                    hasattr(fb, "weight")
+                    and hasattr(gb, "weight")
+                    and getattr(fb, "bias", None) is None
+                    and getattr(gb, "bias", None) is None
+                    and fb.weight.dtype == torch.bfloat16
+                    and gb.weight.dtype == torch.bfloat16
+                    and fb.weight.shape == gb.weight.shape
+                ):
+                    merged_fg_b = torch.stack(
+                        [
+                            fb.weight.t().contiguous(),
+                            gb.weight.t().contiguous(),
+                        ],
+                        dim=0,
+                    )
+                    self._merged_fg_b_weight = merged_fg_b
+                else:
+                    self._merged_fg_b_weight = False
+                    merged_fg_b = False
+
+        if isinstance(merged_fg_b, torch.Tensor):
+            qkv_beta_end = 3 * self.local_projection_size + self.local_num_heads
+            fg_a = projected[..., qkv_beta_end:]
+            fg_out = torch.bmm(
+                fg_a.view(num_tokens, 2, self.head_dim).transpose(0, 1),
+                merged_fg_b,
+            )
+            g1 = fg_out[0].reshape(1, num_tokens, self.local_num_heads, self.head_dim)
+            # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
+            g2 = fg_out[1].reshape(num_tokens, self.local_num_heads, self.head_dim)
+        else:
+            g1 = self.f_b_proj(f_a)[0]
+            g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
+
+            g_proj_states = self.g_b_proj(g_a)[0]
+            # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
+            g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),

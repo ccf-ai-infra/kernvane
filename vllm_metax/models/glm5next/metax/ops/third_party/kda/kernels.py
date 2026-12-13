@@ -31,6 +31,7 @@ from vllm_metax.models.glm5next.metax.ops.third_party.kda.fused_recurrent import
     fused_recurrent_gated_delta_rule_fwd_kernel,
     token_stride,
 )
+from vllm_metax.ops.c550_moe_kda_ops import try_fast_kda_recurrent_k128
 
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if is_amd else [4, 8, 16, 32]
@@ -56,6 +57,29 @@ def fused_recurrent_kda_fwd(
     compute_gate: bool = False,
     lower_bound: float | None = -5.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    fast_res = try_fast_kda_recurrent_k128(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        inplace_final_state=inplace_final_state,
+        cu_seqlens=cu_seqlens,
+        ssm_state_indices=ssm_state_indices,
+        num_accepted_tokens=num_accepted_tokens,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        out=out,
+        sigmoid_beta=sigmoid_beta,
+        a_log=a_log,
+        g_bias=g_bias,
+        compute_gate=compute_gate,
+        lower_bound=lower_bound,
+    )
+    if fast_res is not None:
+        return fast_res
+
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1

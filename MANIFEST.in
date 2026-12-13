@@ -1,2 +1,3 @@
 recursive-include vllm_metax/model_executor/layers/fused_moe/configs *.json
 recursive-include vllm_metax/models/glm5next/metax/csrc *.cu *.cuh
+recursive-include vllm_metax/ops/csrc *.cu *.cuh
