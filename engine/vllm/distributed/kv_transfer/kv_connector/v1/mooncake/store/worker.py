@@ -32,6 +32,7 @@ from vllm.distributed import (
     get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -1045,6 +1046,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self.request_queue.task_done()
 
 
+def _mooncake_env_enabled(name: str, default: str = "1") -> bool:
+    raw = os.environ.get(name)
+    val = (default if raw is None or raw.strip() == "" else raw).strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
 class KVCacheStoreRecvingThread(KVTransferThread):
     """Background thread for loading KV cache blocks from the store."""
 
@@ -1061,6 +1068,12 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         request_queue: queue.Queue[Any] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        tp_size: int = 1,
+        group_sharded_tp_load: Sequence[bool] | None = None,
+        record_sharded_plan: Callable[
+            [str, list[tuple[int, list[list[int]]]]], None
+        ]
+        | None = None,
     ):
         super().__init__(
             store,
@@ -1072,6 +1085,13 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             record_operation=record_operation,
             request_queue=request_queue,
         )
+        self.tp_size = tp_size
+        self.group_sharded_tp_load = (
+            list(group_sharded_tp_load)
+            if group_sharded_tp_load is not None
+            else [False] * len(token_databases)
+        )
+        self._record_sharded_plan_cb = record_sharded_plan
         self.group_participates = (
             list(group_participates)
             if group_participates is not None
@@ -1143,18 +1163,33 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         size_list: list[list[int]] = []
         key_list: list[str] = []
         block_id_list: list[int] = []
+        sharded_plan: list[tuple[int, list[list[int]]]] = []
         for g_idx, db in enumerate(self.token_databases):
             if not self.group_participates[g_idx]:
                 continue
             mask = load_mask_per_group[g_idx]
             chunks: list[tuple[int, int]] = []
             store_shard_ids: list[StoreShardId] = []
+            use_sharded = self.group_sharded_tp_load[g_idx]
+            rank_block_ids: list[list[int]] | None = (
+                [[] for _ in range(self.tp_size)] if use_sharded else None
+            )
             for start, end, block_hash in db.process_tokens(
                 token_len, req_meta.block_hashes, mask_num
             ):
                 chunk_idx = start // db.block_size
                 if chunk_idx >= len(mask) or not mask[chunk_idx]:
                     continue
+                if use_sharded:
+                    assert rank_block_ids is not None
+                    # Match KVCacheStoreSendingThread's stripe owner:
+                    # rank r stores chunk_idx where chunk_idx % tp == (r + g) % tp.
+                    owner_rank = (chunk_idx - g_idx) % self.tp_size
+                    rank_block_ids[owner_rank].append(
+                        req_meta.block_ids[g_idx][chunk_idx]
+                    )
+                    if owner_rank != self.tp_rank:
+                        continue
                 boundary_tokens = (
                     tail_key_boundaries.get(g_idx) if end == token_len else None
                 )
@@ -1166,6 +1201,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     key_list.append(db.store_layout.key_for(store_shard_id, block_hash))
                     chunks.append((start, end))
                     store_shard_ids.append(store_shard_id)
+            if use_sharded and rank_block_ids is not None and any(rank_block_ids):
+                sharded_plan.append((g_idx, rank_block_ids))
             g_addrs, g_sizes, g_block_ids = db.store_layout.prepare_values(
                 chunks,
                 req_meta.block_ids[g_idx],
@@ -1174,6 +1211,14 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             addr_list.extend(g_addrs)
             size_list.extend(g_sizes)
             block_id_list.extend(g_block_ids)
+
+        if sharded_plan and self._record_sharded_plan_cb is not None:
+            self._record_sharded_plan_cb(req_id, sharded_plan)
+
+        if not key_list:
+            self.set_finished_request(req_id)
+            self.request_queue.task_done()
+            return
 
         # Rotate aligned lists by tp_rank for load balancing.
         rotation = self.tp_rank % len(key_list)
@@ -1439,6 +1484,23 @@ class MooncakeStoreWorker:
             )
         if preferred_segment is not None:
             self.store_replicate_config.preferred_segment = preferred_segment
+        elif (
+            store_config.mode == "embedded"
+            and store_config.protocol == "tcp"
+            and not store_config.enable_offload
+            and _mooncake_env_enabled("VLLM_MOONCAKE_LOCAL_PREFERRED_SEGMENT", "1")
+        ):
+            # Keep each rank's striped PUTs inside its own local host DRAM
+            # segment so local MC_STORE_MEMCPY avoids loopback TCP copies.
+            local_seg = self.store.get_hostname()
+            if local_seg:
+                self.store_replicate_config.preferred_segment = local_seg
+                logger.info(
+                    "Mooncake embedded TCP mode: pinning rank %d puts to local "
+                    "segment %s for zero-TCP MC_STORE_MEMCPY",
+                    self.tp_rank,
+                    local_seg,
+                )
 
         logger.info(
             "Mooncake mode=%s (global_segment_size=%d, local_buffer_size=%d, "
@@ -1533,6 +1595,30 @@ class MooncakeStoreWorker:
         )
         self.token_dbs = self._build_token_databases(metadata, store_layout_cls)
         self._init_lookup_key_prefixes()
+        self._sharded_sync_lock = threading.Lock()
+        self._sharded_sync_plans: dict[str, list[tuple[int, list[list[int]]]]] = {}
+        self._group_sync_tensors: dict[int, list[torch.Tensor]] = {}
+        sharded_tp_load_enabled = (
+            _mooncake_env_enabled("VLLM_MOONCAKE_SHARDED_TP_LOAD", "1")
+            and self.tp_size > 1
+            and self.dcp_size == 1
+            and self.pcp_size == 1
+        )
+        self._group_sharded_tp_load: list[bool] = [
+            sharded_tp_load_enabled
+            and self._kv_cache_groups[g_idx].kv_cache_spec.prefix_cacheable
+            and not self._kv_cache_groups[g_idx].host_resident
+            and self._group_tp_replication_factors[g_idx] == self.tp_size
+            and len(db.store_layout.local_shard_ids) == 1
+            for g_idx, db in enumerate(self.token_dbs)
+        ]
+        if any(self._group_sharded_tp_load):
+            logger.info(
+                "Mooncake TP%d sharded replicated-KV load + AllGather enabled "
+                "for groups=%s",
+                self.tp_size,
+                [i for i, v in enumerate(self._group_sharded_tp_load) if v],
+            )
 
     def _supports_tp_sharded_store_layout(
         self,
@@ -1880,6 +1966,25 @@ class MooncakeStoreWorker:
             num_device_segments,
         )
 
+        # Record per-group GPU KV cache tensors for TP sharded-load AllGather.
+        for g_idx, group in enumerate(self._kv_cache_groups):
+            if not self._group_sharded_tp_load[g_idx]:
+                continue
+            group_tensors: list[torch.Tensor] = []
+            seen_data_ptrs: set[int] = set()
+            for layer_name in group.layer_names:
+                if layer_name not in kv_caches:
+                    continue
+                cache = group_kernel_blocks(
+                    _repr_tensor(kv_caches[layer_name]), self.num_blocks
+                )
+                ptr = cache.data_ptr()
+                if ptr in seen_data_ptrs:
+                    continue
+                seen_data_ptrs.add(ptr)
+                group_tensors.append(cache)
+            self._group_sync_tensors[g_idx] = group_tensors
+
         # Start transfer threads
         if self.can_put:
             ready_event_sending = threading.Event()
@@ -1923,6 +2028,9 @@ class MooncakeStoreWorker:
                     for group in self._kv_cache_groups
                 ],
                 is_hma_required=self._is_hma_required,
+                tp_size=self.tp_size,
+                group_sharded_tp_load=self._group_sharded_tp_load,
+                record_sharded_plan=self._record_sharded_sync_plan,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -1933,6 +2041,155 @@ class MooncakeStoreWorker:
         logger.info(
             "Started %d Mooncake KV-load receive thread(s)", self.num_recv_threads
         )
+
+    def _record_sharded_sync_plan(
+        self, req_id: str, plan: list[tuple[int, list[list[int]]]]
+    ) -> None:
+        with self._sharded_sync_lock:
+            self._sharded_sync_plans[req_id] = plan
+
+    def sync_sharded_loads(self, req_ids: Sequence[str]) -> None:
+        """AllGather sharded replicated-KV stripes across TP ranks on GPU."""
+        if self._capacity_only or not any(self._group_sharded_tp_load):
+            return
+        tp_group = get_tp_group()
+        sync_start = time.perf_counter()
+        total_synced_bytes = 0
+        total_synced_blocks = 0
+        for req_id in req_ids:
+            with self._sharded_sync_lock:
+                plan = self._sharded_sync_plans.pop(req_id, None)
+            if not plan:
+                continue
+            for g_idx, rank_block_ids in plan:
+                max_k = max(len(ids) for ids in rank_block_ids)
+                if max_k == 0:
+                    continue
+                tensors = self._group_sync_tensors.get(g_idx)
+                if not tensors:
+                    continue
+                my_ids = rank_block_ids[self.tp_rank]
+                pad_id = my_ids[-1] if my_ids else 0
+                my_ids_padded = (
+                    my_ids
+                    if len(my_ids) == max_k
+                    else [*my_ids, *([pad_id] * (max_k - len(my_ids)))]
+                )
+                # Group layers with identical per-block byte size so all layers
+                # are coalesced into a single large MetaXLink AllGather per chunk.
+                buckets: dict[int, list[torch.Tensor]] = {}
+                for cache in tensors:
+                    row_bytes = cache[0].numel() * cache.element_size()
+                    buckets.setdefault(row_bytes, []).append(cache)
+
+                for row_bytes, bucket_tensors in buckets.items():
+                    dev = bucket_tensors[0].device
+                    num_layers = len(bucket_tensors)
+                    per_block_all_layers = num_layers * row_bytes
+                    # Cap transient AllGather buffer to <= 512 MiB.
+                    chunk_blocks = max(
+                        1,
+                        (512 * 1024 * 1024)
+                        // max(1, self.tp_size * per_block_all_layers),
+                    )
+                    # Choose the widest aligned view dtype (16B complex128 or
+                    # 8B int64) for index_select / index_copy_ so GPU kernels
+                    # use 128-bit/64-bit vectorized loads instead of 1B uint8
+                    # copies (~10x faster on C550), while passing uint8 to
+                    # MCCL all_gather for universal collective compatibility.
+                    if row_bytes % 16 == 0:
+                        copy_dtype = torch.complex128
+                        row_copy_elems = row_bytes // 16
+                    elif row_bytes % 8 == 0:
+                        copy_dtype = torch.int64
+                        row_copy_elems = row_bytes // 8
+                    else:
+                        copy_dtype = torch.uint8
+                        row_copy_elems = row_bytes
+
+                    for off in range(0, max_k, chunk_blocks):
+                        c = min(chunk_blocks, max_k - off)
+                        my_idx_t = torch.tensor(
+                            my_ids_padded[off : off + c],
+                            dtype=torch.long,
+                            device=dev,
+                        )
+                        peer_dst_tensors: list[tuple[int, int, torch.Tensor]] = []
+                        chunk_other_blocks = 0
+                        for src_rank in range(self.tp_size):
+                            if src_rank == self.tp_rank:
+                                continue
+                            o_ids = rank_block_ids[src_rank][off : off + c]
+                            if not o_ids:
+                                continue
+                            peer_dst_tensors.append(
+                                (
+                                    src_rank,
+                                    len(o_ids),
+                                    torch.tensor(o_ids, dtype=torch.long, device=dev),
+                                )
+                            )
+                            chunk_other_blocks += len(o_ids)
+
+                        # Shape [num_layers, c, row_bytes]: every per-layer slice
+                        # send_v[li] and recv_v[src_rank, li, :n_src] is
+                        # contiguous, avoiding redundant intermediate copies.
+                        send_u8 = torch.empty(
+                            (num_layers, c, row_bytes),
+                            dtype=torch.uint8,
+                            device=dev,
+                        )
+                        send_v = send_u8.view(copy_dtype).view(
+                            num_layers, c, row_copy_elems
+                        )
+                        cache_views: list[torch.Tensor | None] = []
+                        for li, cache in enumerate(bucket_tensors):
+                            if cache.is_contiguous():
+                                cache_v = (
+                                    cache.reshape(cache.shape[0], -1)
+                                    .view(torch.uint8)
+                                    .view(copy_dtype)
+                                )
+                                cache_views.append(cache_v)
+                                torch.index_select(cache_v, 0, my_idx_t, out=send_v[li])
+                            else:
+                                cache_views.append(None)
+                                selected = cache.index_select(0, my_idx_t).contiguous()
+                                send_u8[li].copy_(
+                                    selected.reshape(c, -1).view(torch.uint8)
+                                )
+                        recv_u8 = tp_group.all_gather(send_u8, dim=0).view(
+                            self.tp_size, num_layers, c, row_bytes
+                        )
+                        if not peer_dst_tensors:
+                            continue
+                        recv_v = recv_u8.view(copy_dtype).view(
+                            self.tp_size, num_layers, c, row_copy_elems
+                        )
+                        for li, cache in enumerate(bucket_tensors):
+                            cache_v = cache_views[li]
+                            if cache_v is not None:
+                                for src_rank, n_src, dst_idx_t in peer_dst_tensors:
+                                    cache_v.index_copy_(
+                                        0, dst_idx_t, recv_v[src_rank, li, :n_src]
+                                    )
+                            else:
+                                for src_rank, n_src, dst_idx_t in peer_dst_tensors:
+                                    layer_src = (
+                                        recv_u8[src_rank, li, :n_src]
+                                        .view(cache.dtype)
+                                        .reshape(n_src, *cache.shape[1:])
+                                    )
+                                    cache.index_copy_(0, dst_idx_t, layer_src)
+                        total_synced_bytes += chunk_other_blocks * per_block_all_layers
+                        total_synced_blocks += chunk_other_blocks * num_layers
+        if total_synced_bytes > 0:
+            self._record_kv_connector_operation(
+                "load_tp_allgather",
+                time.perf_counter() - sync_start,
+                total_synced_blocks,
+                num_bytes=total_synced_bytes,
+            )
 
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async loads.
@@ -2075,6 +2332,12 @@ class MooncakeStoreWorker:
 
         for req_id in meta.preempted_req_ids:
             self.kv_send_thread.delete_finished_stored_request(req_id)
+            with self._sharded_sync_lock:
+                self._sharded_sync_plans.pop(req_id, None)
+
+        for req_id in finished_req_ids:
+            with self._sharded_sync_lock:
+                self._sharded_sync_plans.pop(req_id, None)
 
         for req_id in finished_req_ids | self.finished_store_req:
             if self.kv_send_thread.stored_requests.get(req_id):

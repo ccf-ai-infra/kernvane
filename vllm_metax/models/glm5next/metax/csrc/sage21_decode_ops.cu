@@ -7,10 +7,10 @@
 #undef __CUDA_NO_BFLOAT16_CONVERSIONS__
 #undef __CUDA_NO_HALF2_OPERATORS__
 
-#include "c550_primitives.cuh"
-
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
+
+#include "c550_primitives.cuh"
 
 using namespace kernvane::c550;
 
@@ -1331,15 +1331,48 @@ __device__ __forceinline__ uint16_t c550_f32_to_bf16_rn(float val) {
   return static_cast<uint16_t>(u >> 16);
 }
 
-template <int H, bool DIRECT_OUT>
+__device__ __forceinline__ uint32_t c550_i8x2_to_bf16x2_exact(int8_t a,
+                                                              int8_t b) {
+  // Every int8 in [-128, 127] has <= 7 significant mantissa bits, so the top
+  // 16 bits of its IEEE-754 fp32 representation are exact in BF16.
+  uint32_t ua = __float_as_uint(static_cast<float>(a));
+  uint32_t ub = __float_as_uint(static_cast<float>(b));
+  return __builtin_mxc_byte_perm(ub, ua, 0x07060302);
+}
+
+__device__ __forceinline__ uint4 c550_unpack_u32x2_to_bf16x8(uint32_t w0,
+                                                             uint32_t w1) {
+  uint4 out;
+  out.x = c550_i8x2_to_bf16x2_exact(static_cast<int8_t>(w0),
+                                    static_cast<int8_t>(w0 >> 8));
+  out.y = c550_i8x2_to_bf16x2_exact(static_cast<int8_t>(w0 >> 16),
+                                    static_cast<int8_t>(w0 >> 24));
+  out.z = c550_i8x2_to_bf16x2_exact(static_cast<int8_t>(w1),
+                                    static_cast<int8_t>(w1 >> 8));
+  out.w = c550_i8x2_to_bf16x2_exact(static_cast<int8_t>(w1 >> 16),
+                                    static_cast<int8_t>(w1 >> 24));
+  return out;
+}
+
+template <int H, bool DIRECT_OUT, bool HAS_ROPE>
 __global__ void sparse_mla_int8_656_decode_kernel(
     const uint16_t* __restrict__ Q, const uint8_t* __restrict__ KV,
     const int32_t* __restrict__ Indices, float* __restrict__ PartialO,
     float* __restrict__ PartialLSE, uint16_t* __restrict__ Out,
-    float* __restrict__ OutLSE, int B, int S, int64_t total_slots, int topk,
-    int num_splits, float sm_scale_log2) {
+    float* __restrict__ OutLSE, int B, int S, int q_head_stride,
+    int64_t total_slots, int topk, int num_splits, float sm_scale_log2) {
+  // Unified high-occupancy BN=16 Sparse MLA kernel (both RoPE and NoPE):
+  //   - Each wave wid in 0..3 owns NoPE dims [wid*128, (wid+1)*128), aligning
+  //     1:1 with the 4 per-128 INT8 quantization groups. Factoring scale[n,wid]
+  //     out of Q@K^T and P@V eliminates 512 fp32 dequant multiplies + 512
+  //     software BF16 roundings per KV row via byte_perm bit extraction.
+  //   - Software-pipelined register prefetch overlaps next-tile global KV
+  //     loads with current-tile Q@K^T + Softmax + P@V at zero extra LDS cost.
+  //   - When HAS_ROPE=false, skips the 128B zero RoPE tail (-19.5% HBM) and
+  //     the 4 RoPE MMAs on wave 0. Fits 18.9 KiB (NoPE) / 21.0 KiB (RoPE) LDS
+  //     -> 3 CTAs/AP on C550.
   constexpr int BN = 16;
-  constexpr int KV_STRIDE = 584;
+  constexpr int KV_STRIDE = 520;  // 512 + 8 pad
 
   const int t = blockIdx.x;
   const int sp = blockIdx.y;
@@ -1350,32 +1383,36 @@ __global__ void sparse_mla_int8_656_decode_kernel(
   const int row = lane & 15;
 
   __shared__ uint16_t kv_s[BN][KV_STRIDE];
-  __shared__ float red_s[4][16][BN];
+  __shared__ uint16_t kpe_s[HAS_ROPE ? BN : 1][HAS_ROPE ? 68 : 1];
+  __shared__ float sc_s[BN][4];
+  __shared__ float red_s[4][H][BN];
   __shared__ int32_t idx_s[BN];
 
   bfloat16x4_vec q_nope[8];
   bfloat16x4_vec q_rope[4];
-  const uint16_t* q_tok = Q + static_cast<size_t>(t) * H * 576;
+  const uint16_t* q_tok = Q + static_cast<size_t>(t) * H * q_head_stride;
   const int q_d_base = wid * 128 + grp * 4;
   if (row < H) {
-    const uint16_t* q_h = q_tok + row * 576;
+    const uint16_t* q_h = q_tok + static_cast<size_t>(row) * q_head_stride;
 #pragma unroll
     for (int kt = 0; kt < 8; ++kt) {
       uint2 v = *reinterpret_cast<const uint2*>(q_h + q_d_base + kt * 16);
-      q_nope[kt] = *reinterpret_cast<bfloat16x4_vec*>(&v);
+      memcpy(&q_nope[kt], &v, sizeof(v));
     }
-    if (wid == 0) {
+    if constexpr (HAS_ROPE) {
+      if (wid == 0) {
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
-        uint2 v =
-            *reinterpret_cast<const uint2*>(q_h + 512 + kt * 16 + grp * 4);
-        q_rope[kt] = *reinterpret_cast<bfloat16x4_vec*>(&v);
+        for (int kt = 0; kt < 4; ++kt) {
+          uint2 v =
+              *reinterpret_cast<const uint2*>(q_h + 512 + grp * 4 + kt * 16);
+          memcpy(&q_rope[kt], &v, sizeof(v));
+        }
       }
     }
   } else {
 #pragma unroll
     for (int kt = 0; kt < 8; ++kt) q_nope[kt] = {0, 0, 0, 0};
-    if (wid == 0) {
+    if constexpr (HAS_ROPE) {
 #pragma unroll
       for (int kt = 0; kt < 4; ++kt) q_rope[kt] = {0, 0, 0, 0};
     }
@@ -1390,106 +1427,138 @@ __global__ void sparse_mla_int8_656_decode_kernel(
   const int32_t* idx_row = Indices + static_cast<size_t>(t) * topk;
   const int r_ld = tid >> 4;
   const int c_ld = tid & 15;
-  const int grp_ld = c_ld >> 2;
   const int d_ld_base = c_ld * 32;
 
-  for (int k0 = sp * BN; k0 < topk; k0 += num_splits * BN) {
-    if (tid < BN) {
-      int ki = k0 + tid;
-      int32_t s = (ki < topk) ? idx_row[ki] : -1;
-      if (s < 0 || static_cast<int64_t>(s) >= total_slots) s = -1;
-      idx_s[tid] = s;
-    }
-    __syncthreads();
-
-    int32_t my_slot = idx_s[r_ld];
-    if (!__syncthreads_or(my_slot >= 0)) {
-      continue;
-    }
-
-    if (my_slot >= 0) {
-      const uint8_t* kv_ptr = KV + static_cast<size_t>(my_slot) * 656;
-      const float scale =
-          *reinterpret_cast<const float*>(kv_ptr + 512 + grp_ld * 4);
+  auto fetch_tile = [&](int k0, int32_t& slot_o, uint4& r0_o, uint4& r1_o,
+                        float& sc_o, uint4& rope_o) {
+    int ki = k0 + r_ld;
+    int32_t s = (ki < topk) ? idx_row[ki] : -1;
+    if (s < 0 || static_cast<int64_t>(s) >= total_slots) s = -1;
+    slot_o = s;
+    if (s >= 0) {
+      const uint8_t* kv_ptr = KV + static_cast<size_t>(s) * 656;
       const uint4* src_i8 = reinterpret_cast<const uint4*>(kv_ptr + d_ld_base);
-      uint16_t* dst_nope = &kv_s[r_ld][d_ld_base];
-
-#pragma unroll
-      for (int v4 = 0; v4 < 2; ++v4) {
-        uint4 raw = src_i8[v4];
-        const int8_t* b = reinterpret_cast<const int8_t*>(&raw);
-        uint16_t out16[16];
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-          out16[j] = c550_f32_to_bf16_rn(static_cast<float>(b[j]) * scale);
-        }
-        *reinterpret_cast<uint4*>(dst_nope + v4 * 16 + 0) =
-            *reinterpret_cast<const uint4*>(out16 + 0);
-        *reinterpret_cast<uint4*>(dst_nope + v4 * 16 + 8) =
-            *reinterpret_cast<const uint4*>(out16 + 8);
+      r0_o = src_i8[0];
+      r1_o = src_i8[1];
+      if (c_ld < 4) {
+        sc_o = *reinterpret_cast<const float*>(kv_ptr + 512 + c_ld * 4);
       }
-      if (c_ld < 8) {
-        *reinterpret_cast<uint4*>(&kv_s[r_ld][512 + c_ld * 8]) =
-            *reinterpret_cast<const uint4*>(kv_ptr + 528 + c_ld * 16);
+      if constexpr (HAS_ROPE) {
+        if (c_ld < 8) {
+          rope_o = *reinterpret_cast<const uint4*>(kv_ptr + 528 + c_ld * 16);
+        }
       }
     } else {
-      uint4 zero4 = make_uint4(0, 0, 0, 0);
-      uint16_t* dst_nope = &kv_s[r_ld][d_ld_base];
-#pragma unroll
-      for (int v4 = 0; v4 < 4; ++v4) {
-        *reinterpret_cast<uint4*>(dst_nope + v4 * 8) = zero4;
-      }
+      r0_o = make_uint4(0, 0, 0, 0);
+      r1_o = make_uint4(0, 0, 0, 0);
+      sc_o = 0.0f;
+      rope_o = make_uint4(0, 0, 0, 0);
+    }
+  };
+
+  const int k_stride = num_splits * BN;
+  int32_t cur_slot = -1;
+  uint4 cur_raw0 = make_uint4(0, 0, 0, 0);
+  uint4 cur_raw1 = make_uint4(0, 0, 0, 0);
+  uint4 cur_rope = make_uint4(0, 0, 0, 0);
+  float cur_sc = 0.0f;
+  if (sp * BN < topk) {
+    fetch_tile(sp * BN, cur_slot, cur_raw0, cur_raw1, cur_sc, cur_rope);
+  }
+
+  for (int k0 = sp * BN; k0 < topk; k0 += k_stride) {
+    if (c_ld == 0) idx_s[r_ld] = cur_slot;
+    if (c_ld < 4) sc_s[r_ld][c_ld] = cur_sc;
+    uint16_t* dst = &kv_s[r_ld][d_ld_base];
+    *reinterpret_cast<uint4*>(dst + 0) =
+        c550_unpack_u32x2_to_bf16x8(cur_raw0.x, cur_raw0.y);
+    *reinterpret_cast<uint4*>(dst + 8) =
+        c550_unpack_u32x2_to_bf16x8(cur_raw0.z, cur_raw0.w);
+    *reinterpret_cast<uint4*>(dst + 16) =
+        c550_unpack_u32x2_to_bf16x8(cur_raw1.x, cur_raw1.y);
+    *reinterpret_cast<uint4*>(dst + 24) =
+        c550_unpack_u32x2_to_bf16x8(cur_raw1.z, cur_raw1.w);
+    if constexpr (HAS_ROPE) {
       if (c_ld < 8) {
-        *reinterpret_cast<uint4*>(&kv_s[r_ld][512 + c_ld * 8]) = zero4;
+        *reinterpret_cast<uint2*>(&kpe_s[r_ld][c_ld * 8 + 0]) =
+            make_uint2(cur_rope.x, cur_rope.y);
+        *reinterpret_cast<uint2*>(&kpe_s[r_ld][c_ld * 8 + 4]) =
+            make_uint2(cur_rope.z, cur_rope.w);
       }
     }
     __syncthreads();
+
+    // Prefetch next tile into registers while current tile runs MMA + Softmax.
+    int32_t next_slot = -1;
+    uint4 next_raw0 = make_uint4(0, 0, 0, 0);
+    uint4 next_raw1 = make_uint4(0, 0, 0, 0);
+    uint4 next_rope = make_uint4(0, 0, 0, 0);
+    float next_sc = 0.0f;
+    if (k0 + k_stride < topk) {
+      fetch_tile(k0 + k_stride, next_slot, next_raw0, next_raw1, next_sc,
+                 next_rope);
+    }
 
     float32x4 s0 = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int kt = 0; kt < 8; ++kt) {
       int koff = q_d_base + kt * 16;
       uint2 kb0 = *reinterpret_cast<const uint2*>(&kv_s[row][koff]);
-      s0 = __builtin_mxc_mma_16x16x16bf16(
-          *reinterpret_cast<bfloat16x4_vec*>(&kb0), q_nope[kt], s0);
+      bfloat16x4_vec kb;
+      memcpy(&kb, &kb0, sizeof(kb));
+      s0 = __builtin_mxc_mma_16x16x16bf16(kb, q_nope[kt], s0);
     }
-    if (wid == 0) {
+    const int n0 = grp * 4;
+    if (row < H) {
+      s0[0] *= sc_s[n0 + 0][wid];
+      s0[1] *= sc_s[n0 + 1][wid];
+      s0[2] *= sc_s[n0 + 2][wid];
+      s0[3] *= sc_s[n0 + 3][wid];
+    }
+    if constexpr (HAS_ROPE) {
+      if (wid == 0) {
+        float32x4 sr = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
-        int koff = 512 + kt * 16 + grp * 4;
-        uint2 kb0 = *reinterpret_cast<const uint2*>(&kv_s[row][koff]);
-        s0 = __builtin_mxc_mma_16x16x16bf16(
-            *reinterpret_cast<bfloat16x4_vec*>(&kb0), q_rope[kt], s0);
+        for (int kt = 0; kt < 4; ++kt) {
+          uint2 krb0 =
+              *reinterpret_cast<const uint2*>(&kpe_s[row][grp * 4 + kt * 16]);
+          bfloat16x4_vec krb;
+          memcpy(&krb, &krb0, sizeof(krb));
+          sr = __builtin_mxc_mma_16x16x16bf16(krb, q_rope[kt], sr);
+        }
+        if (row < H) {
+          s0[0] += sr[0];
+          s0[1] += sr[1];
+          s0[2] += sr[2];
+          s0[3] += sr[3];
+        }
       }
     }
-
-    *reinterpret_cast<float4*>(&red_s[wid][row][grp * 4]) =
-        make_float4(s0[0], s0[1], s0[2], s0[3]);
+    if (row < H) {
+      *reinterpret_cast<float4*>(&red_s[wid][row][n0]) =
+          make_float4(s0[0], s0[1], s0[2], s0[3]);
+    }
     __syncthreads();
 
-    float4 p0 = *reinterpret_cast<const float4*>(&red_s[0][row][grp * 4]);
-    float4 p1 = *reinterpret_cast<const float4*>(&red_s[1][row][grp * 4]);
-    float4 p2 = *reinterpret_cast<const float4*>(&red_s[2][row][grp * 4]);
-    float4 p3 = *reinterpret_cast<const float4*>(&red_s[3][row][grp * 4]);
-
-    float sc[4];
-    sc[0] = (idx_s[grp * 4 + 0] >= 0)
-                ? (p0.x + p1.x + p2.x + p3.x) * sm_scale_log2
-                : -1e30f;
-    sc[1] = (idx_s[grp * 4 + 1] >= 0)
-                ? (p0.y + p1.y + p2.y + p3.y) * sm_scale_log2
-                : -1e30f;
-    sc[2] = (idx_s[grp * 4 + 2] >= 0)
-                ? (p0.z + p1.z + p2.z + p3.z) * sm_scale_log2
-                : -1e30f;
-    sc[3] = (idx_s[grp * 4 + 3] >= 0)
-                ? (p0.w + p1.w + p2.w + p3.w) * sm_scale_log2
-                : -1e30f;
+    float sc[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    if (row < H) {
+      float4 p0 = *reinterpret_cast<const float4*>(&red_s[0][row][n0]);
+      float4 p1 = *reinterpret_cast<const float4*>(&red_s[1][row][n0]);
+      float4 p2 = *reinterpret_cast<const float4*>(&red_s[2][row][n0]);
+      float4 p3 = *reinterpret_cast<const float4*>(&red_s[3][row][n0]);
+      sc[0] = (idx_s[n0 + 0] >= 0) ? (p0.x + p1.x + p2.x + p3.x) * sm_scale_log2
+                                   : -1e30f;
+      sc[1] = (idx_s[n0 + 1] >= 0) ? (p0.y + p1.y + p2.y + p3.y) * sm_scale_log2
+                                   : -1e30f;
+      sc[2] = (idx_s[n0 + 2] >= 0) ? (p0.z + p1.z + p2.z + p3.z) * sm_scale_log2
+                                   : -1e30f;
+      sc[3] = (idx_s[n0 + 3] >= 0) ? (p0.w + p1.w + p2.w + p3.w) * sm_scale_log2
+                                   : -1e30f;
+    }
 
     float tile_max = fmaxf(fmaxf(sc[0], sc[1]), fmaxf(sc[2], sc[3]));
     tile_max = fmaxf(tile_max, __shfl_xor_sync(~0ULL, tile_max, 16));
     tile_max = fmaxf(tile_max, __shfl_xor_sync(~0ULL, tile_max, 32));
-
     float new_m = fmaxf(m_max, tile_max);
     float alpha = (m_max > -1e20f) ? exp2f(m_max - new_m) : 0.0f;
 
@@ -1499,33 +1568,40 @@ __global__ void sparse_mla_int8_656_decode_kernel(
     for (int j = 0; j < 4; ++j) {
       float e0 = (sc[j] > -1e20f) ? exp2f(sc[j] - new_m) : 0.0f;
       tile_sum += e0;
-      p_bf0[j] = c550_f32_to_bf16_rn(e0);
+      p_bf0[j] = c550_f32_to_bf16_rn(e0 * sc_s[n0 + j][wid]);
     }
     tile_sum += __shfl_xor_sync(~0ULL, tile_sum, 16);
     tile_sum += __shfl_xor_sync(~0ULL, tile_sum, 32);
-
     l_sum = fmaf(l_sum, alpha, tile_sum);
+
+    if (new_m > m_max) {
+#pragma unroll
+      for (int dt = 0; dt < 8; ++dt) {
+        acc_o[dt][0] *= alpha;
+        acc_o[dt][1] *= alpha;
+        acc_o[dt][2] *= alpha;
+        acc_o[dt][3] *= alpha;
+      }
+    }
     m_max = new_m;
 
-#pragma unroll
-    for (int dt = 0; dt < 8; ++dt) {
-      acc_o[dt][0] *= alpha;
-      acc_o[dt][1] *= alpha;
-      acc_o[dt][2] *= alpha;
-      acc_o[dt][3] *= alpha;
-    }
-
-    bfloat16x4_vec pa0 = *reinterpret_cast<bfloat16x4_vec*>(p_bf0);
-    const int n0 = grp * 4;
+    bfloat16x4_vec pa0;
+    memcpy(&pa0, p_bf0, sizeof(pa0));
 #pragma unroll
     for (int dt = 0; dt < 8; ++dt) {
       int d_col = wid * 128 + dt * 16 + row;
       uint16_t vb0[4] = {kv_s[n0 + 0][d_col], kv_s[n0 + 1][d_col],
                          kv_s[n0 + 2][d_col], kv_s[n0 + 3][d_col]};
-      acc_o[dt] = __builtin_mxc_mma_16x16x16bf16(
-          *reinterpret_cast<bfloat16x4_vec*>(vb0), pa0, acc_o[dt]);
+      bfloat16x4_vec vb;
+      memcpy(&vb, vb0, sizeof(vb));
+      acc_o[dt] = __builtin_mxc_mma_16x16x16bf16(vb, pa0, acc_o[dt]);
     }
     __syncthreads();
+    cur_slot = next_slot;
+    cur_raw0 = next_raw0;
+    cur_raw1 = next_raw1;
+    cur_sc = next_sc;
+    cur_rope = next_rope;
   }
 
   if (row < H) {
@@ -1919,10 +1995,12 @@ __global__ void fast_mhc_fused_post_mma_sk64_dropin_kernel(
 
 std::tuple<torch::Tensor, torch::Tensor> sparse_mla_int8_decode(
     torch::Tensor q, torch::Tensor kv_cache, torch::Tensor topk_indices,
-    double softmax_scale, int64_t num_splits_override) {
+    double softmax_scale, int64_t num_splits_override, bool use_nope_fast) {
   TORCH_CHECK(q.is_cuda() && q.is_contiguous() &&
               q.scalar_type() == torch::kBFloat16);
-  TORCH_CHECK(q.dim() == 4 && q.size(3) == 576);
+  const int q_head_stride = static_cast<int>(q.size(3));
+  TORCH_CHECK(q.dim() == 4 && (q_head_stride == 576 ||
+                               (use_nope_fast && q_head_stride == 512)));
   TORCH_CHECK(kv_cache.is_cuda() && kv_cache.is_contiguous() &&
               kv_cache.size(-1) == 656);
   TORCH_CHECK(topk_indices.is_cuda() && topk_indices.is_contiguous() &&
@@ -1964,16 +2042,28 @@ std::tuple<torch::Tensor, torch::Tensor> sparse_mla_int8_decode(
   float* lse_ptr = lse.data_ptr<float>();
 
   if (num_splits == 1) {
-    if (H == 8) {
-      sparse_mla_int8_656_decode_kernel<8, true>
-          <<<dim3(T, 1), 256, 0, stream>>>(q_ptr, kv_ptr, idx_ptr, nullptr,
-                                           nullptr, out_ptr, lse_ptr, B, S,
-                                           total_slots, topk, 1, sm_scale_log2);
+    if (use_nope_fast) {
+      if (H == 8) {
+        sparse_mla_int8_656_decode_kernel<8, true, false>
+            <<<dim3(T, 1), 256, 0, stream>>>(
+                q_ptr, kv_ptr, idx_ptr, nullptr, nullptr, out_ptr, lse_ptr, B,
+                S, q_head_stride, total_slots, topk, 1, sm_scale_log2);
+      } else {
+        sparse_mla_int8_656_decode_kernel<16, true, false>
+            <<<dim3(T, 1), 256, 0, stream>>>(
+                q_ptr, kv_ptr, idx_ptr, nullptr, nullptr, out_ptr, lse_ptr, B,
+                S, q_head_stride, total_slots, topk, 1, sm_scale_log2);
+      }
+    } else if (H == 8) {
+      sparse_mla_int8_656_decode_kernel<8, true, true>
+          <<<dim3(T, 1), 256, 0, stream>>>(
+              q_ptr, kv_ptr, idx_ptr, nullptr, nullptr, out_ptr, lse_ptr, B, S,
+              q_head_stride, total_slots, topk, 1, sm_scale_log2);
     } else {
-      sparse_mla_int8_656_decode_kernel<16, true>
-          <<<dim3(T, 1), 256, 0, stream>>>(q_ptr, kv_ptr, idx_ptr, nullptr,
-                                           nullptr, out_ptr, lse_ptr, B, S,
-                                           total_slots, topk, 1, sm_scale_log2);
+      sparse_mla_int8_656_decode_kernel<16, true, true>
+          <<<dim3(T, 1), 256, 0, stream>>>(
+              q_ptr, kv_ptr, idx_ptr, nullptr, nullptr, out_ptr, lse_ptr, B, S,
+              q_head_stride, total_slots, topk, 1, sm_scale_log2);
     }
   } else {
     auto partial_o = torch::empty({T, num_splits, H, 512},
@@ -1982,16 +2072,28 @@ std::tuple<torch::Tensor, torch::Tensor> sparse_mla_int8_decode(
         torch::empty({T, num_splits, H}, q.options().dtype(torch::kFloat32));
     float* po_ptr = partial_o.data_ptr<float>();
     float* plse_ptr = partial_lse.data_ptr<float>();
-    if (H == 8) {
-      sparse_mla_int8_656_decode_kernel<8, false>
+    if (use_nope_fast) {
+      if (H == 8) {
+        sparse_mla_int8_656_decode_kernel<8, false, false>
+            <<<dim3(T, num_splits), 256, 0, stream>>>(
+                q_ptr, kv_ptr, idx_ptr, po_ptr, plse_ptr, nullptr, nullptr, B,
+                S, q_head_stride, total_slots, topk, num_splits, sm_scale_log2);
+      } else {
+        sparse_mla_int8_656_decode_kernel<16, false, false>
+            <<<dim3(T, num_splits), 256, 0, stream>>>(
+                q_ptr, kv_ptr, idx_ptr, po_ptr, plse_ptr, nullptr, nullptr, B,
+                S, q_head_stride, total_slots, topk, num_splits, sm_scale_log2);
+      }
+    } else if (H == 8) {
+      sparse_mla_int8_656_decode_kernel<8, false, true>
           <<<dim3(T, num_splits), 256, 0, stream>>>(
               q_ptr, kv_ptr, idx_ptr, po_ptr, plse_ptr, nullptr, nullptr, B, S,
-              total_slots, topk, num_splits, sm_scale_log2);
+              q_head_stride, total_slots, topk, num_splits, sm_scale_log2);
     } else {
-      sparse_mla_int8_656_decode_kernel<16, false>
+      sparse_mla_int8_656_decode_kernel<16, false, true>
           <<<dim3(T, num_splits), 256, 0, stream>>>(
               q_ptr, kv_ptr, idx_ptr, po_ptr, plse_ptr, nullptr, nullptr, B, S,
-              total_slots, topk, num_splits, sm_scale_log2);
+              q_head_stride, total_slots, topk, num_splits, sm_scale_log2);
     }
     sparse_mla_int8_combine_kernel<16><<<dim3(T, H), 128, 0, stream>>>(
         po_ptr, plse_ptr, out_ptr, lse_ptr, H, S, num_splits);
@@ -2107,9 +2209,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "C550 Wave64 SiluAndMul (BF16)", py::arg("gate_up"),
         py::arg("block_threads") = 256);
   m.def("sparse_mla_int8_decode", &sparse_mla_int8_decode,
-        "Native H=8/16 INT8 656B KV Sparse MLA Decode", py::arg("q"),
-        py::arg("kv_cache"), py::arg("topk_indices"), py::arg("softmax_scale"),
-        py::arg("num_splits_override") = 0);
+        "Native H=8/16 INT8 656B KV Sparse MLA Decode / NoPE BN=16 Fast",
+        py::arg("q"), py::arg("kv_cache"), py::arg("topk_indices"),
+        py::arg("softmax_scale"), py::arg("num_splits_override") = 0,
+        py::arg("use_nope_fast") = false);
   m.def("fast_moe_align_block_size", &fast_moe_align_block_size,
         "Single-CTA Wave64 Fast MoE Align Block Size", py::arg("topk_ids"),
         py::arg("num_experts"), py::arg("block_size"),

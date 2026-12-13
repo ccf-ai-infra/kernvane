@@ -23,6 +23,8 @@ from __future__ import annotations
 import os
 
 DEFAULT_PREFILL_MASKED_INT8_MAX_CTX = 32768
+DEFAULT_INDEXER_TP_SHARD_MIN_WORK_PAIRS = 4_000_000
+DEFAULT_INDEXER_TP_SHARD_MIN_ROWS_WORK_GATED = 64
 
 
 def _env_flag_enabled(name: str, default: str = "1") -> bool:
@@ -81,3 +83,22 @@ def get_prefill_masked_int8_max_ctx() -> int:
     except ValueError:
         return DEFAULT_PREFILL_MASKED_INT8_MAX_CTX
     return max(0, val)
+
+
+def is_auto_indexer_tp_shard_enabled() -> bool:
+    """Return True when work-gated automatic TP row-sharding is enabled."""
+    return is_c550_fast_prefill_ops_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_AUTO_INDEXER_TP_SHARD", "1"
+    )
+
+
+def get_indexer_tp_shard_min_work_pairs() -> int:
+    """Return minimum MQA (query * compressed_key) pairs to trigger TP sharding."""
+    raw = os.environ.get("KERNVANE_C550_INDEXER_TP_SHARD_MIN_WORK_PAIRS", "").strip()
+    if not raw:
+        return DEFAULT_INDEXER_TP_SHARD_MIN_WORK_PAIRS
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_INDEXER_TP_SHARD_MIN_WORK_PAIRS
+    return max(1, val)
