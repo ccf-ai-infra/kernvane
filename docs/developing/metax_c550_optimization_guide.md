@@ -1,0 +1,81 @@
+# MetaX C550 Hardware Roofline and Kernel Optimization Guide
+
+This guide consolidates measured hardware rooflines, verified kernel wins, and
+**negative proofs (directions not worth re-attempting)** on 8× MetaX C550
+(`xcore1000`, wave64, 104 APs, 64 GiB HBM, Driver `3.100.1`, MACA `3.10.1.11`).
+
+Read [metax_c550_kernel_safety.md](metax_c550_kernel_safety.md) before writing
+or launching any native `mxcc` kernel or multi-GPU benchmark.
+
+## 1. Measured Hardware Rooflines (`mxcc` / Driver `3.100.1`)
+
+| Subsystem | Workload / Shape | Measured Roofline | Notes |
+| :--- | :--- | :--- | :--- |
+| HBM Streaming | Large BF16 / INT8 GEMM (`LM_head 4096x19360`) | **1.57 TB/s** (`101 µs`) | `mcblas` ISA kernels with async DMA |
+| W8A8 MoE (`mctlassEx`) | `M >= 32` (`K=4096, N=512` / `K=256, N=4096`) | **1.41–1.46 TB/s** | Already near HBM saturation |
+| W8A8 MoE (`mctlassEx`) | Small `M <= 16` (`BM=16` padded) | **350–940 GB/s** | Padding waste; native zero-padding `sdot4` wins **1.2x–5.5x** |
+| TileLang Elementwise/Fused | `mhc_pre` at 8K Prefill | **1.26 TB/s** (`266.8 µs`) | Decode already `10.04 µs` |
+| MCCL AllReduce (8× C550) | C=1 decode (32 KB), C=8 (256 KB–1 MB), 64 MB | **14.7 µs** / **32–42 µs** / **237 GB/s** BusBW | Default `FC8` + `FC8_LL` is optimal |
+
+## 2. Verified Kernel Portfolio and Dispatch Guards
+
+Every native optimization in Kernvane has a strict eligibility guard so
+out-of-regime shapes transparently fall back to the vendor library.
+
+| Component | Module / Entry Point | Fast-Path Regime | Single-GPU Speedup | Default / Switch |
+| :--- | :--- | :--- | :--- | :--- |
+| W8A8 MoE `w2` (`sdot4` zero-padding) | `vllm_metax/ops/c550_moe_kda_ops.py` | `K=256, BM=16, topk=1, num_valid <= 128` (`M <= 16`) | **5.47x** (`M=1`), **2.68x** (`M=4`), **1.93x** (`M=8`), **1.16x–1.29x** (`M=16`, `1,259 GB/s`) | Default ON (`KERNVANE_C550_FAST_MOE_W8A8_W2`) |
+| W8A8 MoE `w13` (`sdot4` zero-padding) | `vllm_metax/ops/c550_moe_kda_ops.py` | `K % 2048 == 0, BM=16, topk > 1, M <= 4` | **2.12x** (`M=1`), **1.42x** (`M=4`) | Default ON (`KERNVANE_C550_FAST_MOE_W8A8_W13`) |
+| `FusedRMSNormGated` (HalfWave32 + Triton) | `vllm_metax/registry/custom_ops/layernorm.py` | `D=128, BF16`: `mxcc` for `rows <= 2048`, Triton for `rows > 2048` | **12.0x** vs PyTorch (`1.27x` vs Triton) on Decode; **7.76x** on 8K Prefill | Default ON (`KERNVANE_C550_FAST_RMSNORM_GATED`) |
+| Wave64 KDA Recurrent Decode v3 | `vllm_metax/models/glm5next/metax/ops/third_party/kda/kernels.py` | `K=128, V=128, BF16`, `N <= 4` or `N >= 12` | **1.59x** (`C=1`), **1.11x** (`C=4`), **1.37x** (`C=16`) | Default ON (`KERNVANE_C550_FAST_KDA_RECURRENT`) |
+| KDA `f_b_proj + g_b_proj` `torch.bmm` | `vllm_metax/models/glm5next/common/kda.py` | `num_tokens <= 64`, matching BF16 bias-free weights | **1.20x–1.78x** (`M=4..32`) | Default ON (`KERNVANE_C550_FAST_KDA_BMM`) |
+| Native H=8/16 INT8 656B Sparse MLA Decode | `vllm_metax/ops/c550_decode_ops.py` | `H in {8, 16}`, `T <= 65535`, INT8 656B KV | Eliminates 8->64 head zero-padding & mixed-batch OOM | Default ON (`KERNVANE_C550_MLA_INT8_DECODE`) |
+| 1-CTA Wave64 MoE Align + Sort | `vllm_metax/patch/enhancement/performance/fast_moe_align.py` | `num_experts <= 512, elems <= 1024, BM <= 64` | Fuses align + count_and_sort into 1 launch | Default ON (`KERNVANE_C550_FAST_MOE_ALIGN`) |
+| Native SK=64 MMA mHC Decode | `vllm_metax/ops/c550_decode_ops.py` | `M <= 64`, `hc_mult=4` | Replaces TileLang mHC post+prenorm on Decode | Default ON (`KERNVANE_C550_FAST_MHC_DECODE`) |
+| Wave64 RMSNorm / SwiGLU+INT8 / Router MMA | `vllm_metax/ops/c550_decode_ops.py` | Small decode `M <= 32` (`gate_linear M <= 64`) | **1.39x–1.78x** over unfused paths | Default ON (`KERNVANE_C550_FAST_DECODE_OPS`) |
+| Block-Skipping Masked MHA (`D=256`, CTK64) | `vllm_metax/models/glm5next/metax/sage21_prefill_kernels.py` | Sparse MLA Prefill (`<= 48K` pure, `<= 64K` chunked) | **3.8x** vs padded sparse MQA at 8K | Opt-in (`KERNVANE_SAGE21_MASKED_MHA=1`) |
+
+Set `KERNVANE_C550_FAST_DECODE_OPS=0` to disable all default-ON native C550
+decode ops globally for clean A/B baseline runs.
+
+## 3. Verified Negative Proofs (Do Not Re-Attempt)
+
+The following directions were implemented, profiled under CUDAGraph on MetaX
+C550 (`3.100.1` / MACA `3.10.1.11`), and explicitly **dropped** because vendor
+libraries are already at hardware roofline or custom overrides are unsafe:
+
+1. **Custom Finegrained P2P AllReduce and `MCCL_FC_MAX_BLOCKS` Tuning**
+    - Hand-written finegrained P2P AllReduce was **1.23x–2.01x slower** than
+      default MCCL `FC8`/`FC8_LL` and caused PCIe Uncorrectable Errors under
+      8-GPU device polling.
+    - `MCCL_FC_MAX_BLOCKS=64` hung during multi-GPU collectives;
+      `MCCL_FC_MAX_BLOCKS=128` silently corrupted outputs.
+    - **Decision**: Keep default MCCL settings on Driver `3.100.1+`.
+2. **Hand-Written `mxcc` MMA for Dense BF16 / W8A8 Skinny Linear GEMMs**
+    - `mcblas` (`3.10.1.11`) uses ISA-level async DMA (`1.57 TB/s` on `LM_head`,
+      `3.08 µs` on `128x512`, `5.73 µs` on `512x4096`) and `mctlassEx` W8A8
+      Shared Expert runs in `3.7–5.7 µs`. Hand-written `mxcc` MMA was **1.3x–3x
+      slower**.
+    - Padding `KDA_in_proj` (`N=1796 -> 2048`) regressed at `M=16/32`.
+3. **Rewriting W8A8 `MacaGemmMoe` for `M >= 32` (or `w13` for `M > 4`)**
+    - At `M >= 32`, `mctlassEx` already reaches **1.41–1.46 TB/s** (HBM
+      roofline). Only the small-M padding-dominated regime benefits from
+      zero-padding `sdot4`.
+4. **Rewriting `mhc_pre_big_fuse_with_norm` in `mxcc`**
+    - Existing TileLang kernel runs in `10.04 µs` on Decode and `1,256 GB/s` on
+      8K Prefill; hand-written `mxcc` v3 measured `13.50 µs` (`0.74x`).
+5. **Rewriting `single_group_topk`, `causal_conv1d_update`, or `local_logits_stats`**
+    - `mcoplib` `single_group_topk` (`8.13 µs`) beat 8-round Wave64 `mxcc`
+      (`15.4 µs`, `0.53x`).
+    - Triton `causal_conv1d_update` (`5.75 µs`) beat `mxcc` (`6.84 µs`,
+      `0.84x`).
+    - Triton `local_logits_stats` already runs at `18–20 µs` (`~1.1 TB/s`),
+      leaving `< 2 µs` headroom.
+6. **Dual-Stream Overlapping Shared Expert with Small-M Routed MoE**
+    - Verified no end-to-end gain inside CUDAGraph because launch/event sync
+      overhead exceeds the tiny Shared Expert duration (`~0.46 ms/step` across
+      all 92 calls).
+7. **KDA Recurrent `mxcc` at Mid-Concurrency (`5 <= N <= 11`)**
+    - At `C=8`, `HW4xR2_nt1` showed higher wave-occupancy variance than Triton.
+      Restricting `mxcc` strictly to `N <= 4` and `N >= 12` eliminated the
+      regression and yielded **+13.7%** end-to-end `C=8` throughput.

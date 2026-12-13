@@ -18,7 +18,7 @@ not an official MetaX release and not a fork of the vLLM core repository.
   that prepares an environment over the installed image runtime, exports the
   tracked source and builds both wheels from one commit
 - `tests/` — operator parity, dispatch-guard and contract tests
-- `docs/developing/` — build, overlay and per-optimization records
+- `docs/developing/` — build, C550 safety, roofline optimization and model guides
 
 `kernvane.lock.json` records the upstream commits and the build runtimes: one
 `validated` runtime, which is the default, and any number of `dev` runtimes.
@@ -59,32 +59,17 @@ on exit. The full procedure, including the provider and driver setup that must
 come from the MetaX environment, is in
 [docs/developing/kernvane_stack.md](docs/developing/kernvane_stack.md).
 
-## Opt-in performance paths
+## Documentation and Optimization Guides
 
-Nothing below is enabled by default. Each entry has its own eligibility guard,
-and an ineligible shape, dtype or architecture falls back to the baseline path.
-
-| Switch | What it changes | Documented result |
-| --- | --- | --- |
-| `KERNVANE_SAGE21_MASKED_MHA` | Block-skipping Masked MHA (`D=256`) for sparse MLA Prefill | 216.9 → 57.3 ms per 11-layer 8K step (3.80x) |
-| `KERNVANE_SAGE21_FAST_KDA_KKT` | Tensor-Core KDA intra-chunk KKT | 121.7 → 27.3 ms (4.46x) |
-| `KERNVANE_SAGE21_FAST_MHC` | Fused mHC post + sqrsum with a cached BF16 prenorm GEMM | 124.7 → 76.0 ms (1.64x) |
-| `KERNVANE_SAGE21_FAST_RMSNORM_GATED` | Fused `FusedRMSNormGated.forward_oot` | 36.2 → 4.2 ms (8.6x) |
-| `KERNVANE_SAGE21_FAST_SOLVE_TRIL` | Parallel 4-block `16x16` triangular inverse | 13.8 → 10.6 ms (1.30x) |
-| `KERNVANE_SAGE21_W4A8_A2` | Multi-row SwiGLU with INT8 activation quant for W4A8 MoE | about 7 ms saved per step together with the MoE top-8 sum |
-| `KERNVANE_SAGE21_FAST_MOE_SUM` | Vectorized top-8 MoE sum | |
-| `KERNVANE_SAGE21_DENSE_MLA_2K` | Dense causal FlashAttention for the sparse MQA prefix | enables long sparse requests rather than a speedup |
-| `VLLM_METAX_KPOOL_PAGED_DECODE` | Fused KPool paged Decode at batch size one | +4.50% Decode tok/s (C1), -1.77% end-to-end (C32) |
-
-The operator figures and the cold-Prefill serving measurements behind them, with
-their guards and parity checks, are recorded per optimization under
-[docs/developing/model/](docs/developing/model/). The KPool result is a single
-ordered comparison at batch size one and is opt-in for that reason.
-
-The H32 long-context Prefill overlay is experimental:
-[its record](docs/developing/model/glm5next-h32-long-prefill.md) documents that
-the 768K retrieval probe did not find its key with the fixed scorer, so it is
-not a production preset.
+- [Stack & build guide](docs/developing/kernvane_stack.md) — runtime matrix,
+  dependencies and wheel build workflow
+- [C550 kernel & P2P safety guide](docs/developing/metax_c550_kernel_safety.md) —
+  watchdog rules, staged bring-up and driver health checks
+- [C550 roofline & kernel optimization guide](docs/developing/metax_c550_optimization_guide.md) —
+  measured hardware limits, active kernel portfolio and verified negative proofs
+- [GLM-5 Next / Sage21 guide](docs/developing/model/glm5next.md) — latest 8× C550
+  TP8 Decode/Prefill/`mmlu_pro` baselines, environment switches and Mooncake
+  512K prefix Store
 
 ## Branches
 
@@ -92,10 +77,7 @@ not a production preset.
   not move.
 - `main` is the integration branch; optimization work arrives through pull
   requests against it.
-- `perf/*` branches carry candidates that are not merged or enabled by default.
-
-[C500-FORK.md](C500-FORK.md) explains the baseline, the contribution rules for
-performance changes, and what a performance report has to pin down.
+- `perf/*` branches carry candidates under evaluation.
 
 ## Contributing
 

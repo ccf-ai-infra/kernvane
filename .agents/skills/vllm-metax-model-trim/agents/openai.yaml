@@ -1,3 +1,0 @@
-interface:
-  display_name: "vLLM-MetaX Model Trimming"
-  short_description: "Trim MetaX models for dummy tests or real-weight loading"

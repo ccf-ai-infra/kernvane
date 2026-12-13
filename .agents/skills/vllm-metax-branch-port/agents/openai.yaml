@@ -1,4 +1,0 @@
-interface:
-  display_name: "vLLM-MetaX Branch Port"
-  short_description: "Audit, port and optionally publish commits between branches"
-  default_prompt: "Use $vllm-metax-branch-port to audit one source vLLM-MetaX branch against one target branch, confirm whether to publish, port only approved commits, and use Gerrit review or a GitHub master PR as confirmed."
