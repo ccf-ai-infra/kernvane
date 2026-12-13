@@ -111,6 +111,51 @@ def _paged_mqa_context_lens(context_lens: torch.Tensor) -> torch.Tensor:
         return context_lens.clone()
 
 
+def _patch_deep_gemm_mqa_layout_inference_mode() -> None:
+    """Avoid RuntimeError on Tensor._version for PyTorch inference tensors.
+
+    ``deep_gemm.kernels.mqa.layout._observe_cached`` caches window classifications
+    keyed on ``tensor._version``, which raises ``RuntimeError: Inference tensors
+    do not track version counter`` inside ``@torch.inference_mode()`` when
+    non-paged ``maca_c`` MQA kernels inspect ``cu_seqlen_ks`` / ``cu_seqlen_ke``.
+    """
+    try:
+        import deep_gemm.kernels.mqa.layout as mqa_layout
+    except ImportError:
+        return
+    orig = getattr(mqa_layout, "_observe_cached", None)
+    if orig is None or getattr(orig, "_kernvane_inference_patched", False):
+        return
+
+    def _observe_cached_safe(
+        cache,
+        tensors,
+        observer,
+        *,
+        key_extra=(),
+        capture_value=None,
+    ):
+        if (
+            capture_value is not None
+            and tensors
+            and tensors[0].is_cuda
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return capture_value
+        if any(torch.is_inference(t) for t in tensors):
+            return observer()
+        return orig(
+            cache,
+            tensors,
+            observer,
+            key_extra=key_extra,
+            capture_value=capture_value,
+        )
+
+    _observe_cached_safe._kernvane_inference_patched = True  # type: ignore[attr-defined]
+    mqa_layout._observe_cached = _observe_cached_safe
+
+
 _grouped_impl: Callable[..., Any] | None = None
 _fp8_grouped_masked_impl: Callable[..., Any] | None = None
 _fp8_gemm_nt_impl: Callable[..., Any] | None = None
@@ -203,6 +248,7 @@ def _lazy_init() -> None:
     _dg = _import_deep_gemm()
     if _dg is None:
         return
+    _patch_deep_gemm_mqa_layout_inference_mode()
 
     _bf16_mqa_logits_impl = getattr(_dg, "bf16_mqa_logits", None)
     _bf16_paged_mqa_logits_impl = getattr(_dg, "bf16_paged_mqa_logits", None)
@@ -399,7 +445,7 @@ def int8_mqa_logits(
         cu_seqlen_ks,
         cu_seqlen_ke,
         clean_logits,
-        backend="triton" if _platform_supports_fp8() else "tilelang",
+        backend="triton" if _platform_supports_fp8() else "maca_c",
     )
 
 
