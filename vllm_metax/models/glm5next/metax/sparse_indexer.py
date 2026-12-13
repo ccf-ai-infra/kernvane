@@ -464,53 +464,74 @@ def sparse_attn_indexer_kpool(
                 k_scale_cast = k_scale.view(torch.float32).squeeze(-1)
 
             num_rows = q_slice.shape[0]
-            if chunk.local_total_seq_lens == 0:
-                logits = q_slice.new_empty((num_rows, 0), dtype=torch.float32)
-            else:
-                logits = _mqa_logits_by_dtype(
-                    (q_slice_cast, q_scale_slice),
-                    (k_quant_cast, k_scale_cast),
-                    weights[row_start:row_end],
-                    cu_seqlen_ks,
-                    cu_seqlen_ke,
-                    clean_logits=False,
-                )
-
             # kpool: logits are pool-granular (compress_ratio == index_kpool),
             # so topk selects pools. We pick topk_tokens // kpool pools then
             # expand each pool back to its kpool constituent tokens.
             select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
             if index_kpool > 1:
                 pool_topk = torch.empty(
-                    (num_rows, select_k), dtype=torch.int32, device=logits.device
+                    (num_rows, select_k), dtype=torch.int32, device=q_slice.device
                 )
                 topk_dst = pool_topk
             else:
                 topk_dst = topk_indices_buffer[row_start:row_end, :topk_tokens]
 
-            if logits.shape[1] == 0:
+            k_len = int(k_quant_cast.shape[0])
+            if chunk.local_total_seq_lens == 0 or k_len == 0:
                 topk_dst.fill_(-1)
             else:
-                torch.ops._C.top_k_per_row_prefill(
-                    logits,
-                    cu_seqlen_ks,
-                    cu_seqlen_ke,
-                    topk_dst,
-                    num_rows,
-                    logits.stride(0),
-                    logits.stride(1),
-                    select_k,
+                # Cap the transient FP32 MQA logits buffer to ~1 GiB (256M elems)
+                # so 16K-token prefill chunks at 256K-512K context do not OOM
+                # allocating an 8 GiB [16384, 131072] logits tensor.
+                max_logits_elems = 256 * 1024 * 1024
+                q_step = (
+                    num_rows
+                    if num_rows * k_len <= max_logits_elems
+                    else max(256, max_logits_elems // k_len)
                 )
-            # Local pool ids -> request-relative global pool ids.
-            _merge_dcp_topk_global_kpool(
-                logits,
-                topk_dst,
-                select_k,
-                dcp_rank,
-                dcp_world_size,
-                pool_cp_interleave,
-                row_starts=cu_seqlen_ks,
-            )
+                for q_off in range(0, num_rows, q_step):
+                    q_end = min(q_off + q_step, num_rows)
+                    sub_rows = q_end - q_off
+                    sub_q = q_slice_cast[q_off:q_end]
+                    sub_qs = (
+                        q_scale_slice[q_off:q_end]
+                        if q_scale_slice is not None
+                        else None
+                    )
+                    sub_w = weights[row_start + q_off : row_start + q_end]
+                    sub_ks = cu_seqlen_ks[q_off:q_end]
+                    sub_ke = cu_seqlen_ke[q_off:q_end]
+                    sub_dst = topk_dst[q_off:q_end]
+
+                    logits = _mqa_logits_by_dtype(
+                        (sub_q, sub_qs),
+                        (k_quant_cast, k_scale_cast),
+                        sub_w,
+                        sub_ks,
+                        sub_ke,
+                        clean_logits=False,
+                    )
+                    torch.ops._C.top_k_per_row_prefill(
+                        logits,
+                        sub_ks,
+                        sub_ke,
+                        sub_dst,
+                        sub_rows,
+                        logits.stride(0),
+                        logits.stride(1),
+                        select_k,
+                    )
+                    # Local pool ids -> request-relative global pool ids.
+                    _merge_dcp_topk_global_kpool(
+                        logits,
+                        sub_dst,
+                        select_k,
+                        dcp_rank,
+                        dcp_world_size,
+                        pool_cp_interleave,
+                        row_starts=sub_ks,
+                    )
+                    del logits
 
             if index_kpool > 1:
                 pool_ids = pool_topk.to(torch.int64)
