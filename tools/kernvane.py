@@ -10,10 +10,13 @@ import math
 import os
 import regex as re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
 
@@ -411,32 +414,178 @@ def deps(provider=None, output=None, dry_run=False):
     return command
 
 
+def _load_mooncake_helper():
+    import importlib.util
+
+    helper_path = Path(__file__).resolve().parent / "mooncake_pd_store.py"
+    spec = importlib.util.spec_from_file_location(
+        "kernvane_mooncake_store", helper_path
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load Mooncake helper from {helper_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _infer_tp_size(extra: list[str]) -> int:
+    for idx, tok in enumerate(extra):
+        if tok in ("-tp", "--tensor-parallel-size") and idx + 1 < len(extra):
+            try:
+                return max(1, int(extra[idx + 1]))
+            except ValueError:
+                return 1
+        if tok.startswith("--tensor-parallel-size="):
+            try:
+                return max(1, int(tok.split("=", 1)[1]))
+            except ValueError:
+                return 1
+    return 1
+
+
+def _has_cli_flag(extra: list[str], *flags: str) -> bool:
+    for tok in extra:
+        for flag in flags:
+            if tok == flag or tok.startswith(flag + "="):
+                return True
+    return False
+
+
+def _wait_tcp_port(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"mooncake_master exited early with code {proc.returncode}"
+            )
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return
+        except OSError:
+            time.sleep(0.2)
+    raise RuntimeError(f"Timed out waiting for mooncake_master on 127.0.0.1:{port}")
+
+
 def serve(args):
     info = plan(args.provider)
     if version("vllm") != info["engine_version"] or not version(
         "vllm-metax"
     ).startswith(info["backend_version_base"] + "."):
         raise ValueError("Install both Kernvane wheels built from this checkout.")
-    extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
+    extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
     env = os.environ | {"USE_PRECOMPILED_KERNEL": PROVIDERS[info["provider"]]}
     env.pop("VLLM_PLUGINS", None)
-    os.execve(
-        sys.executable,
-        [
+
+    mooncake_dram_gb = getattr(args, "mooncake_dram_gb", None)
+    if mooncake_dram_gb is None:
+        os.execve(
             sys.executable,
-            "-I",
-            "-m",
-            "vllm.entrypoints.openai.api_server",
-            "--model",
-            args.model,
-            "--host",
-            args.host,
-            "--port",
-            str(args.port),
-            *extra,
-        ],
-        env,
+            [
+                sys.executable,
+                "-I",
+                "-m",
+                "vllm.entrypoints.openai.api_server",
+                "--model",
+                args.model,
+                "--host",
+                args.host,
+                "--port",
+                str(args.port),
+                *extra,
+            ],
+            env,
+        )
+        return
+
+    if _has_cli_flag(extra, "--kv-transfer-config"):
+        raise ValueError(
+            "Do not pass --kv-transfer-config together with --mooncake-dram-gb."
+        )
+    if _has_cli_flag(extra, "--no-enable-prefix-caching"):
+        raise ValueError(
+            "--mooncake-dram-gb requires prefix caching; remove --no-enable-prefix-caching."
+        )
+
+    mc = _load_mooncake_helper()
+    tp_size = _infer_tp_size(extra)
+    master_port = getattr(args, "mooncake_master_port", 50151)
+    metrics_port = getattr(args, "mooncake_metrics_port", 19003)
+    buffer_size = getattr(args, "mooncake_buffer_size", "8GB")
+    protocol = getattr(args, "mooncake_protocol", "tcp")
+
+    runtime_info = mc.check_mooncake_runtime(
+        mooncake_dram_gb, tp_size, local_buffer_size=buffer_size
     )
+    store_cfg = mc.local_dram_store(
+        master_port,
+        mooncake_dram_gb,
+        local_buffer_size=buffer_size,
+        protocol=protocol,
+    )
+    master_cmd = mc.master_command(
+        master_port,
+        metrics_port,
+        master_bin=runtime_info["master_bin"],
+    )
+
+    extra_flags = list(extra)
+    if not _has_cli_flag(extra_flags, "--enable-prefix-caching"):
+        extra_flags.append("--enable-prefix-caching")
+    extra_flags.extend(
+        [
+            "--kv-transfer-config",
+            json.dumps(mc.standalone_store_connector()),
+        ]
+    )
+
+    with tempfile.TemporaryDirectory(prefix="kernvane-mooncake-") as tmpdir:
+        cfg_path = Path(tmpdir) / "mooncake_store.json"
+        cfg_path.write_text(json.dumps(store_cfg, indent=2) + "\n", encoding="utf-8")
+        env["MOONCAKE_CONFIG_PATH"] = str(cfg_path)
+
+        master_proc = subprocess.Popen(master_cmd, env=env)
+        vllm_proc: subprocess.Popen | None = None
+
+        def _forward_signal(signum, _frame):
+            if vllm_proc is not None and vllm_proc.poll() is None:
+                vllm_proc.send_signal(signum)
+
+        prev_term = signal.signal(signal.SIGTERM, _forward_signal)
+        prev_int = signal.signal(signal.SIGINT, _forward_signal)
+        try:
+            _wait_tcp_port(master_port, master_proc)
+            vllm_cmd = [
+                sys.executable,
+                "-I",
+                "-m",
+                "vllm.entrypoints.openai.api_server",
+                "--model",
+                args.model,
+                "--host",
+                args.host,
+                "--port",
+                str(args.port),
+                *extra_flags,
+            ]
+            vllm_proc = subprocess.Popen(vllm_cmd, env=env)
+            rc = vllm_proc.wait()
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, vllm_cmd)
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+            if vllm_proc is not None and vllm_proc.poll() is None:
+                vllm_proc.terminate()
+                try:
+                    vllm_proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    vllm_proc.kill()
+            if master_proc.poll() is None:
+                master_proc.terminate()
+                try:
+                    master_proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    master_proc.kill()
 
 
 def main():
@@ -471,6 +620,38 @@ def main():
     serve_parser.add_argument("--model", required=True)
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8000)
+    serve_parser.add_argument(
+        "--mooncake-dram-gb",
+        type=int,
+        default=None,
+        help=(
+            "Enable host-local Mooncake DRAM L2 Prefix Store with this many GB "
+            "per TP worker (manages mooncake_master automatically)."
+        ),
+    )
+    serve_parser.add_argument(
+        "--mooncake-master-port",
+        type=int,
+        default=50151,
+        help="Loopback RPC port for managed mooncake_master (default: 50151).",
+    )
+    serve_parser.add_argument(
+        "--mooncake-metrics-port",
+        type=int,
+        default=19003,
+        help="Metrics port for managed mooncake_master (default: 19003).",
+    )
+    serve_parser.add_argument(
+        "--mooncake-buffer-size",
+        default="8GB",
+        help="Per-worker Mooncake local_buffer_size (default: 8GB for 512K).",
+    )
+    serve_parser.add_argument(
+        "--mooncake-protocol",
+        choices=("tcp", "rdma"),
+        default="tcp",
+        help="Mooncake transfer protocol (default: tcp).",
+    )
     serve_parser.add_argument("extra", nargs=argparse.REMAINDER)
     for parser in (plan_parser, build_parser, serve_parser, deps_parser):
         parser.add_argument("--provider", choices=PROVIDERS)
