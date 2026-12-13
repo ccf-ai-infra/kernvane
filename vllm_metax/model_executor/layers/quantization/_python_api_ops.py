@@ -15,6 +15,7 @@ from typing import Any
 import torch
 import contextlib
 from vllm.utils.torch_utils import direct_register_custom_op, is_torch_equal_or_newer
+from vllm_metax.ops.c550_moe_kda_ops import try_fast_w8a8_moe_gemm
 
 # support W4A8 Per-Channel start
 # Init FusedMoeGEMM instance
@@ -472,6 +473,22 @@ def mctlassEx_fused_moe_gemm(
 ) -> torch.Tensor:
     assert mctlass_moe_gemm is not None, "mctlass op is not imported correctly"
     c1 = c.view(-1, c.size(-1)).contiguous()
+
+    if try_fast_w8a8_moe_gemm(
+        a,
+        b,
+        c1,
+        a_scales,
+        b_scales,
+        bias,
+        topk_weights,
+        token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk,
+        mul_routed_weight,
+    ):
+        return c1.reshape(c.shape)
 
     mctlass_moe_gemm(
         a.size(0),

@@ -8,6 +8,15 @@ import torch
 from vllm import envs, ir
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
 from vllm_metax.ops.c550_decode_ops import try_rmsnorm_bf16
+from vllm_metax.ops.c550_moe_kda_ops import (
+    is_c550_fast_rmsnorm_gated_enabled,
+    try_fast_rmsnorm_gated_d128_bf16,
+)
+
+try:
+    from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
+except ImportError:
+    FusedRMSNormGated = None  # type: ignore[assignment,misc]
 
 from vllm_metax import envs as metax_envs
 
@@ -95,3 +104,51 @@ class MacaGemmaRMSNorm(GemmaRMSNorm):
 class MacaRMSNormGated(RMSNormGated):
     def forward_oot(self, *args, **kwargs):
         return self.forward_cuda(*args, **kwargs)
+
+
+if FusedRMSNormGated is not None:
+
+    @FusedRMSNormGated.register_oot
+    class MacaFusedRMSNormGated(FusedRMSNormGated):
+        def forward_oot(
+            self,
+            x: torch.Tensor,
+            g: torch.Tensor,
+            residual: torch.Tensor | None = None,
+            prenorm: bool = False,
+            residual_in_fp32: bool = False,
+        ) -> torch.Tensor:
+            if (
+                is_c550_fast_rmsnorm_gated_enabled()
+                and residual is None
+                and not prenorm
+                and x.is_cuda
+                and g.is_cuda
+                and x.dtype == torch.bfloat16
+                and g.dtype == torch.bfloat16
+                and x.shape[-1] == 128
+                and x.numel() == g.numel()
+                and (
+                    self.weight is None
+                    or (self.weight.is_cuda and self.weight.dtype == torch.bfloat16)
+                )
+            ):
+                fast_out = try_fast_rmsnorm_gated_d128_bf16(
+                    x,
+                    g,
+                    self.weight,
+                    self.eps,
+                    self.activation,
+                    residual=residual,
+                    prenorm=prenorm,
+                )
+                if fast_out is not None:
+                    return fast_out
+                from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+                    fused_rms_norm_gated_maca,
+                )
+
+                return fused_rms_norm_gated_maca(
+                    x, g, self.weight, eps=self.eps, activation=self.activation
+                )
+            return self.forward_native(x, g, residual, prenorm, residual_in_fp32)
