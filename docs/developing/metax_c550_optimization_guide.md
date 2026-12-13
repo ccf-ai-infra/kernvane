@@ -33,10 +33,13 @@ out-of-regime shapes transparently fall back to the vendor library.
 | 1-CTA Wave64 MoE Align + Sort | `vllm_metax/patch/enhancement/performance/fast_moe_align.py` | `num_experts <= 512, elems <= 1024, BM <= 64` | Fuses align + count_and_sort into 1 launch | Default ON (`KERNVANE_C550_FAST_MOE_ALIGN`) |
 | Native SK=64 MMA mHC Decode | `vllm_metax/ops/c550_decode_ops.py` | `M <= 64`, `hc_mult=4` | Replaces TileLang mHC post+prenorm on Decode | Default ON (`KERNVANE_C550_FAST_MHC_DECODE`) |
 | Wave64 RMSNorm / SwiGLU+INT8 / Router MMA | `vllm_metax/ops/c550_decode_ops.py` | Small decode `M <= 32` (`gate_linear M <= 64`) | **1.39x–1.78x** over unfused paths | Default ON (`KERNVANE_C550_FAST_DECODE_OPS`) |
-| Block-Skipping Masked MHA (`D=256`, CTK64) | `vllm_metax/models/glm5next/metax/sage21_prefill_kernels.py` | Sparse MLA Prefill (`<= 48K` pure, `<= 64K` chunked) | **3.8x** vs padded sparse MQA at 8K | Opt-in (`KERNVANE_SAGE21_MASKED_MHA=1`) |
+| Block-Skipping Masked MHA (`D=256`, CTK64, INT8 656B KV) | `vllm_metax/model_executor/layers/attention/_kernvane_prefill_int8_masked_serving.py` | Pure prefill `ctx <= 32768` (`ctx > 32768` falls back to absorbed MQA) | **+27.4%–46.9%** at 8K–32K; avoids 64K–480K bitmap regression | Default ON (`KERNVANE_PREFILL_MASKED_INT8_BITMAP`, cap `KERNVANE_PREFILL_MASKED_INT8_MAX_CTX=32768`) |
+| Fast Prefill Kernels (KDA KKT, `solve_tril`, mHC, MoE Sum) | `vllm_metax/ops/c550_prefill_ops.py` | Prefill chunks (`BT=64`, `T >= 256`, `hc_mult=4`) | **+8.1%–23.6%** E2E prefill at 64K–480K (zero Decode regression) | Default ON (`KERNVANE_C550_FAST_PREFILL_OPS`) |
+| Block-Skipping Masked MHA (`D=256`, CTK64, BF16 KV) | `vllm_metax/models/glm5next/metax/sage21_prefill_kernels.py` | BF16 Sparse MLA Prefill (`<= 48K` pure, `<= 64K` chunked) | **3.8x** vs padded sparse MQA at 8K | Opt-in (`KERNVANE_SAGE21_MASKED_MHA=1`) |
 
 Set `KERNVANE_C550_FAST_DECODE_OPS=0` to disable all default-ON native C550
-decode ops globally for clean A/B baseline runs.
+decode ops globally, and `KERNVANE_C550_FAST_PREFILL_OPS=0` to disable all
+default-ON C550 prefill ops globally for clean A/B baseline runs.
 
 ## 3. Verified Negative Proofs (Do Not Re-Attempt)
 

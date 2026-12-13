@@ -288,6 +288,7 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.attention.ops.dcp import MLADCPManager
+from vllm_metax.ops.c550_prefill_ops import is_prefill_masked_int8_bitmap_enabled
 from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
@@ -985,7 +986,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             not use_mha
             and quant_key is None
             and q_dcp_replicated is None
-            and os.environ.get("KERNVANE_PREFILL_MASKED_INT8_BITMAP") == "1"
+            and is_prefill_masked_int8_bitmap_enabled()  # KERNVANE_PREFILL_MASKED_INT8_BITMAP
         ):
             from ._kernvane_prefill_int8_masked_serving import attempt
 

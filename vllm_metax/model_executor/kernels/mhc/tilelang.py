@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
-
 import torch
 
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm_metax.ops.c550_prefill_ops import is_fast_mhc_prefill_enabled
 
 
 def _hc_prenorm_gemm_outputs(
@@ -400,7 +399,7 @@ def mhc_fused_post_pre_delayed_tilelang(
             mix_size,
         )
     elif (
-        os.environ.get("KERNVANE_SAGE21_FAST_MHC", "0") == "1"
+        is_fast_mhc_prefill_enabled()
         and num_tokens >= 1024
         and hc_mult == 4
         and hidden_size == 4096
@@ -979,7 +978,7 @@ def mhc_fused_post_pre_tilelang(
         )
     else:
         if (
-            os.environ.get("KERNVANE_SAGE21_FAST_MHC", "0") == "1"
+            is_fast_mhc_prefill_enabled()
             and hc_mult == 4
             and num_tokens >= 256
             and hidden_size % 512 == 0
