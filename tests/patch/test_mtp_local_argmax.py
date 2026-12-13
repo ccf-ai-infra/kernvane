@@ -77,7 +77,7 @@ def _load_patch_module(monkeypatch: pytest.MonkeyPatch):
     logger_mod = types.ModuleType("vllm.logger")
     logger_mod.init_logger = lambda _name: _DummyLogger()  # type: ignore[attr-defined]
     spec_mod = types.ModuleType("vllm.v1.worker.gpu.spec_decode.speculator")
-    spec_mod.Speculator = _DummySpeculator  # type: ignore[attr-defined]
+    spec_mod.DraftModelSpeculator = _DummySpeculator  # type: ignore[attr-defined]
 
     for name, mod in (
         ("vllm", vllm_mod),

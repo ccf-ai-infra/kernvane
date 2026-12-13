@@ -25,7 +25,7 @@ import os
 from typing import Any
 
 from vllm.logger import init_logger
-from vllm.v1.worker.gpu.spec_decode.speculator import Speculator
+from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 logger = init_logger(__name__)
 
@@ -92,10 +92,12 @@ def should_auto_enable_local_argmax(speculator: Any) -> bool:
     return _has_positive_logits_scale(model)
 
 
-_orig_validate_local_argmax_reduction = Speculator._validate_local_argmax_reduction
+_orig_validate_local_argmax_reduction = (
+    DraftModelSpeculator._validate_local_argmax_reduction
+)
 
 
-def _kernvane_validate_local_argmax_reduction(self: Speculator) -> None:
+def _kernvane_validate_local_argmax_reduction(self: DraftModelSpeculator) -> None:
     if should_auto_enable_local_argmax(self):
         self.use_local_argmax_reduction = True
         logger.info(
@@ -108,6 +110,6 @@ def _kernvane_validate_local_argmax_reduction(self: Speculator) -> None:
     _orig_validate_local_argmax_reduction(self)
 
 
-Speculator._validate_local_argmax_reduction = (  # type: ignore[method-assign]
+DraftModelSpeculator._validate_local_argmax_reduction = (  # type: ignore[method-assign]
     _kernvane_validate_local_argmax_reduction
 )
