@@ -1,0 +1,112 @@
+# GLM-5 Next / Sage21 on MetaX C550
+
+Consolidated deployment reference, verified 8× C550 TP8 baselines, Mooncake
+512K prefix Store setup, and full environment switch table for
+`Glm5NextForCausalLM` / `Sage-S2.1-Flash-Quarot-FlexSMQ-W8A8`.
+
+For model architecture contracts (K-pool geometry, quantization mapping, and
+sparse indexer layout), see
+[vllm_metax/models/glm5next/SPEC.md](../../../vllm_metax/models/glm5next/SPEC.md).
+For C550 kernel rooflines and negative proofs, see
+[metax_c550_optimization_guide.md](../metax_c550_optimization_guide.md).
+
+## 1. Verified 8× C550 TP8 End-to-End Baseline
+
+Hardware & stack: 8× MetaX C550, Driver `3.100.1`, MACA `3.10.1.11`, TP8, MTP
+`k=3`, `FULL_DECODE_ONLY`, `--async-scheduling`, `--no-enable-prefix-caching`,
+default MCCL (`FC8` + `FC8_LL`), apples-to-apples identical prompts.
+
+### Decode Throughput & Step Latency (`C=1..16`)
+
+| Concurrency | Baseline tok/s | Optimized tok/s | Throughput Δ | Baseline Step | Optimized Step | Step Latency Δ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **C=1** | 186.7 | **226.9** | **+21.5%** | 18.53 ms (r0 18.02) | **17.10 ms (r0 16.03)** | **-7.7% to -11.0%** |
+| **C=2** | 374.1 (187.0/req) | **402.5 (201.2/req)** | **+7.6%** | 21.06 ms | **19.57 ms** | **-7.1%** |
+| **C=4** | 409.4 (102.3/req) | **410.5 (102.6/req)** | **+0.3%** | 32.91 ms (r1 31.76) | **29.16–30.15 ms** | **-5.1% to -8.4%** |
+| **C=8** | 783.7 (98.0/req) | **890.7 (111.3/req)** | **+13.7%** | 37.47 ms (r0 40.12) | **33.75–34.95 ms** | **-6.7% to -9.9%** |
+| **C=16** | 1,280.3 (80.0/req) | **1,298.1 (81.1/req)** | **+1.4%** | 46.79 ms | **45.36 ms** | **-3.1%** |
+
+### Cold Prefill Throughput (`2K..32K`)
+
+| Input Length | Baseline | Optimized | Speedup |
+| :--- | :---: | :---: | :---: |
+| **2K** (2,457 tok) | 0.2344 s (10,481 tok/s) | **0.2201 s (11,164 tok/s)** | **+6.5%** |
+| **8K** (9,825 tok) | 0.7611 s (12,909 tok/s) | **0.7283 s (13,490 tok/s)** | **+4.5%** |
+| **16K** (19,665 tok) | 1.5959 s (12,322 tok/s) | **1.5129 s (12,998 tok/s)** | **+5.5%** |
+| **32K** (39,321 tok) | 3.5077 s (11,210 tok/s) | **3.3705 s (11,666 tok/s)** | **+4.1%** |
+
+### Accuracy (`mmlu_pro 100`, `C=16`)
+
+| Run | Accuracy | Errors | Wall | TTFT p50 | TPOT p50 | E2E p50 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** | 71.0% (71/100) | 0 | 12.09 s | 470.6 ms | 51.24 ms | 747.8 ms |
+| **Optimized** | **72.0% (72/100)** | **0** | **11.96 s** | **461.8 ms** | **48.14 ms (-6.1%)** | **719.0 ms (-3.9%)** |
+
+## 2. Recommended Serving Flags (TP8)
+
+- **Tensor parallelism**: `-tp 8`, `--dtype bfloat16`, `--async-scheduling`
+- **CUDAGraph**: `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`
+- **MTP speculative decoding**: `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'` (or dynamic per-batch `[[1, 4, 4], [5, 16, 3]]` supported by `TAIL_RING_SIZE=8`)
+- **Prefill chunking**: `--max-num-batched-tokens 16384` (avoids 512-token tail fragments on 8K/32K/60K prefills)
+- **MCCL**: leave default (`FC8` + `FC8_LL`); do not override `MCCL_FC_MAX_BLOCKS`
+
+## 3. Environment Switch Reference
+
+### Default-ON Native C550 Decode Ops
+
+Disable globally with `KERNVANE_C550_FAST_DECODE_OPS=0`:
+
+| Switch | Effect |
+| :--- | :--- |
+| `KERNVANE_C550_FAST_MOE_W8A8_W2` | Zero-padding `sdot4` W8A8 MoE `w2` (`K=256, num_valid <= 128`) |
+| `KERNVANE_C550_FAST_MOE_W8A8_W13` | Zero-padding `sdot4` W8A8 MoE `w13` (`K % 2048 == 0, M <= 4`) |
+| `KERNVANE_C550_FAST_RMSNORM_GATED` | HalfWave32 `mxcc` (`rows <= 2048`) + Triton (`rows > 2048`) `FusedRMSNormGated` |
+| `KERNVANE_C550_FAST_KDA_RECURRENT` | Wave64 KDA recurrent decode v3 (`N <= 4` or `N >= 12`) |
+| `KERNVANE_C550_FAST_KDA_BMM` | Batched `torch.bmm` fusion for `f_b_proj + g_b_proj` (`num_tokens <= 64`) |
+| `KERNVANE_C550_MLA_INT8_DECODE` | Native `H=8/16` INT8 656B KV Sparse MLA decode (`T <= 65535`) |
+| `KERNVANE_C550_FAST_MOE_ALIGN` | Single-CTA wave64 MoE align + sort |
+| `KERNVANE_C550_FAST_MHC_DECODE` | Native SK=64 MMA mHC post + prenorm decode |
+
+### Opt-In Prefill & Specialized Switches (Default OFF)
+
+| Switch | Effect |
+| :--- | :--- |
+| `KERNVANE_SAGE21_MASKED_MHA=1` | Block-skipping CTK64 Masked MHA (`D=256`) for sparse MLA Prefill (`3.8x` at 8K) |
+| `KERNVANE_SAGE21_FAST_KDA_KKT=1` | Balanced 10-pair Tensor-Core KDA intra-chunk KKT (`4.46x`) |
+| `KERNVANE_SAGE21_FAST_SOLVE_TRIL=1` | Parallel 4-block `16x16` triangular inverse (`1.30x–1.42x`) |
+| `KERNVANE_SAGE21_FAST_MHC=1` | Fused Triton mHC post + cached BF16 prenorm GEMM (`1.64x` on Prefill) |
+| `KERNVANE_SAGE21_FAST_MOE_SUM=1` | Vectorized top-8 MoE reduction (`H=4096, T >= 256`) |
+| `KERNVANE_SAGE21_W4A8_A2=1` | Multi-row SwiGLU + INT8 activation quant for TP4 W4A8 MoE |
+| `KERNVANE_SAGE21_DENSE_MLA_2K=1` | Dense causal FlashAttention prefix fast path for `<= 2K` sparse MLA |
+| `VLLM_METAX_KPOOL_PAGED_DECODE=1` | Fused KPool4 paged decode slot mapping (pure decode, batch size 1 only) |
+| `KERNVANE_SAGE21_INT8_KV_656=1` | INT8 656B KV cache mode for MLA |
+
+## 4. Mooncake 512K Prefix Store (Disaggregated P+D)
+
+A prefiller-side Mooncake Store extends prefix retention into host DRAM without
+changing GPU resident sequence capacity. Keep the existing Mooncake P-to-D
+connector and add the Store only on the prefiller (`decoder` stays a plain
+consumer):
+
+- Start a dedicated `mooncake_master` on loopback (separate from the P-to-D
+  bootstrap port).
+- Use [tools/mooncake_pd_store.py](../../../tools/mooncake_pd_store.py):
+  `prefill_connector(existing_producer)` for `--kv-transfer-config`, and
+  `local_dram_store(master_port, per_worker_gb)` written to
+  `MOONCAKE_CONFIG_PATH` (budget `per_worker_gb * num_p_workers` host DRAM plus
+  staging overhead).
+- Keep GPU prefix caching enabled.
+
+Capacity verification command:
+
+```bash
+python tools/batched_test/mooncake_512k_capacity.py \
+  --tokenizer /path/to/local/model \
+  --out /path/to/new/evidence \
+  --model sage21-w4a8 --proxy-port 18000 --p-port 18100 --d-port 18200
+```
+
+Reference observation (TP4 P + TP4 D, 512K context, 8,192 prefill token budget):
+six rotating 523K-token sessions reused 520,704 tokens (99.51%) with 1.88 s GPU
+hit and 7.35–9.17 s Store hits (vs 112.5–130.2 s cold TTFT), zero preemptions,
+and 26/26 exact key retrieval.

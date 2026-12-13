@@ -109,7 +109,7 @@ Prefills, mixed batches, speculative layouts, context parallelism, piecewise
 graphs, host-cache staging, and non-BF16 MLA caches also retain the original
 path. The option defaults to off.
 
-See the [B1 validation results](../../../docs/developing/model/kpool-paged-decode-b1.md) for the test protocol and measurements.
+See [docs/developing/model/glm5next.md](../../../docs/developing/model/glm5next.md) for deployment switches and measured results.
 
 ### Opt-in Prefill kernels
 
@@ -134,4 +134,4 @@ All Prefill kernel accelerations default to off and can be enabled per worker
 - `KERNVANE_SAGE21_DENSE_MLA_2K=1`: dense causal FlashAttention prefix fast
   path for single-request non-chunked sparse MLA prefill.
 
-See [glm5next-prefill-kernels.md](../../../docs/developing/model/glm5next-prefill-kernels.md) for configuration and measured results.
+See [docs/developing/model/glm5next.md](../../../docs/developing/model/glm5next.md) for configuration and measured results.
