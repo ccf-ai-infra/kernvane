@@ -595,12 +595,15 @@ class QSAForwardMetadata(AttentionMetadata):
     max_seq_len: int
     storage_block_size: int
     compress_ratio: int
+    common_slot_mapping: torch.Tensor | None = None
+    num_mapped_tokens: int = 0
 
 
 class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
     """Build QSA metadata from vLLM's cache-group-specific common metadata."""
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update: bool = True
 
     def __init__(
         self,
@@ -722,16 +725,88 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             max_seq_len=common_attn_metadata.max_seq_len,
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
+            common_slot_mapping=common_attn_metadata.slot_mapping,
+            num_mapped_tokens=int(common_attn_metadata.query_start_loc_cpu[-1]),
+        )
+
+    def update_draft_decode_metadata(self, metadata: QSAForwardMetadata) -> None:
+        if not HAS_TRITON:
+            return
+        num_tokens = metadata.num_actual_tokens
+        num_reqs = metadata.query_start_loc.shape[0] - 1
+        if num_reqs <= 0:
+            return
+        num_mapped_tokens = metadata.num_mapped_tokens or num_tokens
+        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+        k_work = (
+            metadata.k_work_metadata
+            if build_k_work and metadata.k_work_metadata.shape[0] > 0
+            else None
+        )
+        if k_work is not None:
+            request_capacity = max(self.request_capacity, num_reqs)
+            request_scan_size = 1 << int(math.ceil(math.log2(request_capacity)))
+            max_num_work = k_work.shape[0]
+        else:
+            request_scan_size = 1
+            max_num_work = 0
+        if num_tokens == 0 and k_work is None:
+            return
+        block_table = metadata.block_table
+        common_sm = (
+            metadata.common_slot_mapping
+            if metadata.common_slot_mapping is not None
+            else metadata.slot_mapping
+        )
+        num_search_steps = int(math.ceil(math.log2(num_reqs)))
+        work_search_steps = int(math.ceil(math.log2(num_reqs)))
+        num_token_blocks = cdiv(num_tokens, 128)
+        num_work_blocks = cdiv(max_num_work, 256) if k_work is not None else 0
+        _build_qsa_metadata_kernel[(max(num_token_blocks, num_work_blocks, 1),)](
+            metadata.query_start_loc,
+            metadata.seq_lens,
+            common_sm,
+            block_table,
+            metadata.token_to_req,
+            metadata.logical_positions,
+            metadata.visible_blocks,
+            metadata.slot_mapping,
+            k_work,
+            block_table.stride(0),
+            block_table.stride(1),
+            num_reqs,
+            num_mapped_tokens,
+            num_tokens,
+            max_num_work,
+            num_search_steps,
+            work_search_steps,
+            self.storage_block_size,
+            self.compress_ratio,
+            self.kv_cache_spec.block_size if self.is_circular_buffer else 0,
+            block_table.shape[1],
+            launch_pdl=_metadata_launch_pdl(),
+            TOKEN_BLOCK_SIZE=128,
+            REQUEST_SCAN_SIZE=request_scan_size,
+            WORK_BLOCK_SIZE=256,
+            num_warps=4,
         )
 
 
-# NOTE(metax): QSA side caches retain the MACA BF16 storage contract.
 class QSAStateBackend(AttentionBackend):
-    """Key-only dummy backend for out-of-band BF16 QSA side-cache operations."""
+    """Key-only dummy backend for out-of-band BF16/FP8 QSA side-cache operations."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
-    # NOTE(metax): QSA side caches retain the MACA BF16 storage contract.
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16"]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [
+        torch.bfloat16,
+        torch.uint8,
+        torch.float8_e4m3fn,
+    ]
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
+        "auto",
+        "bfloat16",
+        "fp8",
+        "fp8_e4m3",
+        "nvfp4",
+    ]
 
     @staticmethod
     def get_name() -> str:
@@ -793,8 +868,11 @@ class _QSAStateCache(nn.Module, AttentionLayerBase):
         """Adapt the unified [B, H, N, C] view to QSA's [B, N, H, C]."""
         if kv_cache.ndim != 4 or kv_cache.shape[1] != 1:
             raise ValueError("QSA state cache must be [blocks, 1, states, width]")
-        if kv_cache.dtype != torch.bfloat16 or kv_cache.shape[3] != self.head_size:
-            raise ValueError("QSA state cache does not match its packed BF16 spec")
+        if kv_cache.dtype != self.dtype or kv_cache.shape[3] != self.head_size:
+            raise ValueError(
+                f"QSA state cache dtype/width {kv_cache.dtype}/{kv_cache.shape[3]} "
+                f"does not match its spec {self.dtype}/{self.head_size}"
+            )
         super().bind_kv_cache(kv_cache.transpose(1, 2))
 
     def get_attn_backend(self) -> type[AttentionBackend]:
@@ -840,7 +918,10 @@ class QSAKeyStateCache(_QSAStateCache):
         # overwrite a committed key the next step needs to close the group.
         span = self.compress_ratio + vllm_config.num_speculative_tokens
         capacity = round_up(span, self.compress_ratio)
-        assert self.cache_config.block_size % capacity == 0, (
+        blk = self.cache_config.block_size
+        while capacity < blk and blk % capacity != 0:
+            capacity += self.compress_ratio
+        assert blk % capacity == 0, (
             f"QSA ring capacity {capacity} must divide the attention block "
             f"size {self.cache_config.block_size}"
         )
@@ -855,7 +936,7 @@ class QSAKeyStateCache(_QSAStateCache):
 
 # NOTE(metax): Preserve aggregate BLNHC page alignment for MACA sparse QSA.
 class QSACompressedKeyCache(_QSAStateCache):
-    """Normalized, group-first-RoPE BF16 key at one row per complete group."""
+    """Normalized, group-first-RoPE BF16 or FP8 key at one row per complete group."""
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config
@@ -867,7 +948,7 @@ class QSACompressedKeyCache(_QSAStateCache):
             self.cache_config.block_size
             // self.compress_ratio
             * self.head_size
-            * 2  # QSA state caches are BF16-only.
+            * self.dtype.itemsize
         )
         return MLAAttentionSpec(
             block_size=self.cache_config.block_size,

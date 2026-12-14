@@ -503,7 +503,11 @@ def sparse_attn_indexer_kpool(
             # kpool: logits are pool-granular (compress_ratio == index_kpool),
             # so topk selects pools. We pick topk_tokens // kpool pools then
             # expand each pool back to its kpool constituent tokens.
-            if defer_kpool_expand and local_pool_topk is not None and row_shard is not None:
+            if (
+                defer_kpool_expand
+                and local_pool_topk is not None
+                and row_shard is not None
+            ):
                 pool_topk = local_pool_topk[
                     row_start - row_shard.start : row_end - row_shard.start
                 ]

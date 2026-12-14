@@ -547,11 +547,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # NOTE(metax): still we don't support aot on FA3
         self.aot_schedule = False
 
-        if not is_fa_kernel_block_size_supported(self.block_size):
-            raise ValueError(
-                f"Unsupported FlashAttention kernel block size {self.block_size}; "
-                f"expected a power of two of at least {FA_KERNEL_BLOCK_SIZES[0]}"
-            )
+        self._validate_block_size()
         self.fa4_hd256 = False
 
         # /------------------------  Metax Modification -------------------------\
@@ -1025,6 +1021,13 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             attn_metadata.rswa_window_tensor = self.persistent_rswa_window_tensor
 
         return attn_metadata
+
+    def _validate_block_size(self) -> None:
+        if not is_fa_kernel_block_size_supported(self.block_size):
+            raise ValueError(
+                f"Unsupported FlashAttention kernel block size {self.block_size}; "
+                f"expected a power of two of at least {FA_KERNEL_BLOCK_SIZES[0]}"
+            )
 
     def update_block_table(
         self,

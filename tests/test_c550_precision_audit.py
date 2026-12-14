@@ -215,6 +215,36 @@ class _ToyModel(nn.Module):
         return x
 
 
+def test_load_hooks_share_one_patch_and_do_not_stack(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_metax.patch.enhancement.static_eplb import static_eplb as hooks
+
+    assert hooks.GPUModelRunner.load_model is hooks.load_model
+    assert hooks.GPUModelRunnerV2.load_model is hooks.load_model_v2
+    for name in (
+        hooks.StaticEplbRecorder.IMPORT_ENV,
+        hooks.StaticEplbRecorder.EXPORT_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    model = _ToyModel()
+    runner = SimpleNamespace(model=model, parallel_config=None)
+    load = hooks._wrap_load_model(lambda self, **kwargs: self.model)
+    try:
+        reload_audit_config({"KERNVANE_PRECISION_AUDIT": "layer_hash"})
+        assert load(runner, load_dummy_weights=True) is model
+        assert all(not layer._forward_hooks for layer in model.model.layers)
+        for _ in range(2):
+            assert load(runner) is model
+            assert all(len(layer._forward_hooks) == 1 for layer in model.model.layers)
+        reload_audit_config({})
+        load(runner)
+        assert all(not layer._forward_hooks for layer in model.model.layers)
+    finally:
+        reload_audit_config()
+
+
 def _load_diff_module():
     spec = importlib.util.spec_from_file_location(
         "diff_precision_trace", REPO_ROOT / "tools" / "diff_precision_trace.py"

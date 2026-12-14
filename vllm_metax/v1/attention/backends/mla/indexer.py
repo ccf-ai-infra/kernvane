@@ -215,8 +215,8 @@ def balanced_prefill_row_shard(
     if tp_size < 2:
         return None
     row_threshold_met = num_rows >= max(min_rows, tp_size)
-    work_gate_possible = (
-        min_work_pairs is not None and num_rows >= max(min_rows_for_work, tp_size)
+    work_gate_possible = min_work_pairs is not None and num_rows >= max(
+        min_rows_for_work, tp_size
     )
     if not row_threshold_met and not work_gate_possible:
         return None

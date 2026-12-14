@@ -129,10 +129,7 @@ def concat_and_cache_mla_int8_656(
             packed = flat_cache.index_select(0, v_slots)
             q_i8 = packed[:, :512].to(torch.float32).reshape(-1, 4, 128)
             scales = (
-                packed[:, 512:528]
-                .contiguous()
-                .view(torch.float32)
-                .reshape(-1, 4, 1)
+                packed[:, 512:528].contiguous().view(torch.float32).reshape(-1, 4, 1)
             )
             dequant = (q_i8 * scales).reshape(-1, 512)
             ref = kv_c_normed[valid]
