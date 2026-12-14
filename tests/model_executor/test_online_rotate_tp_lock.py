@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-"""Unit tests for TP-safe serialization of TileLang Hadamard autotuning."""
+"""Unit tests for TP-safe deterministic TileLang Hadamard JIT compilation."""
 
 from __future__ import annotations
 
@@ -14,9 +14,8 @@ KERNEL_PATH = (
 )
 
 
-def test_hadamard_autotune_uses_interprocess_flock_guard() -> None:
+def test_hadamard_uses_deterministic_jit_without_cross_gpu_autotune() -> None:
     src = KERNEL_PATH.read_text(encoding="utf-8")
-    assert "fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)" in src
-    assert "fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)" in src
-    assert "with _hadamard_autotune_lock():" in src
-    assert "make_hadamard_kernel.compile(" in src
+    assert "@tilelang.autotune" not in src
+    assert "@tilelang.jit(" in src
+    assert "_select_default_hadamard_config(" in src

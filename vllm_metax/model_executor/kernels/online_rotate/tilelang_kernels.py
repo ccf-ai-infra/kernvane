@@ -2,18 +2,14 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Final fused TileLang Hadamard implementation for wave64 GPUs."""
 
-import contextlib
-import fcntl
 import math
-import os
-import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import tilelang
 import tilelang.language as T
 import torch
 
-from .autotune import get_hadamard_configs, supply_hadamard_inputs
+from .autotune import get_hadamard_configs
 from .utils import (
     GEMM_HADAMARD_ORDERS,
     is_pow2,
@@ -22,11 +18,6 @@ from .utils import (
 )
 
 
-@tilelang.autotune(
-    configs=get_hadamard_configs,
-    supply_prog=supply_hadamard_inputs,
-    skip_check=True,
-)
 @tilelang.jit(
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
@@ -194,28 +185,31 @@ def make_hadamard_kernel(
 
 
 _KERNEL_CACHE: dict[tuple[int, int, int, bool, str, int], Callable] = {}
-_AUTOTUNE_LOCK_PATH = os.path.join(
-    tempfile.gettempdir(), f"kernvane_hadamard_autotune_{os.getuid()}.lock"
-)
 
 
-@contextlib.contextmanager
-def _hadamard_autotune_lock() -> Iterator[None]:
-    """Serialize TileLang Hadamard autotuning across TP ranks.
+def _select_default_hadamard_config(
+    hidden_size: int,
+    base_order: int,
+    inverse: bool,
+    tilelang_dtype: str,
+    gemm_order: int,
+) -> dict[str, int | str]:
+    """Select the deterministic optimal Wave64 Hadamard kernel config.
 
-    TileLang's autotuner benchmarks candidate configs inside daemon sub-threads
-    whose thread-local CUDA/MACA device defaults to GPU 0. When all TP ranks
-    enter ``make_hadamard_kernel.compile`` simultaneously, 7+ worker threads
-    contend on GPU 0's MACA queue block allocator and trigger
-    ``[MXKW][E] ioctl create queue block timeout``. Serializing compilation
-    with an advisory file lock eliminates the contention (~1 s per rank).
+    Avoids ``@tilelang.autotune`` spawning benchmark daemon sub-threads whose
+    thread-local CUDA/MACA device defaults to GPU 0, which caused non-zero TP
+    ranks to contend on GPU 0's MACA queue allocator during TP8 cold start.
     """
-    with open(_AUTOTUNE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    configs = get_hadamard_configs(
+        hidden_size,
+        base_order,
+        inverse,
+        dtype=tilelang_dtype,
+        gemm_order=gemm_order,
+    )
+    if configs:
+        return configs[0]
+    return {"num_threads": 256, "mma_rows": 0, "gemm_policy": "square"}
 
 
 def hadamard(
@@ -263,15 +257,24 @@ def hadamard(
     )
     with torch.cuda.device(x.device):
         if key not in _KERNEL_CACHE:
-            with _hadamard_autotune_lock():
-                _KERNEL_CACHE[key] = make_hadamard_kernel.compile(
-                    hidden_size,
-                    base_order,
-                    inverse,
-                    tilelang_dtype,
-                    gemm_order=gemm_order,
-                    device_id=device_id,
-                )
+            cfg = _select_default_hadamard_config(
+                hidden_size,
+                base_order,
+                inverse,
+                tilelang_dtype,
+                gemm_order,
+            )
+            _KERNEL_CACHE[key] = make_hadamard_kernel(
+                hidden_size,
+                base_order,
+                inverse,
+                tilelang_dtype,
+                num_threads=int(cfg["num_threads"]),
+                gemm_order=gemm_order,
+                mma_rows=int(cfg["mma_rows"]),
+                gemm_policy=str(cfg["gemm_policy"]),
+                device_id=device_id,
+            )
 
         input_2d = x.reshape(-1, hidden_size).contiguous()
         output_2d = torch.empty_like(input_2d)
