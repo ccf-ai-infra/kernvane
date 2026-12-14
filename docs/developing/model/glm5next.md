@@ -53,6 +53,40 @@ default MCCL (`FC8` + `FC8_LL`), apples-to-apples identical prompts.
 - **Prefill chunking**: `--max-num-batched-tokens 16384` (avoids 512-token tail fragments on 8K/32K/60K prefills)
 - **MCCL**: leave default (`FC8` + `FC8_LL`); do not override `MCCL_FC_MAX_BLOCKS`
 
+### Optional allocator settings for mixed TP8 traffic
+
+If requests complete but worker logs contain `memory allocation failed with OOM`,
+check the allocator as well as the KV budget. The following example is for
+Sage21 W8A8 NoLA with prefix caching **on**, not the cache-off baseline above.
+Use the native PyTorch allocator and a matching [wheel pair](../kernvane_stack.md).
+
+```bash
+PYTORCH_ALLOC_CONF=garbage_collection_threshold:0.83,per_process_memory_fraction:0.99 \
+KERNVANE_SAGE21_INT8_KV_656=1 \
+python tools/kernvane.py serve --model "${MODEL_DIR:?set MODEL_DIR}" -- \
+  --tensor-parallel-size 8 --enable-prefix-caching --async-scheduling \
+  --max-model-len 524288 --max-num-batched-tokens 16384 --block-size 256 \
+  --kv-cache-dtype fp8_ds_mla --gpu-memory-utilization 0.85 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+Only the first line is the allocator change. The `0.83` threshold triggers
+earlier reclamation of unused blocks. The `0.99` fraction limits the allocator
+per process; it does not reserve memory or replace the engine's `0.85` budget.
+Check for existing
+`PYTORCH_ALLOC_CONF` or `PYTORCH_CUDA_ALLOC_CONF` settings before using it.
+To compare or roll back, restart with the original environment and the same
+serving arguments. Do not set this globally.
+
+In one paired preflight on PyTorch 2.13, the highest per-device memory sample
+fell from 63,792 to 60,772 MiB. Both runs reported 596,900 KV tokens
+and passed 4/4 key retrieval checks. Cold 480K TTFT was 62.78 vs 62.77 s.
+Replay the same bursts (1–32 requests), cancellations, and cold 256K/480K
+inputs with 512-token warm extensions. Check all ranks for allocation warnings
+and compare tail latency. This is not a throughput or stability guarantee:
+host memory continued growing in a longer run.
+
 ## 3. Environment Switch Reference
 
 ### Default-ON Native C550 Decode Ops
