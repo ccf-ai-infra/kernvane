@@ -961,6 +961,71 @@ class Qwen4ExpModel(nn.Module):
         return loaded
 
 
+def _pattern_matches_layer(layer_name: str, patterns: Iterable[str]) -> bool:
+    """Match a module path against compressed-tensors ignore rules (literal,
+    suffix/prefix, or ``re:`` regular expression)."""
+    try:
+        from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+            find_matching_patterns,
+        )
+
+        return bool(find_matching_patterns(layer_name, patterns)[0])
+    except Exception:
+        import regex as re
+
+        for pattern in patterns:
+            pat = str(pattern)
+            if pat.startswith("re:"):
+                if re.match(pat[3:], layer_name):
+                    return True
+            elif pat == layer_name or layer_name.endswith(f".{pat}"):
+                return True
+        return False
+
+
+def _should_unfuse_qkv_indexer(vllm_config: VllmConfig) -> bool:
+    if vllm_config.lora_config is not None:
+        return True
+    quant_config = vllm_config.quant_config
+    ignore = getattr(quant_config, "ignore", None)
+    if not ignore:
+        return False
+    ignore_list = [str(p) for p in ignore]
+    model_cfg = getattr(vllm_config, "model_config", None)
+    hf_cfg = (
+        getattr(model_cfg, "hf_text_config", None)
+        or getattr(model_cfg, "hf_config", None)
+        if model_cfg is not None
+        else None
+    )
+    num_layers = int(getattr(hf_cfg, "num_hidden_layers", 4) or 4)
+    layer_types = getattr(hf_cfg, "layer_types", None)
+    if layer_types:
+        qsa_indices = [
+            i for i, lt in enumerate(layer_types) if "full_attention" in str(lt)
+        ] or [0]
+    else:
+        qsa_indices = list(range(min(num_layers, 8)))
+    for prefix in (
+        "model.layers",
+        "model.language_model.layers",
+        "language_model.model.layers",
+        "layers",
+    ):
+        for idx in qsa_indices:
+            base = f"{prefix}.{idx}.self_attn"
+            idx_ignored = _pattern_matches_layer(
+                f"{base}.indexer.index_qk_proj", ignore_list
+            )
+            qkv_ignored = any(
+                _pattern_matches_layer(f"{base}.{proj}", ignore_list)
+                for proj in ("q_proj", "k_proj", "v_proj")
+            )
+            if idx_ignored != qkv_ignored:
+                return True
+    return False
+
+
 class Qwen4ExpForCausalLM(
     nn.Module,
     HasInnerState,
@@ -991,12 +1056,20 @@ class Qwen4ExpForCausalLM(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
-        if vllm_config.lora_config is not None:
-            # LoRA does not support the merged QKV/indexer projection, so its
-            # packed mapping must keep the indexer separate.
+        if _should_unfuse_qkv_indexer(vllm_config):
+            # LoRA and mixed-quant checkpoints (e.g. INT8 QKV + BF16
+            # indexer.index_qk_proj) must keep the indexer projection separate.
             self.packed_modules_mapping = self.packed_modules_mapping | {
                 "qkv_proj": ["q_proj", "k_proj", "v_proj"],
             }
+            qc = vllm_config.quant_config
+            if (
+                qc is not None
+                and getattr(qc, "packed_modules_mapping", None) is not None
+            ):
+                qc.packed_modules_mapping = dict(qc.packed_modules_mapping) | {
+                    "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+                }
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.quant_config = vllm_config.quant_config
@@ -1234,12 +1307,20 @@ class Qwen4ExpForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         nn.Module.__init__(self)
         config: Qwen4ExpConfig = vllm_config.model_config.hf_config
-        if vllm_config.lora_config is not None:
-            # LoRA does not support the merged QKV/indexer projection, so its
-            # packed mapping must keep the indexer separate.
+        if _should_unfuse_qkv_indexer(vllm_config):
+            # LoRA and mixed-quant checkpoints (e.g. INT8 QKV + BF16
+            # indexer.index_qk_proj) must keep the indexer projection separate.
             self.packed_modules_mapping = self.packed_modules_mapping | {
                 "qkv_proj": ["q_proj", "k_proj", "v_proj"],
             }
+            qc = vllm_config.quant_config
+            if (
+                qc is not None
+                and getattr(qc, "packed_modules_mapping", None) is not None
+            ):
+                qc.packed_modules_mapping = dict(qc.packed_modules_mapping) | {
+                    "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+                }
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
         if multimodal_config is None:

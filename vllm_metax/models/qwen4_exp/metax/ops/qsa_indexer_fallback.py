@@ -5,14 +5,11 @@
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 from vllm.triton_utils import tl, triton
 
-_USE_OPTIMIZED = bool(int(os.getenv("VLLM_METAX_QSA_OPTIMIZED", "1")))
-_USE_TRITON_TOPK = bool(int(os.getenv("VLLM_METAX_QSA_TRITON_TOPK", "1")))
-_USE_SCORE_EARLY_EXIT = bool(int(os.getenv("VLLM_METAX_QSA_SCORE_EARLY_EXIT", "1")))
+from vllm_metax import envs as metax_envs
 
 
 @triton.jit
@@ -296,6 +293,11 @@ def _select_blocks(
     max_columns: int | None = None,
 ) -> None:
     """Select QSA blocks using bounded, device-only PyTorch operations."""
+    if k_cache.dtype == torch.uint8:
+        raise ValueError(
+            "qsa_indexer_fallback does not support raw uint8 packed FP8 keys; "
+            "use vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer instead"
+        )
     rows = q.shape[0]
     columns = page_table.shape[1] * k_cache.shape[1]
     if max_columns is not None:
@@ -342,11 +344,11 @@ def _select_blocks(
             HEAD_DIM=q.shape[2],
             BLOCK_N=block_n,
             BLOCK_D=block_d,
-            EARLY_EXIT=_USE_SCORE_EARLY_EXIT,
+            EARLY_EXIT=metax_envs.VLLM_METAX_QSA_SCORE_EARLY_EXIT,
             num_warps=1,
         )
         selected = min(width, columns)
-        if _USE_TRITON_TOPK:
+        if metax_envs.VLLM_METAX_QSA_TRITON_TOPK:
             _qsa_persistent_topk_kernel[(end - start,)](
                 logits,
                 visible_blocks[start:end],
@@ -423,7 +425,9 @@ def qsa_select_paged_prefill(
         visible_blocks,
         block_indices,
         max_columns=(
-            max(1, math.ceil(max_seq_len / compress_ratio)) if _USE_OPTIMIZED else None
+            max(1, math.ceil(max_seq_len / compress_ratio))
+            if metax_envs.VLLM_METAX_QSA_OPTIMIZED
+            else None
         ),
     )
 
