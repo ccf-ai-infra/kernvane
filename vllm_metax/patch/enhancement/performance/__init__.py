@@ -30,3 +30,8 @@ if mx_envs.VLLM_METAX_MOONCAKE_EARLY_READY:
 
 if mx_envs.VLLM_METAX_SOURCE_PACKED_MOE:
     from . import packed_moe_adapter  # noqa: F401
+
+from . import gdn_mtp_triton  # noqa: F401
+from . import gdn_fp16_sr_patch  # noqa: F401
+from . import gdn_deferred_conv  # noqa: F401
+from . import int8_lm_head_patch  # noqa: F401

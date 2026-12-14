@@ -29,6 +29,21 @@ if TYPE_CHECKING:
     VLLM_METAX_SOURCE_PACKED_MOE: bool = False
     VLLM_METAX_NATIVE_MASKED_ACT: bool = False
     VLLM_METAX_MOONCAKE_EARLY_READY: bool = True
+    VLLM_METAX_GDN_FP16_SR: bool = True
+    VLLM_METAX_WY_GDN: bool = True
+    VLLM_METAX_GDN_MTP_TRITON: bool = True
+    VLLM_METAX_GDN_DEFERRED_CONV: bool = True
+    VLLM_METAX_GDN_FUSED_CONV_POST: bool = True
+    VLLM_METAX_GDN_C550_PREFILL_TUNE: bool = True
+    VLLM_METAX_GDN_WY_SPEC_BLKS0: bool = False
+    VLLM_METAX_GDN_NO_ZEROS: bool = True
+    VLLM_METAX_HC_FAST: bool = True
+    VLLM_METAX_PLE_SYNC_IN_GRAPH: bool = True
+    VLLM_METAX_MERGE_MOE_GATE: bool = False
+    VLLM_METAX_FUSED_SHARED_EXPERT: bool = False
+    VLLM_METAX_FUSED_MOE_FINALIZE: bool = False
+    VLLM_METAX_TARGET_LM_HEAD_INT8: bool = False
+    VLLM_METAX_MTP_W8A8: bool = False
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Installation Time Env Vars ==================
@@ -131,6 +146,62 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAX_MOONCAKE_EARLY_READY": lambda: bool(
         int(os.environ.get("VLLM_METAX_MOONCAKE_EARLY_READY", "1"))
     ),
+    # Enable deterministic fused FP16 stochastic rounding for GDN SSM state.
+    "VLLM_METAX_GDN_FP16_SR": lambda: (
+        os.environ.get("VLLM_METAX_GDN_FP16_SR", "1") != "0"
+    ),
+    # Enable WY-GDN BK=64 fused spec-decode kernel with deferred SR commit.
+    "VLLM_METAX_WY_GDN": lambda: (os.environ.get("VLLM_METAX_WY_GDN", "1") != "0"),
+    # Enable spec_blks=0 fast path in WY-GDN kernel.
+    # Enable MetaX Triton MTP GDN verify/commit path.
+    "VLLM_METAX_GDN_MTP_TRITON": lambda: bool(
+        int(os.getenv("VLLM_METAX_GDN_MTP_TRITON", "1"))
+    ),
+    # Enable 0-bit-diff 3-slot deferred GDN conv_state commit (locks block_size=1120).
+    "VLLM_METAX_GDN_DEFERRED_CONV": lambda: bool(
+        int(os.getenv("VLLM_METAX_GDN_DEFERRED_CONV", "1"))
+    ),
+    # Enable 0-bit-diff fused GDN conv1d + post-conv Triton prefill kernel.
+    "VLLM_METAX_GDN_FUSED_CONV_POST": lambda: bool(
+        int(os.getenv("VLLM_METAX_GDN_FUSED_CONV_POST", "1"))
+    ),
+    # Enable C550 warp tuning in chunk_delta_h (0-bit-diff).
+    "VLLM_METAX_GDN_C550_PREFILL_TUNE": lambda: bool(
+        int(os.getenv("VLLM_METAX_GDN_C550_PREFILL_TUNE", "1"))
+    ),
+    # Opt in to collapsing Mamba speculative state slots to 0 on supported GDN layers.
+    # Defaults to False so all fallback paths keep multi-slot accepted-prefix recovery.
+    "VLLM_METAX_GDN_WY_SPEC_BLKS0": lambda: (
+        os.getenv("VLLM_METAX_GDN_WY_SPEC_BLKS0", "0") == "1"
+    ),
+    # Skip redundant zero-initialization before fused GDN update kernels.
+    "VLLM_METAX_GDN_NO_ZEROS": lambda: (
+        os.environ.get("VLLM_METAX_GDN_NO_ZEROS", "1") != "0"
+    ),
+    # Enable lossless fused HyperConnection kernels.
+    "VLLM_METAX_HC_FAST": lambda: (os.environ.get("VLLM_METAX_HC_FAST", "1") != "0"),
+    # Synchronize PLE gather inside CUDA graph for HWQ safety.
+    "VLLM_METAX_PLE_SYNC_IN_GRAPH": lambda: bool(
+        int(os.getenv("VLLM_METAX_PLE_SYNC_IN_GRAPH", "1"))
+    ),
+    # Opt in to merged MoE router + shared-expert gate projection.
+    "VLLM_METAX_MERGE_MOE_GATE": lambda: (
+        os.getenv("VLLM_METAX_MERGE_MOE_GATE", "0") == "1"
+    ),
+    # Opt in to fused shared-expert execution path for Qwen4Exp MoE layers.
+    "VLLM_METAX_FUSED_SHARED_EXPERT": lambda: (
+        os.getenv("VLLM_METAX_FUSED_SHARED_EXPERT", "0") == "1"
+    ),
+    # Opt in to fused MoE finalize accumulation in Triton MoE kernels.
+    "VLLM_METAX_FUSED_MOE_FINALIZE": lambda: (
+        os.getenv("VLLM_METAX_FUSED_MOE_FINALIZE", "0") == "1"
+    ),
+    # Opt in to sharing online per-row symmetric INT8 lm_head with target model.
+    "VLLM_METAX_TARGET_LM_HEAD_INT8": lambda: (
+        os.getenv("VLLM_METAX_TARGET_LM_HEAD_INT8", "0") == "1"
+    ),
+    # Opt in to online symmetric W8A8 quantization for MTP draft linears and MoE.
+    "VLLM_METAX_MTP_W8A8": lambda: (os.getenv("VLLM_METAX_MTP_W8A8", "0") == "1"),
     # =================== Debug Env Vars ==================
     # if set, use vllm's fused_moe implementation instead of maca's one for debugging and comparison
     "USE_VLLM_TRITON_EXPERT": lambda: bool(

@@ -3,11 +3,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVIDIA HyperConnection kernels for Qwen4Exp."""
 
+import os
+
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+
+
+def _hc_fast_enabled() -> bool:
+    return os.environ.get("VLLM_METAX_HC_FAST", "1") != "0"
 
 
 @triton.jit
@@ -161,6 +167,29 @@ def _hc_gate_mix_kernel(
     tl.store(y_ptr + row * stride_y + offs_inner, acc, mask)
 
 
+@triton.jit
+def _hc_gate_mix_1d_4x2048_kernel(
+    x_ptr,
+    g_ptr,
+    y_ptr,
+    stride_x,
+    stride_g,
+    stride_y,
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    offs_inner = tl.arange(0, 2048)
+    acc = tl.zeros([2048], dtype=tl.float32)
+    for stream in tl.static_range(4):
+        offsets = stream * 2048 + offs_inner
+        g = tl.load(g_ptr + row * stride_g + offsets).to(tl.float32)
+        x = tl.load(x_ptr + row * stride_x + offsets).to(tl.float32)
+        acc += tl.sigmoid(g) * x
+    tl.store(
+        y_ptr + row * stride_y + offs_inner,
+        (acc * 0.25).to(y_ptr.dtype.element_ty),
+    )
+
+
 def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
     N, DIM = gate.shape
     assert x.shape == gate.shape
@@ -170,6 +199,20 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
 
     HC_DIM = DIM // hc_count
     out = x.new_empty(N, HC_DIM)
+    if N == 0:
+        return out
+    use_pdl = current_platform.is_arch_support_pdl()
+    if hc_count == 4 and HC_DIM == 2048 and not use_pdl and _hc_fast_enabled():
+        _hc_gate_mix_1d_4x2048_kernel[(N,)](
+            x,
+            gate,
+            out,
+            x.stride(0),
+            gate.stride(0),
+            out.stride(0),
+            num_warps=8,
+        )
+        return out
     BLOCK_SIZE = 512
     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
         x,
@@ -181,7 +224,7 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
         DIM,
         hc_count,
         BLOCK_SIZE,
-        launch_pdl=current_platform.is_arch_support_pdl(),
+        launch_pdl=use_pdl,
     )
     return out
 
@@ -346,6 +389,43 @@ def _hc_combine_norm_kernel(
     tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
 
 
+@triton.jit
+def _hc_combine_norm_1d_4x2048_kernel(
+    block_ptr,
+    res_ptr,
+    inj_ptr,
+    w_ptr,
+    out_ptr,
+    y_ptr,
+    stride_block,
+    stride_res,
+    stride_inj,
+    stride_out,
+    stride_y,
+    W_SHARED: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    pid = tl.program_id(0)
+    row = (pid // 4).to(tl.int64)
+    stream = pid % 4
+    offs_i = tl.arange(0, 2048)
+    offs = stream * 2048 + offs_i
+    w_offs = offs_i if W_SHARED else offs
+    res = tl.load(res_ptr + row * stride_res + offs).to(tl.float32)
+    blk = tl.load(block_ptr + row * stride_block + offs_i).to(tl.float32)
+    if inj_ptr is not None:
+        inj = tl.load(inj_ptr + row * stride_inj + stream).to(tl.float32)
+        blk = blk * (2.0 * tl.sigmoid(inj * 0.25))
+    out = (res + blk).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * stride_out + offs, out)
+    out_f = out.to(tl.float32)
+    rrms = tl.rsqrt(tl.sum(out_f * out_f, axis=0) * (1.0 / 2048.0) + EPS)
+    w = tl.load(w_ptr + w_offs).to(tl.float32)
+    y = out_f * rrms
+    y = y + y * w
+    tl.store(y_ptr + row * stride_y + offs, y.to(y_ptr.dtype.element_ty))
+
+
 def _hc_combine_norm(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -370,6 +450,28 @@ def _hc_combine_norm(
 
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
+    if N == 0:
+        return out, y
+    use_pdl = current_platform.is_arch_support_pdl()
+    w_shared = norm_weight.numel() == hc_dim
+    if hc_count == 4 and hc_dim == 2048 and not use_pdl and _hc_fast_enabled():
+        _hc_combine_norm_1d_4x2048_kernel[(N * 4,)](
+            block_output,
+            residual,
+            injection_logits,
+            norm_weight,
+            out,
+            y,
+            block_output.stride(0),
+            residual.stride(0),
+            stride_injection,
+            out.stride(0),
+            y.stride(0),
+            W_SHARED=w_shared,
+            EPS=eps,
+            num_warps=8,
+        )
+        return out, y
     BLOCK_SIZE = 512
     _hc_combine_norm_kernel[(N * hc_count,)](
         block_output,
@@ -385,10 +487,10 @@ def _hc_combine_norm(
         y.stride(0),
         hc_dim,
         hc_count,
-        W_SHARED=norm_weight.numel() == hc_dim,
+        W_SHARED=w_shared,
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
-        launch_pdl=current_platform.is_arch_support_pdl(),
+        launch_pdl=use_pdl,
     )
     return out, y
 

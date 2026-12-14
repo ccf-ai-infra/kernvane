@@ -8,6 +8,7 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
+import os
 import threading
 from abc import ABC, abstractmethod
 from typing import ClassVar
@@ -775,6 +776,17 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
                 f"but the batch needs {gathered_ids.shape[0]}"
             )
         active_output = buffer[: gathered_ids.shape[0]]
+        ple_sync_mode = os.environ.get("VLLM_METAX_PLE_SYNC_IN_GRAPH", "1")
+        sync_on_current = ple_sync_mode == "2" or (
+            ple_sync_mode != "0" and torch.cuda.is_current_stream_capturing()
+        )
+        if sync_on_current:
+            # Run the ~10-20us pinned UVA lookup directly on the current stream
+            # inside FULL CUDA graphs so MACA does not allocate an internal
+            # graph fork stream per captured graph (which collides with stream 0
+            # HWQ on subsequent launches).
+            self._lookup(gathered_ids, output=active_output)
+            return
         prefetch_stream.wait_stream(torch.cuda.current_stream())
         # Prevent ID storage reuse until the prefetch stream finishes reading it.
         gathered_ids.record_stream(prefetch_stream)
@@ -791,7 +803,12 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         prefetch_stream = self._prefetch_stream
         if prefetch_stream is None:
             raise RuntimeError("pinned PLE finalize requires a prior start_prefetch")
-        torch.cuda.current_stream().wait_stream(prefetch_stream)
+        ple_sync_mode = os.environ.get("VLLM_METAX_PLE_SYNC_IN_GRAPH", "1")
+        sync_on_current = ple_sync_mode == "2" or (
+            ple_sync_mode != "0" and torch.cuda.is_current_stream_capturing()
+        )
+        if not sync_on_current:
+            torch.cuda.current_stream().wait_stream(prefetch_stream)
         slot_size, slot_offset = self._get_dp_gather_slot(output.shape[0])
         embeddings = prefetch_output[: slot_size * self.etp_data_parallel_size]
         if self.reduce_results:
