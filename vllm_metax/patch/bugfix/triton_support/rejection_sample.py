@@ -31,6 +31,8 @@
 #     or a verified fix for MC3-15766.
 # -----------------------------------------------------------------------------
 
+import os
+
 import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.spec_decode.fly import compute_fly_entropy
@@ -250,30 +252,76 @@ def rejection_sample(
     draft_local_sumexp = target_logits.new_empty(
         num_logits, vocab_num_blocks, dtype=torch.float32
     )
-    _compute_local_logits_stats_kernel[(num_logits, vocab_num_blocks)](
-        target_local_argmax,
-        target_local_argmax.stride(0),
-        target_local_max,
-        target_local_max.stride(0),
-        target_local_sumexp,
-        target_local_sumexp.stride(0),
-        draft_local_max,
-        draft_local_max.stride(0),
-        draft_local_sumexp,
-        draft_local_sumexp.stride(0),
-        target_logits,
-        target_logits.stride(0),
-        draft_logits,
-        draft_logits_stride_0,
-        draft_logits_stride_1,
-        expanded_idx_mapping,
-        expanded_local_pos,
-        temperature,
-        vocab_size,
-        num_logits,
-        BLOCK_SIZE=VOCAB_BLOCK_SIZE,
-        HAS_DRAFT_LOGITS=has_draft_logits,
-    )
+    _used_c550_logits_stats = False
+    if (
+        not has_draft_logits
+        and num_logits > 0
+        and vocab_size > 0
+        and target_logits.is_cuda
+        and target_logits.dtype in (torch.bfloat16, torch.float32)
+        and target_logits.stride(1) == 1
+        and (target_logits.data_ptr() & 15) == 0
+        and (
+            (target_logits.dtype == torch.bfloat16 and target_logits.stride(0) % 8 == 0)
+            or (
+                target_logits.dtype == torch.float32
+                and target_logits.stride(0) % 4 == 0
+            )
+        )
+        and expanded_idx_mapping.is_contiguous()
+        and expanded_idx_mapping.dtype in (torch.int32, torch.int64)
+        and expanded_local_pos.is_contiguous()
+        and expanded_local_pos.dtype in (torch.int32, torch.int64)
+        and temperature.is_contiguous()
+        and temperature.dtype == torch.float32
+        and os.environ.get("VLLM_METAX_C550_LOGITS_STATS", "1") != "0"
+    ):
+        from vllm_metax.ops.c550_qwen4_ops import (
+            get_qwen4_c550_ops,
+        )
+
+        _c550_ext = get_qwen4_c550_ops()
+        if _c550_ext is not None and hasattr(
+            _c550_ext, "compute_local_logits_stats_c550"
+        ):
+            _c550_ext.compute_local_logits_stats_c550(
+                target_local_argmax,
+                target_local_max,
+                target_local_sumexp,
+                target_logits,
+                expanded_idx_mapping,
+                expanded_local_pos,
+                temperature,
+                int(vocab_size),
+                int(num_logits),
+                bool(all_greedy),
+            )
+            _used_c550_logits_stats = True
+    if not _used_c550_logits_stats:
+        _compute_local_logits_stats_kernel[(num_logits, vocab_num_blocks)](
+            target_local_argmax,
+            target_local_argmax.stride(0),
+            target_local_max,
+            target_local_max.stride(0),
+            target_local_sumexp,
+            target_local_sumexp.stride(0),
+            draft_local_max,
+            draft_local_max.stride(0),
+            draft_local_sumexp,
+            draft_local_sumexp.stride(0),
+            target_logits,
+            target_logits.stride(0),
+            draft_logits,
+            draft_logits_stride_0,
+            draft_logits_stride_1,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            temperature,
+            vocab_size,
+            num_logits,
+            BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+            HAS_DRAFT_LOGITS=has_draft_logits,
+        )
 
     # Precompute the running joint ratio and residual mass for block
     # verification.

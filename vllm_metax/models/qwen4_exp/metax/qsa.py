@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import ClassVar, cast
@@ -181,6 +182,24 @@ class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
         for name in layer_names:
             layer = vllm_config.compilation_config.static_forward_context[name]
             layer._qsa_warmup_block_table_widths = widths
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        attn_metadata = super().build(
+            common_prefix_len, common_attn_metadata, fast_build=fast_build
+        )
+        num_reqs = common_attn_metadata.num_reqs
+        setattr(
+            attn_metadata,
+            "_qsa_q_starts_cpu",
+            common_attn_metadata.query_start_loc_cpu[: num_reqs + 1],
+        )
+        if common_attn_metadata.seq_lens_cpu_upper_bound is not None:
+            setattr(
+                attn_metadata,
+                "_qsa_seq_lens_cpu",
+                common_attn_metadata.seq_lens_cpu_upper_bound[:num_reqs],
+            )
+        return attn_metadata
 
 
 class Qwen4ExpQSAFlashAttentionBackend(MacaFlashAttentionBackend):
@@ -381,6 +400,8 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
         shared_decode_query_len: int = 0,
+        mixed_decode_query_len: int = 0,
+        mixed_decode_tokens: int = 0,
     ) -> torch.Tensor:
         del key, value
         if output_scale is not None or output_block_scale is not None:
@@ -432,7 +453,80 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 "Qwen4Exp QSA requires BF16 Q and BF16 or FP8-e4m3 (uint8) K/V"
             )
 
+        if (
+            use_prefill_config
+            and self.kv_cache_dtype == "nvfp4"
+            and num_tokens > 128
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+            and os.environ.get("VLLM_METAX_QSA_HYBRID_PREFILL", "1") != "0"
+        ):
+            from vllm_metax.models.qwen4_exp.metax.ops.qsa_hybrid_prefill import (
+                try_qsa_hybrid_nvfp4_prefill,
+            )
+
+            if try_qsa_hybrid_nvfp4_prefill(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                logical_indices,
+                attn_metadata,
+                token_to_req,
+                output[:num_tokens],
+                k_scale=float(k_scale) if k_scale is not None else 1.0,
+                v_scale=float(v_scale) if v_scale is not None else 1.0,
+                softmax_scale=self.scale,
+                output_gate=output_gate[:num_tokens],
+                mixed_decode_query_len=mixed_decode_query_len,
+                mixed_decode_tokens=mixed_decode_tokens,
+            ):
+                return output
+
         from vllm_metax.models.qwen4_exp.metax.ops.qsa import qsa_sparse_paged_attention
+
+        if (
+            use_prefill_config
+            and self.kv_cache_dtype == "nvfp4"
+            and mixed_decode_tokens > 0
+            and mixed_decode_tokens < num_tokens
+            and mixed_decode_query_len >= 2
+            and mixed_decode_tokens % mixed_decode_query_len == 0
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+            and os.environ.get("VLLM_METAX_MIXED_QSA_SMALL", "1") != "0"
+        ):
+            # Split small mixed batches (e.g. 1(16)+7(6)=58 <= 128 where hybrid
+            # prefill is skipped) so decode rows hit the C550 decode MMA path
+            # while prefill rows stay on the exact prefill kernel.
+            qsa_sparse_paged_attention(
+                query[:mixed_decode_tokens],
+                key_cache,
+                value_cache,
+                logical_indices[:mixed_decode_tokens],
+                attn_metadata.block_table,
+                token_to_req[:mixed_decode_tokens],
+                False,
+                output[:mixed_decode_tokens],
+                k_scale=float(k_scale) if k_scale is not None else 1.0,
+                v_scale=float(v_scale) if v_scale is not None else 1.0,
+                output_gate=output_gate[:mixed_decode_tokens],
+                shared_decode_query_len=mixed_decode_query_len,
+            )
+            qsa_sparse_paged_attention(
+                query[mixed_decode_tokens:num_tokens],
+                key_cache,
+                value_cache,
+                logical_indices[mixed_decode_tokens:num_tokens],
+                attn_metadata.block_table,
+                token_to_req[mixed_decode_tokens:num_tokens],
+                True,
+                output[mixed_decode_tokens:num_tokens],
+                k_scale=float(k_scale) if k_scale is not None else 1.0,
+                v_scale=float(v_scale) if v_scale is not None else 1.0,
+                output_gate=output_gate[mixed_decode_tokens:num_tokens],
+                shared_decode_query_len=0,
+            )
+            return output
 
         qsa_sparse_paged_attention(
             query[:num_tokens],
@@ -447,6 +541,57 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             v_scale=v_scale,
             output_gate=output_gate[:num_tokens],
             shared_decode_query_len=shared_decode_query_len,
+        )
+        return output
+
+    def forward_qsa_pruned(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+        output: torch.Tensor,
+        logical_indices: torch.Tensor,
+        token_to_req: torch.Tensor,
+        output_gate: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run sparse QSA only on pre-gathered pruned rows (e.g. MTP s1 last tokens)."""
+        num_rows = query.shape[0]
+        if num_rows == 0 or attn_metadata.num_actual_tokens == 0:
+            output.zero_()
+            return output
+        k_scale = v_scale = None
+        if self.kv_cache_dtype == "nvfp4":
+            side_dim = nvfp4_kv_cache_full_dim(self.head_size)
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(side_dim, dim=-1)
+            k_scale = float(layer._k_scale_float)
+            v_scale = float(layer._v_scale_float)
+        else:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                self.head_size, dim=-1
+            )
+            if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                if current_platform.has_device_capability(89):
+                    key_cache = key_cache.view(torch.float8_e4m3fn)
+                    value_cache = value_cache.view(torch.float8_e4m3fn)
+                k_scale = float(layer._k_scale_float)
+                v_scale = float(layer._v_scale_float)
+
+        from vllm_metax.models.qwen4_exp.metax.ops.qsa import qsa_sparse_paged_attention
+
+        qsa_sparse_paged_attention(
+            query,
+            key_cache,
+            value_cache,
+            logical_indices,
+            attn_metadata.block_table,
+            token_to_req,
+            False,
+            output,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            output_gate=output_gate,
+            shared_decode_query_len=0,
         )
         return output
 

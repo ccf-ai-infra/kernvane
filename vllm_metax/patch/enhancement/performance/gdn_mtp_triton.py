@@ -231,7 +231,9 @@ def _gdn_mtp_direct_vsplit_kernel(
 # =============================================================================
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["num_requests", "stride_indices_row", "num_indices_per_row"]
+)
 def _gdn_wy_verify_fp16_k64_kernel(
     mixed_qkv_ptr,
     a_ptr,
@@ -482,7 +484,9 @@ def _gdn_wy_verify_fp16_k64_kernel(
 # =============================================================================
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["num_requests", "stride_indices_row", "num_indices_per_row"]
+)
 def _gdn_wy_verify_kernel(
     mixed_qkv_ptr,
     a_ptr,
@@ -1032,7 +1036,9 @@ def _gdn_mtp_epilogue_flat_kernel(
 class _DeferredGDNState:
     MAX_LAYERS = 32
     MAX_REQS = 32
-    MAX_TOKS = 128  # supports up to c=32 @ T=4 (MTP k=3) and c=8 @ T=16 (DFlash2); ~96 MiB static
+    MAX_TOKS = (
+        288  # supports up to c=32 @ T=9 (MTP k=8, 288 toks) and c=8 @ T=16 (DFlash2)
+    )
     BT = 16
 
     def __init__(self) -> None:
@@ -1163,9 +1169,26 @@ class _DeferredGDNState:
         mamba_ctx: object,
         static_forward_context: dict[str, object] | None = None,
         max_num_reqs: int = 64,
+        kv_cache_config: object = None,
+        block_tables: object = None,
     ) -> None:
         """Bind Mamba block tables and pre-register all GDN layers before CUDAGraph capture."""
         self.hook_registered = True
+        layer_name_to_bt_addr: dict[str, int] = {}
+        if kv_cache_config is not None and block_tables is not None:
+            bts = getattr(block_tables, "block_tables", None)
+            groups = getattr(kv_cache_config, "kv_cache_groups", None)
+            if bts is not None and groups is not None:
+                for gid, grp in enumerate(groups):
+                    if gid < len(bts):
+                        bt_gpu = getattr(bts[gid], "gpu", None)
+                        if bt_gpu is not None:
+                            raw_ptr = int(bt_gpu.data_ptr())
+                            bt_ptr = (
+                                raw_ptr - (1 << 64) if raw_ptr >= (1 << 63) else raw_ptr
+                            )
+                            for lname in getattr(grp, "layer_names", ()):
+                                layer_name_to_bt_addr[str(lname)] = bt_ptr
         if mamba_ctx is not None:
             self.bt_stride_req = int(getattr(mamba_ctx, "block_table_stride_req", 0))
             self.mamba_block_size = int(getattr(mamba_ctx, "block_size", 0))
@@ -1192,7 +1215,7 @@ class _DeferredGDNState:
         # commit() never indexes freed profiling KV pointers.
         if isinstance(static_forward_context, dict):
             live_layers: list[
-                tuple[torch.Tensor, torch.Tensor, int | None, int, int, int, int]
+                tuple[torch.Tensor, torch.Tensor, int | None, int, int, int, int, str]
             ] = []
             for layer_name, mod in static_forward_context.items():
                 kv = getattr(mod, "kv_cache", None)
@@ -1214,7 +1237,16 @@ class _DeferredGDNState:
                 V = int(getattr(mod, "head_v_dim", 0))
                 if K == 128 and V == 128 and H > 0 and HV > 0:
                     live_layers.append(
-                        (ssm_state, a_log, parse_layer_id(layer_name), H, HV, K, V)
+                        (
+                            ssm_state,
+                            a_log,
+                            parse_layer_id(layer_name),
+                            H,
+                            HV,
+                            K,
+                            V,
+                            str(layer_name),
+                        )
                     )
             if live_layers:
                 self.layer_key_to_idx.clear()
@@ -1239,15 +1271,22 @@ class _DeferredGDNState:
                         self.saved_src.zero_()
                         self.saved_dst.zero_()
                         self.saved_batch_idx.fill_(-1)
-                for ssm_state, a_log, lid, H, HV, K, V in live_layers:
+                for ssm_state, a_log, lid, H, HV, K, V, lname in live_layers:
                     if self.ensure_init(ssm_state, H, HV, K, V):
-                        self.get_layer_idx(ssm_state, a_log, layer_id=lid)
+                        idx = self.get_layer_idx(ssm_state, a_log, layer_id=lid)
+                        if (
+                            idx >= 0
+                            and lname in layer_name_to_bt_addr
+                            and self.layer_bt_ptrs is not None
+                        ):
+                            self.layer_bt_ptrs[idx] = layer_name_to_bt_addr[lname]
 
-        # Backfill bt_ptrs for any layers already registered before attach_mamba_ctx
+        # Backfill bt_ptrs only for layers not already mapped by exact layer_name
         if (
             self.initialized
             and self.layer_bt_ptrs is not None
             and self.state_ptrs is not None
+            and not layer_name_to_bt_addr
         ):
             for idx in range(self.num_layers):
                 sptr = int(self.state_ptrs[idx].item())
@@ -1315,6 +1354,142 @@ class _DeferredGDNState:
         mask_t.zero_()
 
         has_align_bt = self.mamba_block_size > 0 and self.bt_stride_req > 0
+        if (
+            self.state_dtype_code == 1
+            and self.V == 128
+            and self.K == 128
+            and not use_bf16_commit
+            and os.environ.get("VLLM_METAX_GDN_C550_COMMIT", "1") != "0"
+        ):
+            from vllm_metax.ops.c550_qwen4_ops import (
+                get_qwen4_c550_ops,
+            )
+
+            ext = get_qwen4_c550_ops()
+            if ext is not None:
+                if os.environ.get(
+                    "VLLM_METAX_GDN_C550_COMMIT_V3", "1"
+                ) != "0" and hasattr(ext, "gdn_wy_commit_f16_uint4_v3"):
+                    bv_v3 = int(
+                        os.environ.get("VLLM_METAX_GDN_C550_COMMIT_V3_BV", "128")
+                    )
+                    nt_v3 = int(
+                        os.environ.get("VLLM_METAX_GDN_C550_COMMIT_V3_NT", "128")
+                    )
+                    _def_m = "1" if n_launch <= 16 else "0"
+                    m_v3 = int(
+                        os.environ.get("VLLM_METAX_GDN_C550_COMMIT_V3_MODE", _def_m)
+                    )
+                    ext.gdn_wy_commit_f16_uint4_v3(
+                        self.state_ptrs,
+                        self.state_strides,
+                        self.layer_ids,
+                        self.layer_bt_ptrs,
+                        self.rep_k,
+                        self.rep_delta,
+                        self.rep_log_g,
+                        self.pending_num_reqs,
+                        self.saved_src,
+                        self.saved_dst,
+                        self.saved_bos,
+                        self.saved_num_toks,
+                        self.saved_batch_idx,
+                        self.saved_seq_lens,
+                        num_accepted_tokens_gpu,
+                        idx_mapping,
+                        num_computed_tokens_gpu,
+                        mask_t,
+                        self.bt_stride_req,
+                        self.MAX_TOKS,
+                        self.MAX_REQS,
+                        self.H,
+                        self.HV,
+                        self.BT,
+                        self.mamba_block_size,
+                        use_sr,
+                        self.inplace_spec_slot,
+                        has_align_bt,
+                        n_launch,
+                        self.num_layers,
+                        bv_v3,
+                        nt_v3,
+                        m_v3,
+                    )
+                elif os.environ.get(
+                    "VLLM_METAX_GDN_C550_COMMIT_V2", "1"
+                ) != "0" and hasattr(ext, "gdn_wy_commit_f16_uint4_v2"):
+                    bv_v2 = int(os.environ.get("VLLM_METAX_GDN_C550_COMMIT_BV", "32"))
+                    nt_v2 = int(os.environ.get("VLLM_METAX_GDN_C550_COMMIT_NT", "128"))
+                    ext.gdn_wy_commit_f16_uint4_v2(
+                        self.state_ptrs,
+                        self.state_strides,
+                        self.layer_ids,
+                        self.layer_bt_ptrs,
+                        self.rep_k,
+                        self.rep_delta,
+                        self.rep_log_g,
+                        self.pending_num_reqs,
+                        self.saved_src,
+                        self.saved_dst,
+                        self.saved_bos,
+                        self.saved_num_toks,
+                        self.saved_batch_idx,
+                        self.saved_seq_lens,
+                        num_accepted_tokens_gpu,
+                        idx_mapping,
+                        num_computed_tokens_gpu,
+                        mask_t,
+                        self.bt_stride_req,
+                        self.MAX_TOKS,
+                        self.MAX_REQS,
+                        self.H,
+                        self.HV,
+                        self.BT,
+                        self.mamba_block_size,
+                        use_sr,
+                        self.inplace_spec_slot,
+                        has_align_bt,
+                        n_launch,
+                        self.num_layers,
+                        bv_v2,
+                        nt_v2,
+                    )
+                else:
+                    ext.gdn_wy_commit_f16_uint4(
+                        self.state_ptrs,
+                        self.state_strides,
+                        self.layer_ids,
+                        self.layer_bt_ptrs,
+                        self.rep_k,
+                        self.rep_delta,
+                        self.rep_log_g,
+                        self.pending_num_reqs,
+                        self.saved_src,
+                        self.saved_dst,
+                        self.saved_bos,
+                        self.saved_num_toks,
+                        self.saved_batch_idx,
+                        self.saved_seq_lens,
+                        num_accepted_tokens_gpu,
+                        idx_mapping,
+                        num_computed_tokens_gpu,
+                        mask_t,
+                        self.bt_stride_req,
+                        self.MAX_TOKS,
+                        self.MAX_REQS,
+                        self.H,
+                        self.HV,
+                        self.BT,
+                        self.mamba_block_size,
+                        use_sr,
+                        self.inplace_spec_slot,
+                        has_align_bt,
+                        n_launch,
+                        self.num_layers,
+                        128,
+                    )
+                self.pending_num_reqs.zero_()
+                return
         _gdn_wy_commit_all_layers_kernel[(NV, n_launch, self.num_layers * self.HV)](
             self.state_ptrs,
             self.state_strides,
@@ -1395,11 +1570,15 @@ def attach_mamba_ctx_to_deferred_gdn(
     mamba_ctx: object,
     static_forward_context: dict[str, object] | None = None,
     max_num_reqs: int = 64,
+    kv_cache_config: object = None,
+    block_tables: object = None,
 ) -> None:
     _DEFERRED_GDN.attach_mamba_ctx(
         mamba_ctx,
         static_forward_context=static_forward_context,
         max_num_reqs=max_num_reqs,
+        kv_cache_config=kv_cache_config,
+        block_tables=block_tables,
     )
 
 
@@ -1504,6 +1683,7 @@ def fused_gdn_decode_post_conv_mtp_metax(
     seq_lens: torch.Tensor | None = None,
     max_query_len: int | None = None,
     apply_epilogue: bool = True,
+    epilogue_int8_out: tuple[torch.Tensor, torch.Tensor, list[bool]] | None = None,
 ) -> torch.Tensor:
     if out is None:
         if output_gate is not None:
@@ -1768,22 +1948,83 @@ def fused_gdn_decode_post_conv_mtp_metax(
     if apply_epilogue:
         assert output_gate is not None and norm_weight is not None
         total_rows = num_tokens * HV
-        _gdn_mtp_epilogue_flat_kernel[(total_rows,)](
-            out,
-            sum_sq,
-            output_gate,
-            norm_weight,
-            cu_seqlens,
-            output_gate.stride(0),
-            output_gate.stride(1),
-            norm_eps,
-            total_rows,
-            num_requests,
-            HV=HV,
-            V=V,
-            NV=NV,
-            SIGMOID_GATE=(output_gate_activation == "sigmoid"),
-            num_warps=1,
-            num_stages=1,
-        )
+        _used_c550_ep = False
+        if (
+            HV == 32
+            and V == 128
+            and out.dtype == torch.bfloat16
+            and output_gate.dtype == torch.bfloat16
+            and norm_weight.dtype in (torch.bfloat16, torch.float32)
+            and cu_seqlens.dtype == torch.int32
+            and out.is_contiguous()
+            and output_gate.stride(-1) == 1
+            and norm_weight.is_contiguous()
+        ):
+            from vllm_metax.ops.c550_qwen4_ops import (
+                get_qwen4_c550_ops,
+            )
+
+            _ext = get_qwen4_c550_ops()
+            if _ext is not None:
+                if (
+                    epilogue_int8_out is not None
+                    and hasattr(_ext, "gdn_mtp_epilogue_int8_quant_c550")
+                    and output_gate.stride(0) % 8 == 0
+                    and output_gate.stride(1) % 8 == 0
+                    and (output_gate.data_ptr() & 15) == 0
+                    and epilogue_int8_out[0].shape == (num_tokens, 4096)
+                    and epilogue_int8_out[0].dtype == torch.int8
+                    and epilogue_int8_out[0].is_contiguous()
+                    and epilogue_int8_out[1].shape == (num_tokens, 1)
+                    and epilogue_int8_out[1].dtype == torch.float32
+                    and epilogue_int8_out[1].is_contiguous()
+                ):
+                    _ext.gdn_mtp_epilogue_int8_quant_c550(
+                        out,
+                        sum_sq,
+                        output_gate,
+                        norm_weight,
+                        cu_seqlens,
+                        epilogue_int8_out[0],
+                        epilogue_int8_out[1],
+                        float(norm_eps),
+                        int(num_requests),
+                        int(NV),
+                        output_gate_activation == "sigmoid",
+                    )
+                    epilogue_int8_out[2][0] = True
+                    _used_c550_ep = True
+                else:
+                    _ext.gdn_mtp_epilogue_flat(
+                        out,
+                        sum_sq,
+                        output_gate,
+                        norm_weight,
+                        cu_seqlens,
+                        float(norm_eps),
+                        int(total_rows),
+                        int(num_requests),
+                        int(NV),
+                        output_gate_activation == "sigmoid",
+                    )
+                    _used_c550_ep = True
+        if not _used_c550_ep:
+            _gdn_mtp_epilogue_flat_kernel[(total_rows,)](
+                out,
+                sum_sq,
+                output_gate,
+                norm_weight,
+                cu_seqlens,
+                output_gate.stride(0),
+                output_gate.stride(1),
+                norm_eps,
+                total_rows,
+                num_requests,
+                HV=HV,
+                V=V,
+                NV=NV,
+                SIGMOID_GATE=(output_gate_activation == "sigmoid"),
+                num_warps=1,
+                num_stages=1,
+            )
     return out

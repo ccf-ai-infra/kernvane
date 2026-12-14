@@ -31,7 +31,17 @@ _F2_SCRATCH: dict[
 
 
 def _get_f2_v2_fn():
-    return None
+    global _F2_V2_RESOLVED, _F2_V2_FN
+    if not _F2_V2_RESOLVED:
+        from vllm_metax.ops.c550_qwen4_ops import (
+            get_gdn_prefill_c550_ops,
+        )
+
+        gdn_ext = get_gdn_prefill_c550_ops()
+        if gdn_ext is not None:
+            _F2_V2_FN = getattr(gdn_ext, "fused_conv1d_post_conv_f2_v2_c550", None)
+        _F2_V2_RESOLVED = True
+    return _F2_V2_FN
 
 
 def _alloc_f2_outputs(

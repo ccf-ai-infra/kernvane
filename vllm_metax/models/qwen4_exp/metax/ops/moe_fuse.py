@@ -36,6 +36,17 @@ def _silu_mul_int8_quant_512(
     q = torch.empty((n_rows, 512), dtype=torch.int8, device=gate_up.device)
     s = torch.empty((n_rows, 1), dtype=torch.float32, device=gate_up.device)
     if n_rows > 0:
+        if (
+            gate_up.dtype == torch.bfloat16
+            and gate_up.is_cuda
+            and gate_up.stride(0) % 8 == 0
+        ):
+            from vllm_metax.ops.c550_qwen4_ops import get_qwen4_c550_ops
+
+            ext = get_qwen4_c550_ops()
+            if ext is not None:
+                ext.silu_mul_int8_quant_512(gate_up, q, s)
+                return q, s
         _silu_mul_int8_quant_512_kernel[(n_rows,)](
             gate_up, q, s, gate_up.stride(0), q.stride(0), num_warps=4
         )
@@ -150,6 +161,24 @@ def _moe_sum_sigmoid_mul_add_2048(
         shared_out = shared_out.contiguous()
     n_rows = output.shape[0]
     if n_rows > 0:
+        if (
+            expert_output.dtype == torch.bfloat16
+            and gate.dtype == torch.bfloat16
+            and shared_out.dtype == torch.bfloat16
+            and output.dtype == torch.bfloat16
+            and output.is_cuda
+            and expert_output.stride(1) % 8 == 0
+            and shared_out.stride(0) % 8 == 0
+            and output.stride(0) % 8 == 0
+        ):
+            from vllm_metax.ops.c550_qwen4_ops import get_qwen4_c550_ops
+
+            ext = get_qwen4_c550_ops()
+            if ext is not None:
+                ext.moe_sum_sigmoid_mul_add_2048(
+                    expert_output, gate, shared_out, output
+                )
+                return
         _moe_sum_sigmoid_mul_add_2048_kernel[(n_rows, 4)](
             expert_output,
             gate,
@@ -258,3 +287,190 @@ def consume_pending_moe_shared_add_if_unused() -> bool:
 def clear_pending_moe_shared_add() -> None:
     global _PENDING_MOE_SHARED_ADD
     _PENDING_MOE_SHARED_ADD = None
+
+
+@triton.jit
+def _merged_gate_splitk_kernel(
+    a_ptr,
+    b_ptr,
+    p_ptr,
+    M,
+    stride_a_m,
+    stride_b_n,
+    stride_p_s,
+    stride_p_m,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_s = tl.program_id(2)
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_m = offs_m < M
+    mask_n = offs_n < 272
+    k_per_split = 2048 // SPLIT_K
+    k_start = pid_s * k_per_split
+    k_end = k_start + k_per_split
+    offs_k = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BK):
+        a = tl.load(
+            a_ptr + offs_m[:, None] * stride_a_m + (k0 + offs_k[None, :]),
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        b = tl.load(
+            b_ptr + offs_n[:, None] * stride_b_n + (k0 + offs_k[None, :]),
+            mask=mask_n[:, None],
+            other=0.0,
+        )
+        acc = tl.dot(a, tl.trans(b), acc=acc, out_dtype=tl.float32)
+    tl.store(
+        p_ptr + pid_s * stride_p_s + offs_m[:, None] * stride_p_m + offs_n[None, :],
+        acc,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+@triton.jit
+def _reduce_splitk_gate_kernel(
+    p_ptr,
+    rl_ptr,
+    sg_ptr,
+    M,
+    stride_p_s,
+    stride_p_m,
+    SK: tl.constexpr,
+    OUT_FP32: tl.constexpr,
+):
+    m = tl.program_id(0)
+    if m >= M:
+        return
+    offs = tl.arange(0, 256)
+    acc = tl.zeros((256,), dtype=tl.float32)
+    sg = tl.zeros((1,), dtype=tl.float32)
+    for s in tl.static_range(0, SK):
+        base = p_ptr + s * stride_p_s + m * stride_p_m
+        acc += tl.load(base + offs)
+        sg += tl.load(base + 256 + tl.arange(0, 1))
+    if OUT_FP32:
+        tl.store(rl_ptr + m * 256 + offs, acc.to(tl.bfloat16).to(tl.float32))
+    else:
+        tl.store(rl_ptr + m * 256 + offs, acc.to(tl.bfloat16))
+    tl.store(sg_ptr + m + tl.arange(0, 1), sg.to(tl.bfloat16))
+
+
+def merged_gate_splitk(
+    x: torch.Tensor, w: torch.Tensor, out_dtype: torch.dtype | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M = x.shape[0]
+    rl_dtype = out_dtype if out_dtype is not None else x.dtype
+    rl = torch.empty((M, 256), dtype=rl_dtype, device=x.device)
+    sg = torch.empty((M, 1), dtype=torch.bfloat16, device=x.device)
+    if M == 0:
+        return rl, sg
+    partial = torch.empty((8, M, 272), dtype=torch.float32, device=x.device)
+    BM = 16 if M <= 16 else 32
+    BK = 128 if M <= 32 else 64
+    W = 4 if M <= 32 else 2
+    grid = (triton.cdiv(M, BM), 17, 8)
+    _merged_gate_splitk_kernel[grid](
+        x,
+        w,
+        partial,
+        M,
+        x.stride(0),
+        w.stride(0),
+        partial.stride(0),
+        partial.stride(1),
+        BM=BM,
+        BN=16,
+        BK=BK,
+        SPLIT_K=8,
+        num_warps=W,
+        num_stages=1,
+    )
+    _reduce_splitk_gate_kernel[(M,)](
+        partial,
+        rl,
+        sg,
+        M,
+        partial.stride(0),
+        partial.stride(1),
+        SK=8,
+        OUT_FP32=(rl_dtype == torch.float32),
+        num_warps=4,
+    )
+    return rl, sg
+
+
+_PENDING_MOE_PREQUANT_A1: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+
+def set_pending_moe_prequant_a1(
+    a1: torch.Tensor, a1_q: torch.Tensor, a1_s: torch.Tensor
+) -> None:
+    global _PENDING_MOE_PREQUANT_A1
+    _PENDING_MOE_PREQUANT_A1 = (a1, a1_q, a1_s)
+
+
+def pop_pending_moe_prequant_a1(
+    a1: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    global _PENDING_MOE_PREQUANT_A1
+    p = _PENDING_MOE_PREQUANT_A1
+    if p is None:
+        return None
+    orig, aq, asc = p
+    if (
+        orig.data_ptr() == a1.data_ptr()
+        and orig.shape == a1.shape
+        and orig.dtype == a1.dtype
+    ):
+        _PENDING_MOE_PREQUANT_A1 = None
+        return aq, asc
+    return None
+
+
+def clear_pending_moe_prequant_a1() -> None:
+    global _PENDING_MOE_PREQUANT_A1
+    _PENDING_MOE_PREQUANT_A1 = None
+
+
+def silu_mul_int8_quant_512_extract_router(
+    fused_out: torch.Tensor,
+    router_out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused silu_mul_int8_quant(fused_out[:, :1024]) + contiguous router_logits[:, 1024:1280]."""
+    n_rows = fused_out.shape[0]
+    rl_dtype = router_out_dtype if router_out_dtype is not None else fused_out.dtype
+    q = torch.empty((n_rows, 512), dtype=torch.int8, device=fused_out.device)
+    s = torch.empty((n_rows, 1), dtype=torch.float32, device=fused_out.device)
+    router = torch.empty((n_rows, 256), dtype=rl_dtype, device=fused_out.device)
+    if n_rows > 0:
+        if (
+            fused_out.dtype == torch.bfloat16
+            and fused_out.is_cuda
+            and fused_out.stride(1) == 1
+            and fused_out.stride(0) % 8 == 0
+            and rl_dtype in (torch.bfloat16, torch.float32)
+        ):
+            from vllm_metax.ops.c550_qwen4_ops import get_qwen4_c550_ops
+
+            ext = get_qwen4_c550_ops()
+            if ext is not None and hasattr(
+                ext, "silu_mul_int8_quant_512_extract_router"
+            ):
+                ext.silu_mul_int8_quant_512_extract_router(fused_out, q, s, router)
+                return q, s, router
+        q, s = silu_mul_int8_quant_512(fused_out[:, :1024])
+        r_slice = fused_out[:, 1024:1280]
+        router = (
+            r_slice.to(rl_dtype).contiguous()
+            if r_slice.dtype != rl_dtype
+            else r_slice.contiguous()
+        )
+    return q, s, router

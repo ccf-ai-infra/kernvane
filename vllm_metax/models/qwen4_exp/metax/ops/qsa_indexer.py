@@ -342,7 +342,16 @@ def _qsa_mqa_paged_uniform_kernel(
             )
 
 
-@triton.jit(do_not_specialize=["num_rows", "query_offset"])
+@triton.jit(
+    do_not_specialize=[
+        "num_rows",
+        "query_offset",
+        "page_table_width",
+        "num_cache_blocks",
+        "query_start_loc_ptr",
+        "visible_blocks_ptr",
+    ]
+)
 def _qsa_mqa_paged_prefill_kernel(
     q_ptr,
     k_cache_ptr,
@@ -368,6 +377,7 @@ def _qsa_mqa_paged_prefill_kernel(
     K_TILES: tl.constexpr,
     STAGES: tl.constexpr,
     FAST_PAGE_LOOKUP: tl.constexpr,
+    SKIP_LE_TOPK: tl.constexpr = 0,
     IS_FP8_UINT8: tl.constexpr = False,
 ) -> None:
     num_columns = page_table_width * PAGE_SIZE
@@ -402,6 +412,9 @@ def _qsa_mqa_paged_prefill_kernel(
         0,
     )
     max_visible = tl.max(visible, axis=0)
+    if SKIP_LE_TOPK > 0:
+        if max_visible <= SKIP_LE_TOPK:
+            return
     k_tile_start = tl.program_id(2) * K_TILES
     if k_tile_start * BLOCK_N >= max_visible:
         return
@@ -509,6 +522,175 @@ def _qsa_mqa_paged_prefill_kernel(
             score,
             mask=store_mask,
         )
+
+
+def _contig_fp16_mqa_config() -> tuple[int, int, int, int, int, bool]:
+    """Read and validate contiguous FP16 MQA tile parameters."""
+    tile_r = int(os.environ.get("VLLM_METAX_QSA_INDEXER_CONTIG_TILE_R", "16"))
+    block_n = int(os.environ.get("VLLM_METAX_QSA_INDEXER_CONTIG_BLOCK_N", "128"))
+    k_tiles = int(os.environ.get("VLLM_METAX_QSA_INDEXER_CONTIG_K_TILES", "16"))
+    stages = int(os.environ.get("VLLM_METAX_QSA_INDEXER_CONTIG_STAGES", "2"))
+    num_warps = int(os.environ.get("VLLM_METAX_QSA_INDEXER_CONTIG_WARPS", "4"))
+    if tile_r < 16 or (tile_r & (tile_r - 1)) != 0:
+        tile_r = 16
+    if block_n < 16 or (block_n & (block_n - 1)) != 0:
+        block_n = 128
+    k_tiles = max(1, k_tiles)
+    stages = max(1, stages)
+    num_warps = max(1, num_warps)
+    supports_tile_max = block_n >= 16 and (block_n % 16) == 0
+    return tile_r, block_n, k_tiles, stages, num_warps, supports_tile_max
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_rows",
+        "query_offset",
+        "num_columns",
+        "num_tmax_cols",
+        "query_start_loc_ptr",
+        "visible_blocks_ptr",
+    ]
+)
+def _qsa_mqa_contig_fp16_prefill_kernel(
+    q_ptr,
+    k_fp16_ptr,
+    valid_col_ptr,
+    query_start_loc_ptr,
+    visible_blocks_ptr,
+    logits_ptr,
+    tile_max_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_k_req,
+    stride_k_col,
+    stride_v_req,
+    stride_logits_row,
+    stride_tmax_row,
+    num_rows,
+    query_offset,
+    num_columns,
+    num_tmax_cols,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    TILE_R: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    K_TILES: tl.constexpr,
+    STAGES: tl.constexpr,
+    SKIP_LE_TOPK: tl.constexpr = 0,
+    IS_FP8_SCALED: tl.constexpr = True,
+    WRITE_TILE_MAX: tl.constexpr = False,
+) -> None:
+    if num_columns <= 0:
+        return
+    NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
+    BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
+    request = tl.program_id(0)
+    query_base = tl.load(query_start_loc_ptr)
+    query_end = query_offset + num_rows
+    request_start = tl.maximum(
+        tl.load(query_start_loc_ptr + request) - query_base, query_offset
+    )
+    request_end = tl.minimum(
+        tl.load(query_start_loc_ptr + request + 1) - query_base, query_end
+    )
+    absolute_row_start = request_start + tl.program_id(1) * TILE_R
+    if absolute_row_start >= request_end:
+        return
+
+    lanes = tl.arange(0, TILE_R)
+    absolute_rows = absolute_row_start + lanes
+    rows = absolute_rows - query_offset
+    valid_rows = absolute_rows < request_end
+    visible = tl.maximum(
+        tl.load(
+            visible_blocks_ptr + absolute_rows,
+            mask=valid_rows,
+            other=0,
+        ),
+        0,
+    )
+    max_visible = tl.max(visible, axis=0)
+    if SKIP_LE_TOPK > 0:
+        if max_visible <= SKIP_LE_TOPK:
+            return
+    k_tile_start = tl.program_id(2) * K_TILES
+    if k_tile_start * BLOCK_N >= max_visible:
+        return
+    k_tile_end = tl.minimum(k_tile_start + K_TILES, tl.cdiv(max_visible, BLOCK_N))
+    k_tile_end = tl.minimum(k_tile_end, tl.cdiv(num_columns, BLOCK_N))
+    k_tile_end = tl.minimum(k_tile_end, tl.cdiv(stride_logits_row, BLOCK_N))
+
+    dims = tl.arange(0, BLOCK_D)
+    m = tl.arange(0, TILE_R * NUM_HEADS_PADDED)
+    q_row_offsets = m // NUM_HEADS_PADDED
+    q_rows = absolute_row_start + q_row_offsets
+    heads = m % NUM_HEADS_PADDED
+    query = tl.load(
+        q_ptr
+        + q_rows.to(tl.int64)[:, None] * stride_q_row
+        + heads.to(tl.int64)[:, None] * stride_q_head
+        + dims[None, :],
+        mask=(heads[:, None] < NUM_HEADS)
+        & (absolute_row_start + q_row_offsets[:, None] < request_end)
+        & (dims[None, :] < HEAD_DIM),
+        other=0.0,
+    )
+    query = query.to(tl.float16)
+
+    k_req_base = k_fp16_ptr + request.to(tl.int64) * stride_k_req
+    v_req_base = valid_col_ptr + request.to(tl.int64) * stride_v_req
+    column_offsets = tl.arange(0, BLOCK_N)
+    rows_i64 = rows.to(tl.int64)
+    for tile in tl.range(k_tile_start, k_tile_end, num_stages=STAGES):
+        col0 = tile * BLOCK_N
+        columns = col0 + column_offsets
+        live = (
+            (columns < max_visible)
+            & (columns < num_columns)
+            & (columns < stride_logits_row)
+        )
+        keys = tl.load(
+            k_req_base + columns.to(tl.int64)[:, None] * stride_k_col + dims[None, :],
+            mask=live[:, None] & (dims[None, :] < HEAD_DIM),
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        scores = tl.dot(query, tl.trans(keys), out_dtype=tl.float32)
+        scores = tl.reshape(scores, (TILE_R, NUM_HEADS_PADDED, BLOCK_N))
+        score = tl.sum(tl.maximum(scores, 0.0), axis=1)
+        if IS_FP8_SCALED:
+            score = score * (256.0 / (HEAD_DIM**0.5))
+        else:
+            score = score * (1.0 / (HEAD_DIM**0.5))
+        valid_c = tl.load(v_req_base + columns, mask=live, other=0) != 0
+        score = tl.where(valid_c[None, :], score, -float("inf"))
+        store_mask = (
+            valid_rows[:, None]
+            & (columns[None, :] < visible[:, None])
+            & (columns[None, :] < num_columns)
+            & (columns[None, :] < stride_logits_row)
+        )
+        tl.store(
+            logits_ptr + rows_i64[:, None] * stride_logits_row + columns[None, :],
+            score,
+            mask=store_mask,
+        )
+        if WRITE_TILE_MAX:
+            SUB_TILES: tl.constexpr = BLOCK_N // 16
+            score_clean = tl.where(store_mask & (score == score), score, -float("inf"))
+            tmax = tl.max(tl.reshape(score_clean, (TILE_R, SUB_TILES, 16)), axis=2)
+            t_cols = tile * SUB_TILES + tl.arange(0, SUB_TILES)
+            t_mask = (
+                valid_rows[:, None]
+                & (t_cols[None, :] < tl.cdiv(visible[:, None], 16))
+                & (t_cols[None, :] < num_tmax_cols)
+            )
+            tl.store(
+                tile_max_ptr + rows_i64[:, None] * stride_tmax_row + t_cols[None, :],
+                tmax,
+                mask=t_mask,
+            )
 
 
 @triton.jit
@@ -1543,6 +1725,10 @@ def warmup_qsa_mqa_paged_decode(
         for nr, tpp in tpp_pairs:
             q_ptr = TritonWarmupTensor(q_dtype, shape=(nr, num_heads, head_dim))
             logits_ptr = TritonWarmupTensor(torch.float32, shape=(nr, columns))
+            if os.environ.get("VLLM_METAX_QSA_INDEXER_DECODE_C550", "1") != "0":
+                from vllm_metax.ops.c550_qwen4_ops import get_qsa_decode_mma_c550_ops
+
+                get_qsa_decode_mma_c550_ops()
             _qsa_mqa_paged_uniform_kernel.warmup(
                 q_ptr,
                 k_cache_ptr,
@@ -1573,6 +1759,26 @@ def warmup_qsa_mqa_paged_decode(
     return profiles
 
 
+@triton.jit
+def _qsa_fill_dense_blocks_kernel(
+    visible_ptr,
+    out_ptr,
+    stride_out_row,
+    stride_out_col,
+    WIDTH: tl.constexpr,
+    WIDTH_P2: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    vis = tl.maximum(tl.load(visible_ptr + row).to(tl.int32), 0)
+    k = tl.minimum(WIDTH, vis)
+    cols = tl.arange(0, WIDTH_P2)
+    tl.store(
+        out_ptr + row * stride_out_row + cols * stride_out_col,
+        tl.where(cols < k, cols, -1),
+        mask=cols < WIDTH,
+    )
+
+
 def _prefill_logits(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1584,6 +1790,10 @@ def _prefill_logits(
     logits_width: int,
     query_offset: int,
     num_queries: int,
+    skip_le_topk: int = 0,
+    k_fp16: torch.Tensor | None = None,
+    valid_col: torch.Tensor | None = None,
+    tile_max: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert query_start_loc.shape == (page_table.shape[0] + 1,)
     assert visible_blocks.shape == (q.shape[0],)
@@ -1602,6 +1812,66 @@ def _prefill_logits(
     )
 
     is_fp8_uint8 = k_cache.dtype == torch.uint8
+    if k_fp16 is not None and valid_col is not None:
+        assert k_fp16.dtype == torch.float16
+        (
+            TILE_R,
+            BLOCK_N,
+            K_TILES,
+            STAGES,
+            num_warps,
+            supports_tile_max,
+        ) = _contig_fp16_mqa_config()
+        write_tmax = tile_max is not None and supports_tile_max
+        if tile_max is not None:
+            assert write_tmax, (
+                "tile_max provided when contiguous MQA BLOCK_N does not support S=16"
+            )
+            tm_tensor = tile_max
+            tm_stride = tile_max.stride(0)
+            tm_cols = tile_max.shape[1]
+        else:
+            tm_tensor = logits
+            tm_stride = 0
+            tm_cols = 0
+        effective_max_q = (
+            num_queries if max_query_len <= 0 else min(num_queries, max_query_len)
+        )
+        grid = (
+            page_table.shape[0],
+            triton.cdiv(effective_max_q, TILE_R),
+            triton.cdiv(logits_width, BLOCK_N * K_TILES),
+        )
+        _qsa_mqa_contig_fp16_prefill_kernel[grid](
+            q,
+            k_fp16,
+            valid_col,
+            query_start_loc,
+            visible_blocks,
+            logits,
+            tm_tensor,
+            *q.stride()[:-1],
+            k_fp16.stride(0),
+            k_fp16.stride(1),
+            valid_col.stride(0),
+            *logits.stride()[:-1],
+            tm_stride,
+            num_queries,
+            query_offset,
+            logits_width,
+            tm_cols,
+            NUM_HEADS=q.shape[1],
+            HEAD_DIM=q.shape[2],
+            TILE_R=TILE_R,
+            BLOCK_N=BLOCK_N,
+            K_TILES=K_TILES,
+            STAGES=STAGES,
+            SKIP_LE_TOPK=skip_le_topk,
+            IS_FP8_SCALED=is_fp8_uint8,
+            WRITE_TILE_MAX=write_tmax,
+            num_warps=num_warps,
+        )
+        return logits
     if not use_coalesced_qsa_indexer_prefill() and not is_fp8_uint8:
         from .qsa_indexer_fallback import _qsa_index_score_kernel
 
@@ -1685,6 +1955,7 @@ def _prefill_logits(
         K_TILES=K_TILES,
         STAGES=STAGES,
         FAST_PAGE_LOOKUP=fast_page_lookup,
+        SKIP_LE_TOPK=skip_le_topk,
         IS_FP8_UINT8=is_fp8_uint8,
         num_warps=num_warps,
     )
@@ -1777,6 +2048,7 @@ def _topk(
     topk_workspace: torch.Tensor | None = None,
     *,
     skip_le_topk: int = 0,
+    tile_max: torch.Tensor | None = None,
 ) -> None:
     del topk_workspace
     from .qsa_indexer_fallback import (
@@ -1793,6 +2065,61 @@ def _topk(
         width_p2 = triton.next_power_of_2(width)
         if use_qsa_hist_topk():
             num_splits = _select_hist_topk_splits(rows, columns)
+            if (
+                num_splits == 1
+                and columns <= 2048
+                and logits.is_cuda
+                and logits.dtype == torch.float32
+                and visible_blocks.dtype == torch.int32
+                and block_indices.dtype == torch.int32
+                and logits.stride(1) == 1
+                and block_indices.stride(1) == 1
+                and visible_blocks.is_contiguous()
+                and not torch.cuda.is_current_stream_capturing()
+                and not torch.compiler.is_compiling()
+            ):
+                from vllm_metax.ops.c550_qwen4_ops import get_qsa_prefill_c550_ops
+
+                _p_ext = get_qsa_prefill_c550_ops()
+                if _p_ext is not None:
+                    _p_ext.qsa_hist_topk_1024_exact(
+                        logits,
+                        visible_blocks,
+                        block_indices,
+                        int(selected),
+                        int(skip_le_topk),
+                    )
+                    return
+            elif (
+                num_splits == 1
+                and columns > 2048
+                and not torch.cuda.is_current_stream_capturing()
+                and not torch.compiler.is_compiling()
+            ):
+                from vllm_metax.ops.c550_qwen4_ops import (
+                    can_use_qsa_topk_large_c550,
+                    get_qsa_topk_large_c550_ops,
+                )
+
+                if can_use_qsa_topk_large_c550(
+                    logits,
+                    visible_blocks,
+                    block_indices,
+                    int(selected),
+                    int(skip_le_topk),
+                    tile_max,
+                ):
+                    _p_ext = get_qsa_topk_large_c550_ops()
+                    if _p_ext is not None:
+                        _p_ext.qsa_hist_topk_large_exact(
+                            logits,
+                            visible_blocks,
+                            block_indices,
+                            int(selected),
+                            int(skip_le_topk),
+                            tile_max,
+                        )
+                        return
             ph, gt_off, eq_off, meta, eq_keys, eq_cols = _alloc_hist_topk_buffers(
                 logits.device, rows, num_splits, _HIST_TOPK_EQ_CAP
             )
@@ -1994,11 +2321,77 @@ def qsa_select_paged_decode(
         else 0
     )
 
+    if (
+        skip_le_topk > 0
+        and max_seq_len is not None
+        and max_seq_len > 0
+        and max_seq_len <= token_topk
+        and not torch.cuda.is_current_stream_capturing()
+        and not torch.compiler.is_compiling()
+    ):
+        _qsa_fill_dense_blocks_kernel[(q.shape[0],)](
+            visible_blocks,
+            block_indices,
+            block_indices.stride(0),
+            block_indices.stride(1),
+            WIDTH=block_topk,
+            WIDTH_P2=triton.next_power_of_2(block_topk),
+            num_warps=4,
+        )
+        return
+
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     if not use_triton_topk:
         logits.fill_(-float("inf"))
 
     is_fp8_uint8 = k_cache.dtype == torch.uint8
+    if (
+        decode_query_len == 1
+        and is_fp8_uint8
+        and use_triton_topk
+        and q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.shape[1] == 4
+        and q.shape[2] == 128
+        and q.stride(0) % 8 == 0
+        and q.stride(1) % 8 == 0
+        and (q.data_ptr() & 15) == 0
+        and k_cache.stride(0) % 8 == 0
+        and k_cache.stride(1) % 8 == 0
+        and (k_cache.data_ptr() & 7) == 0
+        and page_table.dtype == torch.int32
+        and page_table.stride(1) == 1
+        and visible_blocks.dtype == torch.int32
+        and visible_blocks.is_contiguous()
+        and block_indices.dtype == torch.int32
+        and block_indices.stride(1) == 1
+        and not torch.compiler.is_compiling()
+        and os.environ.get("VLLM_METAX_QSA_INDEXER_DECODE_C550", "1") != "0"
+    ):
+        from vllm_metax.ops.c550_qwen4_ops import get_qsa_decode_mma_c550_ops
+
+        _dec_ext = get_qsa_decode_mma_c550_ops()
+        if _dec_ext is not None and hasattr(_dec_ext, "qsa_mqa_paged_decode_fp8"):
+            s_col = 16 if num_requests <= 16 else 8
+            _dec_ext.qsa_mqa_paged_decode_fp8(
+                q,
+                k_cache,
+                page_table,
+                visible_blocks,
+                logits,
+                int(page_size),
+                int(skip_le_topk),
+                int(s_col),
+            )
+            _dec_ext.qsa_hist_topk_decode_exact(
+                logits,
+                visible_blocks,
+                block_indices,
+                int(min(block_topk, columns)),
+                int(skip_le_topk),
+            )
+            return
+
     block_n = _decode_block_n(is_fp8_uint8, page_size)
     if decode_query_len == 1 and k_cache.dtype != torch.float8_e4m3fn:
         if is_fp8_uint8 and block_n == _DECODE_FP8_BLOCK_N:
@@ -2111,25 +2504,126 @@ def qsa_select_paged_prefill(
         block_indices.fill_(-1)
         return
 
+    block_topk = token_topk // compress_ratio
+    use_triton_topk = os.environ.get("VLLM_METAX_QSA_TRITON_TOPK", "1") != "0"
+    skip_le_topk = (
+        block_topk
+        if (
+            use_triton_topk
+            and os.environ.get("VLLM_METAX_QSA_SKIP_LE_TOPK", "1") != "0"
+        )
+        else 0
+    )
+    # Instant zero-scoring bypass when every request fits within token_topk (<= 2048)!
+    if skip_le_topk > 0 and max_seq_len > 0 and max_seq_len <= token_topk:
+        _qsa_fill_dense_blocks_kernel[(rows,)](
+            visible_blocks,
+            block_indices,
+            block_indices.stride(0),
+            block_indices.stride(1),
+            WIDTH=block_topk,
+            WIDTH_P2=triton.next_power_of_2(block_topk),
+            num_warps=4,
+        )
+        return
+
     # No row scores beyond cdiv(max_seq_len, compress_ratio) compressed
     # columns. Round up to 64 to keep rows 256-byte aligned for coalesced stores.
     logits_width = round_up(triton.cdiv(max_seq_len, compress_ratio), 64)
     logits_width = min(max(64, logits_width), max_cache_columns)
 
-    # Chunk rows to cap transient logits memory (128 MiB default, matching the
-    # fallback path and avoiding VRAM spikes under high kv-cache utilization).
-    default_max_mb = min(envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB, 128)
+    # Chunk rows to cap transient logits memory (256 MiB default with OOM-safe
+    # halving fallback down to 64 MiB under tight KV-cache utilization).
+    default_max_mb = min(envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB, 256)
     max_logits_mb = max(
         1,
         int(
             os.environ.get("VLLM_METAX_QSA_INDEXER_MAX_LOGITS_MB", str(default_max_mb))
         ),
     )
-    max_logits_bytes = max_logits_mb * 1024 * 1024
-    rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
-    chunk_rows = min(rows, rows_per_chunk)
-    logits_workspace = q.new_empty(chunk_rows * logits_width, dtype=torch.float32)
-    needs_neg_inf_init = not metax_envs.VLLM_METAX_QSA_TRITON_TOPK
+    cur_max_mb = max_logits_mb
+    while True:
+        max_logits_bytes = cur_max_mb * 1024 * 1024
+        rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
+        chunk_rows = min(rows, rows_per_chunk)
+        try:
+            logits_workspace = q.new_empty(
+                chunk_rows * logits_width, dtype=torch.float32
+            )
+            break
+        except torch.cuda.OutOfMemoryError:
+            if cur_max_mb <= 64:
+                raise
+            torch.cuda.empty_cache()
+            cur_max_mb = max(64, cur_max_mb // 2)
+
+    # Pre-unpack paged uint8 E4M3FN keys -> contiguous FP16 ONCE across all query
+    # chunks (32 MiB @ 512K, ~45 us), eliminating redundant page-table lookups
+    # and per-tile software FP8 decodes across dozens of query chunks.
+    k_fp16: torch.Tensor | None = None
+    valid_col: torch.Tensor | None = None
+    num_reqs = page_table.shape[0]
+    head_dim = k_cache.shape[-1]
+    contig_max_bytes = (
+        max(
+            0,
+            int(os.environ.get("VLLM_METAX_QSA_INDEXER_CONTIG_MAX_MB", "128")),
+        )
+        * 1024
+        * 1024
+    )
+    if (
+        not torch.cuda.is_current_stream_capturing()
+        and not torch.compiler.is_compiling()
+    ):
+        from vllm_metax.ops.c550_qwen4_ops import (
+            can_use_qsa_indexer_contig_fp16_c550,
+            get_qsa_indexer_dequant_c550_ops,
+        )
+
+        if can_use_qsa_indexer_contig_fp16_c550(
+            q, k_cache, page_table, rows, logits_width, contig_max_bytes
+        ):
+            _dq_ext = get_qsa_indexer_dequant_c550_ops()
+            if _dq_ext is not None:
+                try:
+                    k_fp16 = torch.empty(
+                        (num_reqs, logits_width, head_dim),
+                        dtype=torch.float16,
+                        device=q.device,
+                    )
+                    valid_col = torch.empty(
+                        (num_reqs, logits_width),
+                        dtype=torch.uint8,
+                        device=q.device,
+                    )
+                    _dq_ext.qsa_indexer_dequant_fp8_paged_to_fp16(
+                        k_cache, page_table, k_fp16, valid_col
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    k_fp16 = None
+                    valid_col = None
+
+    tile_max_workspace: torch.Tensor | None = None
+    num_tmax_cols = triton.cdiv(logits_width, 16)
+    _, _, _, _, _, supports_tile_max = _contig_fp16_mqa_config()
+    if (
+        k_fp16 is not None
+        and supports_tile_max
+        and use_triton_topk
+        and use_qsa_hist_topk()
+        and num_tmax_cols > block_topk * 2
+        and num_tmax_cols <= 65535
+        and os.environ.get("VLLM_METAX_QSA_TOPK_TILE_MAX_PRUNE", "1") != "0"
+    ):
+        try:
+            tile_max_workspace = q.new_empty(
+                (chunk_rows, num_tmax_cols), dtype=torch.float32
+            )
+        except torch.cuda.OutOfMemoryError:
+            tile_max_workspace = None
+
+    needs_neg_inf_init = not use_triton_topk
 
     for query_start in range(0, rows, rows_per_chunk):
         query_end = min(query_start + rows_per_chunk, rows)
@@ -2137,6 +2631,11 @@ def qsa_select_paged_prefill(
         num_chunk_queries = query_end - query_start
         if needs_neg_inf_init:
             logits_workspace[: num_chunk_queries * logits_width].fill_(-float("inf"))
+        chunk_tmax = (
+            tile_max_workspace[:num_chunk_queries]
+            if tile_max_workspace is not None
+            else None
+        )
         logits = _prefill_logits(
             q,
             k_cache,
@@ -2148,6 +2647,10 @@ def qsa_select_paged_prefill(
             logits_width,
             query_offset=query_start,
             num_queries=num_chunk_queries,
+            skip_le_topk=skip_le_topk,
+            k_fp16=k_fp16,
+            valid_col=valid_col,
+            tile_max=chunk_tmax,
         )
         _topk(
             logits,
@@ -2155,7 +2658,10 @@ def qsa_select_paged_prefill(
             token_topk,
             compress_ratio,
             block_indices[query_slice],
+            skip_le_topk=skip_le_topk,
+            tile_max=chunk_tmax,
         )
+    del logits_workspace, tile_max_workspace, k_fp16, valid_col
 
 
 __all__ = [
