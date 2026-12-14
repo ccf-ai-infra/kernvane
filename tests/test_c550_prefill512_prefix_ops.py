@@ -146,15 +146,64 @@ def test_balanced_prefill_row_shard_work_gate_triggers_for_long_prefix_hit_and_5
     )
 
 
-def test_c550_decode_ops_nope_fast_flag(monkeypatch: pytest.MonkeyPatch):
+def test_c550_decode_ops_nope_fast_and_i8_q_mma_flags(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("KERNVANE_C550_MLA_INT8_NOPE_FAST", raising=False)
+    monkeypatch.delenv("KERNVANE_C550_MLA_INT8_Q_MMA", raising=False)
     assert c550_decode_ops.is_c550_mla_int8_nope_fast_enabled() is True
+    assert c550_decode_ops.is_c550_mla_int8_q_mma_enabled() is True
 
     monkeypatch.setenv("KERNVANE_C550_MLA_INT8_NOPE_FAST", "0")
     assert c550_decode_ops.is_c550_mla_int8_nope_fast_enabled() is False
 
+    monkeypatch.setenv("KERNVANE_C550_MLA_INT8_Q_MMA", "0")
+    assert c550_decode_ops.is_c550_mla_int8_q_mma_enabled() is False
+
     monkeypatch.setenv("KERNVANE_C550_MLA_INT8_NOPE_FAST", "1")
+    monkeypatch.setenv("KERNVANE_C550_MLA_INT8_Q_MMA", "1")
     assert c550_decode_ops.is_c550_mla_int8_nope_fast_enabled() is True
+    assert c550_decode_ops.is_c550_mla_int8_q_mma_enabled() is True
+
+
+def test_hybrid_i8_qkt_bf16_pv_math_matches_fp32():
+    """Verify per-128-group dynamic INT8 Q quantization + INT32 Q@K^T + BF16 P@V."""
+    torch.manual_seed(123)
+    T, H, N, D = 4, 8, 64, 512
+    q = torch.randn(T, H, D, dtype=torch.bfloat16) * 0.5
+    kv_i8 = torch.randint(-80, 81, (N, D), dtype=torch.int8)
+    kv_scales = torch.rand(N, 4, dtype=torch.float32) * 0.02 + 0.005
+    sm_scale = 1.0 / (D**0.5)
+
+    kv_fp32 = (kv_i8.view(N, 4, 128).float() * kv_scales.unsqueeze(-1)).view(N, D)
+    ref_probs = torch.softmax(
+        torch.einsum("thd,nd->thn", q.float(), kv_fp32) * sm_scale, dim=-1
+    )
+    ref_out = torch.einsum("thn,nd->thd", ref_probs, kv_fp32)
+
+    q_grp = q.float().view(T, H, 4, 128)
+    q_absmax = q_grp.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+    q_scales = q_absmax / 127.0
+    q_i8 = (q_grp / q_scales).round().clamp(-127, 127).to(torch.int32)
+    kv_i32 = kv_i8.view(N, 4, 128).to(torch.int32)
+
+    logits = torch.zeros(T, H, N, dtype=torch.float32)
+    for g in range(4):
+        dot_i32 = torch.einsum("thd,nd->thn", q_i8[:, :, g], kv_i32[:, g])
+        logits += dot_i32.float() * q_scales[:, :, g] * kv_scales[:, g].view(1, 1, N)
+    probs = torch.softmax(logits * sm_scale, dim=-1)
+
+    kv_raw_bf16 = kv_i8.view(N, 4, 128).to(torch.bfloat16)
+    out_hyb = torch.empty(T, H, 4, 128, dtype=torch.float32)
+    for g in range(4):
+        p_bf16 = (probs * kv_scales[:, g].view(1, 1, N)).to(torch.bfloat16)
+        out_hyb[:, :, g] = torch.einsum(
+            "thn,nd->thd", p_bf16.float(), kv_raw_bf16[:, g].float()
+        )
+    out_hyb_bf16 = out_hyb.view(T, H, D).to(torch.bfloat16)
+    cos = torch.nn.functional.cosine_similarity(
+        out_hyb_bf16.float().flatten(), ref_out.flatten(), dim=0
+    ).item()
+    assert cos > 0.9999
+    assert (out_hyb_bf16.float() - ref_out).abs().max().item() < 0.005
 
 
 def test_prefill_row_shard_exchange_rows_uses_padded_all_gather():

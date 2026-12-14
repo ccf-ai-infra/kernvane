@@ -62,6 +62,13 @@ def is_c550_mla_int8_nope_fast_enabled() -> bool:
     )
 
 
+def is_c550_mla_int8_q_mma_enabled() -> bool:
+    """Return True when hybrid INT8-MMA Q@K^T + BF16-MMA P@V is enabled."""
+    return is_c550_mla_int8_decode_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_MLA_INT8_Q_MMA", "1"
+    )
+
+
 def is_c550_fast_moe_align_enabled() -> bool:
     """Return True when single-CTA wave64 MoE align kernel is enabled."""
     return is_c550_fast_decode_ops_enabled() and _env_flag_enabled(
@@ -541,6 +548,20 @@ def try_sparse_mla_int8_decode(
     if fn is None:
         return None
     use_nope_fast = (not has_rope) and is_c550_mla_int8_nope_fast_enabled()
+    use_i8_q_mma = is_c550_mla_int8_q_mma_enabled()
+    if use_i8_q_mma:
+        try:
+            return fn(
+                q.contiguous(),
+                kv_cache.contiguous(),
+                topk_indices.contiguous(),
+                float(softmax_scale),
+                int(num_splits_override),
+                use_nope_fast,
+                True,
+            )
+        except TypeError:
+            pass
     if use_nope_fast:
         try:
             return fn(
