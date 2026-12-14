@@ -69,7 +69,10 @@ def test_csrc_exports_and_wiring_present() -> None:
     assert 'm.def("fast_moe_align_block_size"' in cu
     assert 'm.def("fast_mhc_post_mma_sk64"' in cu
     # Verify 64-bit indexing for large mixed batches (up to T=65535)
-    assert "static_cast<size_t>(t) * H * 576" in cu
+    assert (
+        "static_cast<size_t>(t) * H * 576" in cu
+        or "static_cast<size_t>(t) * H * q_head_stride" in cu
+    )
     assert "static_cast<size_t>(t) * topk" in cu
 
     flashmla_src = (

@@ -591,6 +591,45 @@ def mctlassEx_fused_moe_gemm(
         topk,
         mul_routed_weight,
     ):
+        from vllm_metax.diagnostics.precision_audit import (
+            is_shadow_enabled,
+            report_shadow_diff,
+        )
+
+        shadow_pt = "moe.w8a8_w2_sdot4" if mul_routed_weight else "moe.w8a8_w13_sdot4"
+        if is_shadow_enabled(shadow_pt):
+            ref_c1 = torch.empty_like(c1)
+            mctlass_moe_gemm(
+                a.size(0),
+                b.size(1),
+                a.size(1),
+                b.size(0),
+                EM,
+                topk,
+                a,
+                b,
+                ref_c1,
+                a_scales,
+                b_scales,
+                bias,
+                topk_weights,
+                token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                mul_routed_weight,
+                filter_expert=filter_expert,
+            )
+            report_shadow_diff(
+                shadow_pt,
+                c1,
+                ref_c1,
+                extra={
+                    "M": int(a.size(0)),
+                    "N": int(b.size(1)),
+                    "K": int(a.size(1)),
+                    "topk": int(topk),
+                },
+            )
         return c1.reshape(c.shape)
 
     moe_kkey = (

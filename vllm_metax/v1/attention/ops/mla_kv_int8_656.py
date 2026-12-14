@@ -116,6 +116,30 @@ def concat_and_cache_mla_int8_656(
         num_warps=4,
     )
 
+    from vllm_metax.diagnostics.precision_audit import (
+        is_shadow_enabled,
+        report_shadow_diff,
+    )
+
+    if is_shadow_enabled("mla.int8_kv_656"):
+        valid = slots >= 0
+        if bool(valid.any().item()):
+            v_slots = slots[valid].to(torch.int64)
+            flat_cache = cache_i8.reshape(-1, cache_i8.shape[-1])
+            packed = flat_cache.index_select(0, v_slots)
+            q_i8 = packed[:, :512].to(torch.float32).reshape(-1, 4, 128)
+            scales = (
+                packed[:, 512:528].contiguous().view(torch.float32).reshape(-1, 4, 1)
+            )
+            dequant = (q_i8 * scales).reshape(-1, 512)
+            ref = kv_c_normed[valid]
+            report_shadow_diff(
+                "mla.int8_kv_656",
+                dequant,
+                ref,
+                extra={"num_valid_tokens": int(v_slots.numel())},
+            )
+
 
 @triton.jit
 def _cp_gather_and_upconvert_int8_656_kernel(

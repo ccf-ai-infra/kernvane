@@ -10,6 +10,10 @@ benchmarks:
 
 - **Native `mxcc` kernels, P2P/IPC collectives, or multi-GPU debugging**:
   read [docs/developing/metax_c550_kernel_safety.md](docs/developing/metax_c550_kernel_safety.md) first.
+- **Production serving performance tuning, online latency or throughput
+  regressions, or rollout benchmarking**: before changing flags or sending
+  traffic, follow the [serving benchmark runbook](docs/developing/production_serving_benchmark.md).
+  Skip this runbook for isolated kernel microbenchmarks and unrelated work.
 - **Performance optimization, profiling, or proposing new C550 kernels**:
   read [docs/developing/metax_c550_optimization_guide.md](docs/developing/metax_c550_optimization_guide.md) first
   (includes measured rooflines and verified negative proofs to avoid wasted work).

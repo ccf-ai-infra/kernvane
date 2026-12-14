@@ -27,3 +27,4 @@ from . import indexer_kv_dtype  # noqa: F401
 
 # Keep runner/sampler imports after allocator, communication and kernel setup.
 from . import performance  # noqa: F401
+from . import precision_audit  # noqa: F401

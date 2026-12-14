@@ -203,6 +203,7 @@ class MooncakeStoreScheduler:
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
         self._unfinished_request_ids: set[str] = set()
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
+        self._pending_sharded_sync_req_ids: set[str] = set()
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
@@ -225,7 +226,12 @@ class MooncakeStoreScheduler:
         align = (
             self._hash_block_size if self.enable_partial_hash_hits else self._block_size
         )
-        if request.num_tokens < align:
+        # External lookup always leaves at least 1 trailing token for sampling
+        # and aligns down to ``align``, so it can never exceed this bound.
+        # Short-circuit when local GPU prefix cache already reaches it to avoid
+        # unnecessary ZMQ serialization and Mooncake batch_is_exist RPCs.
+        max_external_hit_tokens = (request.num_tokens - 1) // align * align
+        if max_external_hit_tokens <= num_computed_tokens:
             return 0, False
 
         lookup_result = self.client.lookup(
@@ -300,6 +306,7 @@ class MooncakeStoreScheduler:
         )
 
         self.load_specs[request.request_id].can_load = True
+        self._pending_sharded_sync_req_ids.add(request.request_id)
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -311,6 +318,7 @@ class MooncakeStoreScheduler:
         for finished_req_id in scheduler_output.finished_req_ids:
             self.client.discard(finished_req_id)
             self.load_specs.pop(finished_req_id, None)
+            self._pending_sharded_sync_req_ids.discard(finished_req_id)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
@@ -318,6 +326,7 @@ class MooncakeStoreScheduler:
         preempted_ids = scheduler_output.preempted_req_ids or set()
         for req_id in preempted_ids:
             self.load_specs.pop(req_id, None)
+            self._pending_sharded_sync_req_ids.discard(req_id)
             if request_tracker := self._request_trackers.get(req_id):
                 request_tracker.reset()
             self._unfinished_requests.pop(req_id, None)
@@ -330,6 +339,9 @@ class MooncakeStoreScheduler:
         # Handle new requests
         for request in scheduler_output.scheduled_new_reqs:
             load_spec = self.load_specs.pop(request.req_id, None)
+            if request.req_id in self._pending_sharded_sync_req_ids:
+                self._pending_sharded_sync_req_ids.discard(request.req_id)
+                meta.sharded_load_sync_req_ids.append(request.req_id)
             num_tokens_to_compute = (
                 request.num_computed_tokens
                 + scheduler_output.num_scheduled_tokens[request.req_id]
@@ -388,6 +400,9 @@ class MooncakeStoreScheduler:
                         continue
                     new_block_ids = tuple(b.copy() for b in new_block_ids)
                     load_spec = self.load_specs.pop(req_id, None)
+                    if req_id in self._pending_sharded_sync_req_ids:
+                        self._pending_sharded_sync_req_ids.discard(req_id)
+                        meta.sharded_load_sync_req_ids.append(req_id)
                     request_tuple = self._unfinished_requests.get(req_id)
                     request_real = request_tuple[0]  # type: ignore[index]
                     num_tokens_to_compute = (
@@ -728,6 +743,9 @@ class MooncakeStoreScheduler:
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Drop the block references of store jobs every rank has finished."""
+        failed_recving = getattr(connector_output, "failed_recving", None)
+        if failed_recving:
+            self._pending_sharded_sync_req_ids.difference_update(failed_recving)
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return
