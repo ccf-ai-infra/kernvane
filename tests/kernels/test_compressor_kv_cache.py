@@ -6,7 +6,7 @@ from itertools import accumulate
 import pytest
 import torch
 
-from vllm_metax.models.deepseek_v41.metax.ops.kv_cache_int8 import (
+from kernvane.models.deepseek_v41.metax.ops.kv_cache_int8 import (
     dequantize_and_gather_k_cache_int8,
     quantize_and_insert_k_cache_int8,
 )

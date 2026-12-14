@@ -6,7 +6,7 @@ from itertools import accumulate
 import pytest
 import torch
 
-from vllm_metax.models.qwen4_exp.common.ops.ple import ple_gate, ple_ngram_ids
+from kernvane.models.qwen4_exp.common.ops.ple import ple_gate, ple_ngram_ids
 
 pytestmark = pytest.mark.requires_maca
 

@@ -196,7 +196,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   list(APPEND CUMEM_LIBS CUDA::cuda_driver)
   define_gpu_extension_target(
     cumem_allocator
-    DESTINATION vllm_metax
+    DESTINATION kernvane
     LANGUAGE CXX
     SOURCES ${VLLM_CUMEM_EXT_SRC}
     LIBRARIES ${CUMEM_LIBS}
@@ -229,7 +229,7 @@ if(USE_MACA AND VLLM_GPU_LANG STREQUAL "CUDA")
 
   define_gpu_extension_target(
     _C_gemma_rmsnorm_wave64
-    DESTINATION vllm_metax
+    DESTINATION kernvane
     LANGUAGE CXX
     SOURCES csrc/libtorch_stable/gemma_rmsnorm_wave64.cpp "${GEMMA_RMSNORM_WAVE64_OBJ}"
     INCLUDE_DIRECTORIES "${MACA_PATH}/include" "${MACA_PATH}/include/mcr"
@@ -585,7 +585,7 @@ message(STATUS "Enabling C extension.")
 list(REMOVE_DUPLICATES VLLM_STABLE_EXT_SRC)
 define_gpu_extension_target(
   _C_stable_libtorch
-  DESTINATION vllm_metax
+  DESTINATION kernvane
   LANGUAGE ${VLLM_GPU_LANG}
   SOURCES ${VLLM_STABLE_EXT_SRC}
   COMPILE_FLAGS ${VLLM_GPU_FLAGS}
@@ -673,7 +673,7 @@ if (USE_PRECOMPILED_KERNEL)
 else()
 define_gpu_extension_target(
   _moe_C_stable_libtorch
-  DESTINATION vllm_metax
+  DESTINATION kernvane
   LANGUAGE ${VLLM_GPU_LANG}
   SOURCES ${VLLM_MOE_EXT_SRC}
   COMPILE_FLAGS ${VLLM_GPU_FLAGS}

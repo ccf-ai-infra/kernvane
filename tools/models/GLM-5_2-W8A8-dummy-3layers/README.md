@@ -46,7 +46,7 @@
 
 ## 启动
 
-在已安装对应 vLLM 和 vllm_metax 的环境中运行。根据空闲情况选择 GPU；示例使用 2、3。
+在已安装对应 vLLM 和 kernvane 的环境中运行。根据空闲情况选择 GPU；示例使用 2、3。
 
 ```bash
 cd /root/dummy_home/workspace/vLLM-metax-0.27.0-mx

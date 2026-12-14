@@ -4,7 +4,7 @@
 """Run mypy on changed files.
 
 This script is designed to be used as a pre-commit hook. It runs mypy
-on changed files under vllm_metax/. Tests are excluded from type checking.
+on changed files under kernvane/. Tests are excluded from type checking.
 
 Usage:
     python tools/pre_commit/mypy.py <python_version> <changed_files...>
@@ -51,14 +51,14 @@ def mypy(
 
 def main():
     python_version = sys.argv[1]
-    changed_files = [path for path in sys.argv[2:] if path.startswith("vllm_metax/")]
+    changed_files = [path for path in sys.argv[2:] if path.startswith("kernvane/")]
 
     if python_version == "local":
         python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
 
     if not changed_files:
         return 0
-    return mypy(changed_files, python_version, None, "vllm_metax")
+    return mypy(changed_files, python_version, None, "kernvane")
 
 
 if __name__ == "__main__":

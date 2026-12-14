@@ -8,13 +8,13 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
-from vllm_metax.models.glm5next.metax.ops.kpool_compress import (
+from kernvane.models.glm5next.metax.ops.kpool_compress import (
     expand_pools_and_append_tail,
 )
-from vllm_metax.models.glm5next.metax.ops.kpool_paged_decode import (
+from kernvane.models.glm5next.metax.ops.kpool_paged_decode import (
     expand_kpool4_to_paged_decode,
 )
-from vllm_metax.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
+from kernvane.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_maca() or not torch.cuda.is_available(),

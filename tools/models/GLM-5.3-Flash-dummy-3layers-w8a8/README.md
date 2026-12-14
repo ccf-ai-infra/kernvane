@@ -72,7 +72,7 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 /opt/venv/bin/python \
 环境确认 fingerprint：`cb371766ab652e185f98dede9fdb4a3d41c55a434a50d9c50b283f5981189e39`。
 Python `/opt/venv/bin/python`；Transformers 5.19.0；vLLM `0.32.0+empty`，
 实际源 `/root/workspace/vllm/vllm`；MetaX `0.32.0+g360a93.d20261020.maca3.9.1.6.torch2.10.0`，
-实际源 `/root/workspace/vLLM-metax/vllm_metax`。独立检查见 `validation_cpu.json`。
+实际源 `/root/workspace/vLLM-metax/kernvane`。独立检查见 `validation_cpu.json`。
 
 ## 启动与分支验证
 
@@ -120,7 +120,7 @@ W8A8 的 `CompressedTensorsConfig.from_config` 构造检查通过，确认权重
 当前 W8A8 配置已重新经过正常 CLI 启动：配置校验通过，实际选择
 `MctlassScaledMMLinearKernel` 的 `CompressedTensorsW8A8Int8` 线性层和 `TRITON` INT8 MoE，
 日志报告模型加载占用 17.48 GiB。随后 GPU profiling 的 `_dummy_run` 在
-`vllm_metax/models/glm5next/common/attention.py:447` 抛出
+`kernvane/models/glm5next/common/attention.py:447` 抛出
 `UnboundLocalError: cannot access local variable 'q_fp8' where it is not associated with a value`。
 这证明已越过原 FP8 配置限制并构造、分配 W8A8 参数，但服务尚未就绪。
 当前运行证据位于 `.metax-upgrade/glm5next-review-20261102/runtime-w8a8-int8-final/`，

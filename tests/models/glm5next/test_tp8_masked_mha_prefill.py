@@ -10,15 +10,15 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 def test_modified_python_modules_compile():
     files = [
-        REPO_ROOT / "vllm_metax/model_executor/layers/attention/mla_attention.py",
+        REPO_ROOT / "kernvane/model_executor/layers/attention/mla_attention.py",
         REPO_ROOT
-        / "vllm_metax/model_executor/layers/attention/_kernvane_prefill_int8_masked_primitives.py",
+        / "kernvane/model_executor/layers/attention/_kernvane_prefill_int8_masked_primitives.py",
         REPO_ROOT
-        / "vllm_metax/model_executor/layers/attention/_kernvane_prefill_int8_masked_serving.py",
-        REPO_ROOT / "vllm_metax/v1/attention/backends/mla/flashmla_sparse.py",
+        / "kernvane/model_executor/layers/attention/_kernvane_prefill_int8_masked_serving.py",
+        REPO_ROOT / "kernvane/v1/attention/backends/mla/flashmla_sparse.py",
         REPO_ROOT
-        / "vllm_metax/patch/enhancement/performance/mla_int8_masked_prefill.py",
-        REPO_ROOT / "vllm_metax/patch/enhancement/performance/__init__.py",
+        / "kernvane/patch/enhancement/performance/mla_int8_masked_prefill.py",
+        REPO_ROOT / "kernvane/patch/enhancement/performance/__init__.py",
     ]
     for path in files:
         assert path.is_file(), f"Missing file: {path}"
@@ -27,19 +27,19 @@ def test_modified_python_modules_compile():
 
 def test_tp8_gates_enabled_in_source():
     mla = (
-        REPO_ROOT / "vllm_metax/model_executor/layers/attention/mla_attention.py"
+        REPO_ROOT / "kernvane/model_executor/layers/attention/mla_attention.py"
     ).read_text()
     assert "tensor_parallel_size in (4, 8)" in mla
     assert "KERNVANE_PREFILL_MASKED_INT8_BITMAP" in mla
 
     sparse = (
-        REPO_ROOT / "vllm_metax/v1/attention/backends/mla/flashmla_sparse.py"
+        REPO_ROOT / "kernvane/v1/attention/backends/mla/flashmla_sparse.py"
     ).read_text()
     assert sparse.count("actual_num_heads in (8, 16)") == 2
 
     serving = (
         REPO_ROOT
-        / "vllm_metax/model_executor/layers/attention/_kernvane_prefill_int8_masked_serving.py"
+        / "kernvane/model_executor/layers/attention/_kernvane_prefill_int8_masked_serving.py"
     ).read_text()
     assert "q.shape[1] in (8, HEADS)" in serving
     assert "ctx <= 32768" in serving
@@ -62,7 +62,7 @@ def test_dynamic_block_size_slot_mapping_math():
 
 def test_v8_kernel_prefetch_and_tile_causal_fastpath():
     cu = (
-        REPO_ROOT / "vllm_metax/ops/csrc/attention/mla/masked_mha_ctk64.cu"
+        REPO_ROOT / "kernvane/ops/csrc/attention/mla/masked_mha_ctk64.cu"
     ).read_text()
     assert "load_mask_words<" in cu
     assert "if (full_kv && (below_diag || !CAUSAL))" in cu

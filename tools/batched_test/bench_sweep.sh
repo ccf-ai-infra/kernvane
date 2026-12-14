@@ -9,6 +9,6 @@ vllm bench sweep serve \
 vllm bench sweep serve \
     --serve-cmd 'vllm serve /path/to/example-model --port 8000 -tp 99 -pp 99 -dp 99 --trust-remote-code --gpu-memory-utilization 0.9 --max-model-len 4096 --distributed-executor-backend ray -mtp --chat-template chat_template/tool_chat_template_deepseekr1.jinja' \
     --bench-cmd 'vllm bench serve --model /path/to/example-model --port 8000 --dataset-name random --ignore-eos' \
-    --bench-params /root/dummy_home/vllm-metax/tools/batched_test/bench_params/bench_1.json \
+    --bench-params /root/dummy_home/kernvane/tools/batched_test/bench_params/bench_1.json \
     --output-dir /workspace/model_test_2025_12_10_14:40/performance/example-model_tp1_pp1_dp1
 

@@ -5,7 +5,7 @@ import pytest
 import torch
 
 
-from vllm_metax import _custom_ops as maca_ops
+from kernvane import _custom_ops as maca_ops
 
 pytestmark = pytest.mark.requires_maca
 
@@ -49,7 +49,7 @@ def test_awq_repacked_bf16_weights_match_dense_matmul(device, monkeypatch, token
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_dequantize(device, dtype):
-    from vllm_metax.platform import MacaPlatform
+    from kernvane.platform import MacaPlatform
 
     MacaPlatform.import_kernels()
     rng = torch.Generator(device=device).manual_seed(0)

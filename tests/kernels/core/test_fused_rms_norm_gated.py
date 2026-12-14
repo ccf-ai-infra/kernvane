@@ -7,7 +7,7 @@ import torch
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers import layernorm
 
-from vllm_metax.registry.custom_ops import layernorm as maca_layernorm
+from kernvane.registry.custom_ops import layernorm as maca_layernorm
 
 pytestmark = pytest.mark.requires_maca
 

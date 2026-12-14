@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm_metax.v1.attention.ops.bf16_mqa_logits import bf16_mqa_logits
+from kernvane.v1.attention.ops.bf16_mqa_logits import bf16_mqa_logits
 
 pytestmark = pytest.mark.requires_maca
 

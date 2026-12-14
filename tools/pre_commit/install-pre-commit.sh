@@ -36,14 +36,14 @@ export npm_config_registry="${npm_config_registry:-$npm_mirror}"
 export GOPROXY="${GOPROXY:-$go_proxy}"
 
 cache_root="${XDG_CACHE_HOME:-$HOME/.cache}"
-tool_cache="$cache_root/vllm-metax-pre-commit"
+tool_cache="$cache_root/kernvane-pre-commit"
 (umask 077; mkdir -p -- "$tool_cache")
 exec 9>"$tool_cache/install.lock"
 flock 9
 export PATH="$PATH:$tool_cache/bin:$tool_cache/shellcheck/bin"
 
 if [ -z "${PRE_COMMIT_HOME:-}" ] && [ "$(stat -f -c %T "$cache_root")" = nfs ]; then
-  PRE_COMMIT_HOME="/tmp/vllm-metax-pre-commit-$(id -u)"
+  PRE_COMMIT_HOME="/tmp/kernvane-pre-commit-$(id -u)"
   private_directory "$PRE_COMMIT_HOME"
   export PRE_COMMIT_HOME
 fi
@@ -137,7 +137,7 @@ if ! recognizes_go; then
   go_binary=$(readlink -f -- "$goroot/bin/go")
   [ -x "$go_binary" ] || fail "Go is unavailable at $go_binary."
   go_key=$(printf '%s' "$go_binary" | sha256sum | cut -d ' ' -f 1)
-  go_links="/var/tmp/vllm-metax-pre-commit-tools-$(id -u)"
+  go_links="/var/tmp/kernvane-pre-commit-tools-$(id -u)"
   private_directory "$go_links"
   go_link_dir="$go_links/$go_key"
   mkdir -p -- "$go_link_dir"

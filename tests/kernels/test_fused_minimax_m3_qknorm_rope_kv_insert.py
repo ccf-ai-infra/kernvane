@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm_metax.models.minimax_m3.metax.attention_ops import (
+from kernvane.models.minimax_m3.metax.attention_ops import (
     fused_minimax_m3_qknorm_rope_kv_insert,
 )
 

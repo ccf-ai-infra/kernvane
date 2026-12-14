@@ -7,9 +7,9 @@
         "distribution_version": "0.32.0+empty",
         "origin": "/opt/conda/lib/python3.12/site-packages/vllm/__init__.py"
       },
-      "vllm_metax": {
+      "kernvane": {
         "distribution_version": "0.30.0+gf2fcc5.d20260929.maca3.8.2.6.torch2.10.0",
-        "origin": "/home/m01016/dummy_home/vllm_workspace/vllm-metax/vllm_metax/__init__.py"
+        "origin": "/home/m01016/dummy_home/vllm_workspace/kernvane/kernvane/__init__.py"
       },
       "transformers": {
         "distribution_version": "5.15.1",

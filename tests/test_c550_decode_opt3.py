@@ -16,10 +16,10 @@ import pytest
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_DIR = REPO_ROOT / "vllm_metax/ops/csrc"
+CSRC_DIR = REPO_ROOT / "kernvane/ops/csrc"
 
 _DOP_SPEC = importlib.util.spec_from_file_location(
-    "c550_decode_ops_opt3_test", REPO_ROOT / "vllm_metax/ops/c550_decode_ops.py"
+    "c550_decode_ops_opt3_test", REPO_ROOT / "kernvane/ops/c550_decode_ops.py"
 )
 assert _DOP_SPEC is not None and _DOP_SPEC.loader is not None
 dop = importlib.util.module_from_spec(_DOP_SPEC)
@@ -76,22 +76,22 @@ def test_csrc_exports_and_wiring_present() -> None:
     assert "static_cast<size_t>(t) * topk" in cu
 
     flashmla_src = (
-        REPO_ROOT / "vllm_metax/v1/attention/backends/mla/flashmla_sparse.py"
+        REPO_ROOT / "kernvane/v1/attention/backends/mla/flashmla_sparse.py"
     ).read_text(encoding="utf-8")
     assert "try_sparse_mla_int8_decode" in flashmla_src
 
     perf_init = (
-        REPO_ROOT / "vllm_metax/patch/enhancement/performance/__init__.py"
+        REPO_ROOT / "kernvane/patch/enhancement/performance/__init__.py"
     ).read_text(encoding="utf-8")
     assert "from . import fast_moe_align" in perf_init
 
     mhc_tl = (
-        REPO_ROOT / "vllm_metax/model_executor/kernels/mhc/tilelang.py"
+        REPO_ROOT / "kernvane/model_executor/kernels/mhc/tilelang.py"
     ).read_text(encoding="utf-8")
     assert mhc_tl.count("try_fast_mhc_post_mma_sk64") >= 2
 
     mhc_kernels = (
-        REPO_ROOT / "vllm_metax/model_executor/kernels/mhc/tilelang_kernels.py"
+        REPO_ROOT / "kernvane/model_executor/kernels/mhc/tilelang_kernels.py"
     ).read_text(encoding="utf-8")
     assert "splits.add(64)" in mhc_kernels
 

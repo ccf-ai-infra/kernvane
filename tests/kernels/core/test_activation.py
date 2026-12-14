@@ -7,8 +7,8 @@ import torch
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers import activation
 
-from vllm_metax.registry.custom_ops import activation as maca_activation
-import vllm_metax._custom_ops as mx_ops
+from kernvane.registry.custom_ops import activation as maca_activation
+import kernvane._custom_ops as mx_ops
 
 pytestmark = pytest.mark.requires_maca
 

@@ -15,12 +15,12 @@ import torch
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import AttentionType
 
-from vllm_metax.third_party import fa_interface as api
-from vllm_metax.v1.attention.backends import fa_utils as utils
-from vllm_metax.v1.attention.backends.flash_attn import (
+from kernvane.third_party import fa_interface as api
+from kernvane.v1.attention.backends import fa_utils as utils
+from kernvane.v1.attention.backends.flash_attn import (
     MacaFlashAttentionBackend as Backend,
 )
-from vllm_metax.v1.attention.backends.flash_attn_diffkv import (
+from kernvane.v1.attention.backends.flash_attn_diffkv import (
     FlashAttentionDiffKVBackend,
 )
 
@@ -325,7 +325,7 @@ def test_missing_packages(monkeypatch):
 
 @pytest.mark.parametrize("fa2,fa3", [(True, False), (False, True), (False, False)])
 def test_mla_prefill_availability(monkeypatch, fa2, fa3):
-    from vllm_metax.v1.attention.backends.mla.prefill.flash_attn import (
+    from kernvane.v1.attention.backends.mla.prefill.flash_attn import (
         MacaFlashAttnPrefillBackend,
     )
 
@@ -338,7 +338,7 @@ def test_mla_prefill_availability(monkeypatch, fa2, fa3):
 @pytest.mark.parametrize("qk_dim,v_dim", [(192, 128), (256, 256), (128, 128)])
 @pytest.mark.parametrize("context_chunk", [False, True])
 def test_mla_prefill_varlen_dispatch(monkeypatch, version, qk_dim, v_dim, context_chunk):
-    from vllm_metax.v1.attention.backends.mla.prefill.flash_attn import (
+    from kernvane.v1.attention.backends.mla.prefill.flash_attn import (
         MacaFlashAttnPrefillBackend,
     )
 
@@ -549,8 +549,8 @@ def test_cache_dispatch(monkeypatch, version):
 @pytest.mark.parametrize("diffkv", [False, True])
 @pytest.mark.parametrize("fp8", [False, True])
 def test_layer_dispatch_preserves_variable_query_lengths(monkeypatch, diffkv, fp8):
-    from vllm_metax.v1.attention.backends import flash_attn as regular
-    from vllm_metax.v1.attention.backends.flash_attn_diffkv import (
+    from kernvane.v1.attention.backends import flash_attn as regular
+    from kernvane.v1.attention.backends.flash_attn_diffkv import (
         FlashAttentionDiffKVImpl,
     )
 
@@ -646,7 +646,7 @@ def test_backend_combination_matches_selector(size, kv, block, expected):
 def test_fa_cache_writer_handles_sub_warp_head_sizes(
     monkeypatch, head_size, use_precompiled_kernel
 ):
-    from vllm_metax.v1.attention.backends import flash_attn
+    from kernvane.v1.attention.backends import flash_attn
 
     monkeypatch.setenv("USE_PRECOMPILED_KERNEL", str(int(use_precompiled_kernel)))
     native_writer = Mock()
@@ -688,7 +688,7 @@ def test_default_kernel_sizes_are_exact_powers_of_two():
 
 
 def test_fp8_dcp_rejected_before_dispatch(monkeypatch):
-    from vllm_metax.v1.attention.backends import flash_attn as regular
+    from kernvane.v1.attention.backends import flash_attn as regular
 
     monkeypatch.setattr(
         utils,
@@ -771,8 +771,8 @@ def test_unified_apis_default_to_fa2(monkeypatch):
 def test_split_api_calls_and_request_scales(
     monkeypatch, diffkv, version, fp8, lengths, num_decodes, bucketed
 ):
-    from vllm_metax.v1.attention.backends import flash_attn as regular
-    from vllm_metax.v1.attention.backends.flash_attn_diffkv import (
+    from kernvane.v1.attention.backends import flash_attn as regular
+    from kernvane.v1.attention.backends.flash_attn_diffkv import (
         FlashAttentionDiffKVImpl,
     )
 
@@ -920,7 +920,7 @@ def test_split_api_calls_and_request_scales(
 
 @pytest.mark.parametrize("with_context", [False, True])
 def test_fa3_dcp_context_uses_cache_api(monkeypatch, with_context):
-    from vllm_metax.v1.attention.backends import flash_attn as regular
+    from kernvane.v1.attention.backends import flash_attn as regular
 
     impl = object.__new__(regular.FlashAttentionImpl)
     impl.vllm_flash_attn_version = 3
@@ -1089,8 +1089,8 @@ def test_distinct_fa3_fallback_reasons_are_both_logged(monkeypatch, requested):
 @pytest.mark.parametrize("kv", ["fp8", "fp8_e4m3"])
 @pytest.mark.parametrize("diffkv", [False, True])
 def test_explicit_fa2_fp8_conflict_reports_reason(monkeypatch, kv, diffkv):
-    from vllm_metax.v1.attention.backends import flash_attn as regular
-    from vllm_metax.v1.attention.backends.flash_attn_diffkv import (
+    from kernvane.v1.attention.backends import flash_attn as regular
+    from kernvane.v1.attention.backends.flash_attn_diffkv import (
         FlashAttentionDiffKVImpl,
     )
 
@@ -1295,8 +1295,8 @@ def test_temporary_fa3_device_gate_logs_fallback(monkeypatch, cap):
     "dims", [(64, 64), (128, 128), (192, 192), (256, 256), (192, 128)]
 )
 def test_fa3_encoder_forward_uses_noncausal_varlen(monkeypatch, attn_type, dims):
-    from vllm_metax.v1.attention.backends import flash_attn as regular
-    from vllm_metax.v1.attention.backends.flash_attn_diffkv import (
+    from kernvane.v1.attention.backends import flash_attn as regular
+    from kernvane.v1.attention.backends.flash_attn_diffkv import (
         FlashAttentionDiffKVImpl,
     )
 

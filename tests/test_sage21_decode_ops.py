@@ -11,20 +11,20 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_DIR = REPO_ROOT / "vllm_metax/ops/csrc"
-_MOD_PATH = REPO_ROOT / "vllm_metax/ops/c550_decode_ops.py"
+CSRC_DIR = REPO_ROOT / "kernvane/ops/csrc"
+_MOD_PATH = REPO_ROOT / "kernvane/ops/c550_decode_ops.py"
 _SPEC = importlib.util.spec_from_file_location("c550_decode_ops", _MOD_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 dop = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(dop)
 
-_DCP_PATH = REPO_ROOT / "vllm_metax/models/glm5next/metax/ops/kpool_dcp.py"
+_DCP_PATH = REPO_ROOT / "kernvane/models/glm5next/metax/ops/kpool_dcp.py"
 _DCP_SPEC = importlib.util.spec_from_file_location("kpool_dcp", _DCP_PATH)
 assert _DCP_SPEC is not None and _DCP_SPEC.loader is not None
 kpool_dcp = importlib.util.module_from_spec(_DCP_SPEC)
 _DCP_SPEC.loader.exec_module(kpool_dcp)
 
-_INT8_KV_PATH = REPO_ROOT / "vllm_metax/v1/attention/ops/mla_kv_int8_656.py"
+_INT8_KV_PATH = REPO_ROOT / "kernvane/v1/attention/ops/mla_kv_int8_656.py"
 
 
 def test_default_enabled_and_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -74,10 +74,10 @@ def test_csrc_primitives_and_kernels_present() -> None:
     assert "store_bf16x8" in prim
 
     ln_src = (
-        REPO_ROOT / "vllm_metax/registry/custom_ops/layernorm.py"
+        REPO_ROOT / "kernvane/registry/custom_ops/layernorm.py"
     ).read_text(encoding="utf-8")
     act_src = (
-        REPO_ROOT / "vllm_metax/registry/custom_ops/activation.py"
+        REPO_ROOT / "kernvane/registry/custom_ops/activation.py"
     ).read_text(encoding="utf-8")
     assert "try_rmsnorm_bf16" in ln_src
     assert "try_silu_and_mul_bf16" in act_src
@@ -85,18 +85,18 @@ def test_csrc_primitives_and_kernels_present() -> None:
 
 def test_mtp_zero_init_bugfix_persisted() -> None:
     mtp_src = (
-        REPO_ROOT / "vllm_metax/models/glm5next/common/mtp.py"
+        REPO_ROOT / "kernvane/models/glm5next/common/mtp.py"
     ).read_text(encoding="utf-8")
     assert "topk_indices_buffer = torch.zeros(" in mtp_src
 
     patch_init = (
-        REPO_ROOT / "vllm_metax/patch/bugfix/__init__.py"
+        REPO_ROOT / "kernvane/patch/bugfix/__init__.py"
     ).read_text(encoding="utf-8")
     assert "from . import mtp_speculator_zero_init" in patch_init
 
     import torch
 
-    patch_path = REPO_ROOT / "vllm_metax/patch/bugfix/mtp_speculator_zero_init.py"
+    patch_path = REPO_ROOT / "kernvane/patch/bugfix/mtp_speculator_zero_init.py"
     spec = importlib.util.spec_from_file_location("mtp_spec_patch", patch_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -208,7 +208,7 @@ def test_int8_kv_656_source_and_opt_in_contract() -> None:
     assert "HAS_ROPE: tl.constexpr" in src
 
     sparse = (
-        REPO_ROOT / "vllm_metax/v1/attention/backends/mla/flashmla_sparse.py"
+        REPO_ROOT / "kernvane/v1/attention/backends/mla/flashmla_sparse.py"
     ).read_text(encoding="utf-8")
     assert "is_int8_kv_656_enabled" in sparse
     assert "concat_and_cache_mla_int8_656" in sparse
@@ -225,13 +225,13 @@ def test_general_gate_linear_mma_contract() -> None:
     assert "if (M >= 8 && (K % 256 == 0) && (K >= 2048))" in cu
 
     patch_mod = (
-        REPO_ROOT / "vllm_metax/patch/enhancement/performance/gate_linear_mma.py"
+        REPO_ROOT / "kernvane/patch/enhancement/performance/gate_linear_mma.py"
     ).read_text(encoding="utf-8")
     assert "try_gate_linear_fp32" in patch_mod
     assert "GateLinear.forward = _kernvane_gate_linear_forward" in patch_mod
 
     perf_init = (
-        REPO_ROOT / "vllm_metax/patch/enhancement/performance/__init__.py"
+        REPO_ROOT / "kernvane/patch/enhancement/performance/__init__.py"
     ).read_text(encoding="utf-8")
     assert "from . import gate_linear_mma" in perf_init
 
@@ -254,7 +254,7 @@ def test_universal_fused_ops_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     # triton_moe should dispatch unclamped SwiGLU+INT8 as well (limit=0.0)
     moe_src = (
         REPO_ROOT
-        / "vllm_metax/model_executor/layers/fused_moe/experts/triton_moe.py"
+        / "kernvane/model_executor/layers/fused_moe/experts/triton_moe.py"
     ).read_text(encoding="utf-8")
     assert "float(clamp_lim) if clamp_lim is not None else 0.0" in moe_src
 

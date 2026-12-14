@@ -28,16 +28,16 @@ def _load_module(name: str, rel_path: str):
 
 
 c550_prefill_ops = _load_module(
-    "test_c550_prefill_ops_mod", "vllm_metax/ops/c550_prefill_ops.py"
+    "test_c550_prefill_ops_mod", "kernvane/ops/c550_prefill_ops.py"
 )
 c550_decode_ops = _load_module(
-    "test_c550_decode_ops_mod", "vllm_metax/ops/c550_decode_ops.py"
+    "test_c550_decode_ops_mod", "kernvane/ops/c550_decode_ops.py"
 )
 
 
 def _balanced_prefill_row_shard_from_source():
     """Extract balanced_prefill_row_shard without importing GPU-only backends."""
-    src = (REPO_ROOT / "vllm_metax/v1/attention/backends/mla/indexer.py").read_text(
+    src = (REPO_ROOT / "kernvane/v1/attention/backends/mla/indexer.py").read_text(
         encoding="utf-8"
     )
     start = src.index("def balanced_prefill_row_shard(")

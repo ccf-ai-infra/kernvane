@@ -6,7 +6,7 @@ import torch
 
 from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
 
-from vllm_metax.patch.enhancement.static_eplb.placement import (
+from kernvane.patch.enhancement.static_eplb.placement import (
     map_from_payload,
     read_eplb_file,
     select_model_payload,

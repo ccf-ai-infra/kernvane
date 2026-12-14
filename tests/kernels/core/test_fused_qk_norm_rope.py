@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm_metax.platform import MacaPlatform
+from kernvane.platform import MacaPlatform
 
 
 def _norm_and_rotate(x, weight, head_dim, eps, cos, sin, is_neox):

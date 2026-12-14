@@ -24,10 +24,10 @@ jobs:
                 include:
                     -   os: vllm-metax-runner-set
                         vllm_version: main
-                        vllm_metax_version: master
+                        kernvane_version: master
                     -   os: vllm-metax-runner-set
                         vllm_version: v0.10.2
-                        vllm_metax_version: v0.10.2
+                        kernvane_version: v0.10.2
         runs-on: ${{ matrix.os }}
         steps:
             -   name: Install base packages
@@ -71,7 +71,7 @@ jobs:
             -   name: Checkout vLLM-metax repo
                 uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
                 with:
-                    ref: ${{ matrix.vllm_metax_version }}
+                    ref: ${{ matrix.kernvane_version }}
 
             -   name: Ensure cuda toolkit 11.6
                 run: |
@@ -115,7 +115,7 @@ jobs:
                     sudo bash -c '
                         mkdir -p /tmp/collect_env
                         cd /tmp/collect_env
-                        wget -nv https://raw.githubusercontent.com/MetaX-MACA/vLLM-metax/refs/heads/master/vllm_metax/collect_env.py
+                        wget -nv https://raw.githubusercontent.com/MetaX-MACA/vLLM-metax/refs/heads/master/kernvane/collect_env.py
                         # For security purposes, please feel free to check the contents of collect_env.py before running it.
                         python collect_env.py
                     '

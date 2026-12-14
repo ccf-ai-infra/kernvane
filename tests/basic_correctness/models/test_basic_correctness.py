@@ -10,12 +10,12 @@ from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 
-import vllm_metax
-from vllm_metax.models.deepseek_v2 import DeepseekV2ForCausalLM
-from vllm_metax.v1.attention.backends.flash_attn import MacaFlashAttentionBackend
-from vllm_metax.v1.attention.backends.mla.flashmla import MacaFlashMLABackend
-from vllm_metax.v1.attention.backends.mla.triton_mla import MacaTritonMLABackend
-from vllm_metax.v1.attention.backends.triton_attn import MacaTritonAttentionBackend
+import kernvane
+from kernvane.models.deepseek_v2 import DeepseekV2ForCausalLM
+from kernvane.v1.attention.backends.flash_attn import MacaFlashAttentionBackend
+from kernvane.v1.attention.backends.mla.flashmla import MacaFlashMLABackend
+from kernvane.v1.attention.backends.mla.triton_mla import MacaTritonMLABackend
+from kernvane.v1.attention.backends.triton_attn import MacaTritonAttentionBackend
 
 
 def _save_tiny_checkpoint(checkpoint, architecture):
@@ -65,9 +65,9 @@ def _attention_backends(model):
 def _check_batched_prefill_and_decode(
     _rank, checkpoint, architecture, backend, backend_class
 ):
-    vllm_metax.register_out_of_tree()
-    vllm_metax.register_attn_backends()
-    vllm_metax.register_model()
+    kernvane.register_out_of_tree()
+    kernvane.register_attn_backends()
+    kernvane.register_model()
     reference_model = _save_tiny_checkpoint(checkpoint, architecture)
     prompts = [[1, 7, 12, 20, 6, 23], [1, 11, 6]]
     num_steps = 3

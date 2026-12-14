@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm_metax.model_executor.layers.online_rotation import CompositeHadamardRotation
+from kernvane.model_executor.layers.online_rotation import CompositeHadamardRotation
 
 pytestmark = pytest.mark.requires_maca
 

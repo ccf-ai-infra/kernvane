@@ -5,7 +5,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from vllm_metax.platform import MacaPlatform
+from kernvane.platform import MacaPlatform
 
 pytestmark = pytest.mark.requires_maca
 

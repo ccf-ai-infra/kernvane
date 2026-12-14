@@ -1,7 +1,7 @@
 # Kernvane Agent & Engineering Guide
 
 Kernvane is a MetaX C550/MACA inference performance engineering repository
-bundling a pinned vLLM engine (`engine/`) and the MetaX backend (`vllm_metax/`).
+bundling a pinned vLLM engine (`engine/`) and the MetaX backend (`kernvane/`).
 
 ## Required Reading by Task
 
@@ -19,7 +19,7 @@ benchmarks:
   (includes measured rooflines and verified negative proofs to avoid wasted work).
 - **GLM-5 Next / Sage21 serving, flags, TP8 baselines, or Mooncake 512K**:
   read [docs/developing/model/glm5next.md](docs/developing/model/glm5next.md)
-  and [vllm_metax/models/glm5next/SPEC.md](vllm_metax/models/glm5next/SPEC.md).
+  and [kernvane/models/glm5next/SPEC.md](kernvane/models/glm5next/SPEC.md).
 - **Building wheels or preparing a runtime environment**:
   read [docs/developing/kernvane_stack.md](docs/developing/kernvane_stack.md).
 
@@ -43,8 +43,8 @@ benchmarks:
 
 - Check open PRs and recent commits before implementing to avoid duplicate work
   or merge conflicts.
-- Keep `engine/` changes minimal; prefer `vllm_metax/` OOT registrations,
-  `vllm_metax/ops/`, or targeted patches with strict shape/dtype guards and
+- Keep `engine/` changes minimal; prefer `kernvane/` OOT registrations,
+  `kernvane/ops/`, or targeted patches with strict shape/dtype guards and
   independent environment switches.
 - Run `ruff check`, `ruff format`, `clang-format` (on `.cu`/`.cuh`/`.cpp`),
   `typos`, and unit/GPU parity tests on all changed files before pushing.

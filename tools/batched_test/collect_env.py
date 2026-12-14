@@ -26,7 +26,7 @@ except (ImportError, NameError, AttributeError, OSError):
     VLLM_AVAILABLE = False
 
 try:
-    import vllm_metax
+    import kernvane
 
     VLLM_METAX_AVAILABLE = True
 except (ImportError, NameError, AttributeError, OSError):
@@ -68,7 +68,7 @@ SystemEnv = namedtuple(
         "is_xnnpack_available",
         "cpu_info",
         "vllm_version",  # vllm specific field
-        "vllm_metax_version",  # vllm-metax specific field
+        "kernvane_version",  # kernvane specific field
         "vllm_build_flags",  # vllm specific field
         "gpu_topo",  # vllm specific field
         "env_vars",
@@ -308,11 +308,11 @@ def get_vllm_version():
     return __version__
 
 
-def get_vllm_metax_version():
+def get_kernvane_version():
     if not VLLM_METAX_AVAILABLE:
         return "N/A"
 
-    from vllm_metax import __version__, __version_tuple__
+    from kernvane import __version__, __version_tuple__
 
     if __version__ == "dev":
         return "N/A (dev)"
@@ -593,7 +593,7 @@ def get_env_vars():
 
     # 尝试导入插件环境变量
     try:
-        from vllm_metax.envs import environment_variables as plugin_envs
+        from kernvane.envs import environment_variables as plugin_envs
     except ImportError:
         plugin_envs = {}
 
@@ -669,7 +669,7 @@ def get_env_info():
         is_xnnpack_available=is_xnnpack_available(),
         cpu_info=get_cpu_info(run_lambda),
         vllm_version=vllm_version,
-        vllm_metax_version=get_vllm_metax_version(),
+        kernvane_version=get_kernvane_version(),
         vllm_build_flags=vllm_build_flags,
         gpu_topo=gpu_topo,
         env_vars=get_env_vars(),
@@ -709,7 +709,7 @@ Python platform              : {python_platform}
          vLLM Info
 ==============================
 vLLM Version                 : {vllm_version}
-vLLM-metax Version           : {vllm_metax_version}
+Kernvane Version             : {kernvane_version}
 vLLM Build Flags:
   {vllm_build_flags}
 GPU Topology:

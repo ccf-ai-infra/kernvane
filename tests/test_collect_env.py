@@ -2,11 +2,11 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from importlib import metadata
 
-import vllm_metax.collect_env as collect_env
+import kernvane.collect_env as collect_env
 
 
 def test_plugin_version_is_reported():
-    assert collect_env.get_vllm_metax_version() == metadata.version("vllm-metax")
+    assert collect_env.get_kernvane_version() == metadata.version("kernvane")
 
 
 def test_maca_sdk_version_reads_maca_version_file(monkeypatch):

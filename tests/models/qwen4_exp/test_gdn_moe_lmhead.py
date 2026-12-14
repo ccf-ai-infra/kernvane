@@ -3,9 +3,9 @@
 import pytest
 import torch
 
-import vllm_metax.envs as mx_envs
-from vllm_metax.models.qwen4_exp.metax.ops import hc as hc_ops
-from vllm_metax.patch.enhancement.performance import (
+import kernvane.envs as mx_envs
+from kernvane.models.qwen4_exp.metax.ops import hc as hc_ops
+from kernvane.patch.enhancement.performance import (
     gdn_mtp_triton,
     int8_lm_head_patch,
 )
@@ -68,7 +68,7 @@ def test_int8_lm_head_installed_quantizer_fidelity():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 def test_gpu_chunk_delta_h_fp16_sr_is_deterministic_and_batch_invariant():
     """Invoke the installed chunk_gated_delta_rule_fwd_h Triton SR kernel on GPU."""
-    from vllm_metax.patch.bugfix.triton_support.chunk_delta_h import (
+    from kernvane.patch.bugfix.triton_support.chunk_delta_h import (
         chunk_gated_delta_rule_fwd_h,
         set_prefill_direct_state_ctx,
     )

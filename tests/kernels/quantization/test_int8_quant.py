@@ -6,7 +6,7 @@ import torch
 
 from vllm import _custom_ops as ops
 
-from vllm_metax.platform import MacaPlatform
+from kernvane.platform import MacaPlatform
 
 pytestmark = pytest.mark.requires_maca
 

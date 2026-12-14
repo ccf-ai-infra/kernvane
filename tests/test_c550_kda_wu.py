@@ -14,7 +14,7 @@ import torch
 def prune():
     # Load the actual guard without requiring a GPU or importing the runtime.
     src = Path(__file__).resolve().parents[1] / (
-        "vllm_metax/models/glm5next/metax/ops/third_party/kda/kernels.py"
+        "kernvane/models/glm5next/metax/ops/third_party/kda/kernels.py"
     )
     tree = ast.parse(src.read_text())
     guard = next(

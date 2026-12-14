@@ -1,3 +1,3 @@
-# Contributing to vLLM-metax
+# Contributing to Kernvane
 
 Just welcome!

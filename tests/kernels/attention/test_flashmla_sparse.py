@@ -6,7 +6,7 @@ import math
 import pytest
 import torch
 
-from vllm_metax.v1.attention.ops.flashmla import flash_mla_sparse_fwd
+from kernvane.v1.attention.ops.flashmla import flash_mla_sparse_fwd
 
 pytestmark = pytest.mark.requires_maca
 

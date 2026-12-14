@@ -3,9 +3,9 @@
 import pytest
 import torch
 
-import vllm_metax.device_allocator.cumem as plugin_cumem
-from vllm_metax.device_allocator import get_mem_allocator_instance
-from vllm_metax.device_allocator.sleep_mode_backend import MacaMemBackend
+import kernvane.device_allocator.cumem as plugin_cumem
+from kernvane.device_allocator import get_mem_allocator_instance
+from kernvane.device_allocator.sleep_mode_backend import MacaMemBackend
 
 
 def test_cumem_module_is_replaced_in_upstream_namespace():

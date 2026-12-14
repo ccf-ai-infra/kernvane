@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm_metax.v1.attention.ops.flashmla import (
+from kernvane.v1.attention.ops.flashmla import (
     flash_mla_with_kvcache,
     get_mla_metadata,
 )

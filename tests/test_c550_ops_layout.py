@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-"""Architecture guard and build-freshness tests for vllm_metax.ops domain layout."""
+"""Architecture guard and build-freshness tests for kernvane.ops domain layout."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-from vllm_metax.ops import (
+from kernvane.ops import (
     _build,
     c550_decode_ops,
     c550_moe_kda_ops,
@@ -15,22 +15,22 @@ from vllm_metax.ops import (
     moe,
     primitives,
 )
-from vllm_metax.ops.attention import linear, mla
+from kernvane.ops.attention import linear, mla
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MODELS_DIR = REPO_ROOT / "vllm_metax" / "models"
-OPS_CSRC_DIR = REPO_ROOT / "vllm_metax" / "ops" / "csrc"
+MODELS_DIR = REPO_ROOT / "kernvane" / "models"
+OPS_CSRC_DIR = REPO_ROOT / "kernvane" / "ops" / "csrc"
 
 
 def test_no_native_kernels_under_models() -> None:
-    """Enforce that all custom .cu/.cuh kernels live under vllm_metax/ops/csrc."""
+    """Enforce that all custom .cu/.cuh kernels live under kernvane/ops/csrc."""
     stray = sorted(
         p.relative_to(REPO_ROOT).as_posix()
         for p in MODELS_DIR.rglob("*")
         if p.is_file() and p.suffix in (".cu", ".cuh")
     )
     assert stray == [], (
-        f"Native kernels must live under vllm_metax/ops/csrc/, found under models/: {stray}"
+        f"Native kernels must live under kernvane/ops/csrc/, found under models/: {stray}"
     )
 
 
@@ -136,3 +136,18 @@ def test_prebuilt_so_freshness_guard(tmp_path: Path) -> None:
     fresh, reason = _build.check_prebuilt_so_freshness(so, [cu])
     assert fresh is False
     assert "mtime_stale" in reason
+
+
+def test_kernvane_package_has_no_vllm_metax_imports() -> None:
+    """Enforce complete package migration from legacy vllm_metax to kernvane."""
+    assert not (REPO_ROOT / "vllm_metax").exists()
+    offenders: list[str] = []
+    for py_file in (REPO_ROOT / "kernvane").rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8", errors="ignore")
+        if "vllm_metax" in text:
+            offenders.append(py_file.relative_to(REPO_ROOT).as_posix())
+    assert offenders == [], f"Found legacy vllm_metax references: {offenders}"
+
+    from kernvane import cli
+
+    assert callable(cli.main)

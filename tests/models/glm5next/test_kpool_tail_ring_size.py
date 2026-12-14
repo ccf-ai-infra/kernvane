@@ -19,8 +19,8 @@ import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parents[3]
-KPOOL_INT8_PATH = ROOT / "vllm_metax/models/glm5next/metax/kpool_int8.py"
-KPOOL_BF16_PATH = ROOT / "vllm_metax/models/glm5next/metax/kpool_bf16.py"
+KPOOL_INT8_PATH = ROOT / "kernvane/models/glm5next/metax/kpool_int8.py"
+KPOOL_BF16_PATH = ROOT / "kernvane/models/glm5next/metax/kpool_bf16.py"
 
 
 def _fwht128_ref(x: torch.Tensor) -> torch.Tensor:
@@ -67,10 +67,10 @@ def test_decode_kernels_use_tail_ring_size_not_pool_size(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/MACA GPU")
 @pytest.mark.parametrize("bad_ring", [2, 6, 7])
 def test_kpool_decode_rejects_invalid_ring_size(bad_ring: int) -> None:
-    from vllm_metax.models.glm5next.metax.kpool_bf16 import (
+    from kernvane.models.glm5next.metax.kpool_bf16 import (
         kpool_decode_update_and_maybe_write_cache_bf16,
     )
-    from vllm_metax.models.glm5next.metax.kpool_int8 import (
+    from kernvane.models.glm5next.metax.kpool_int8 import (
         kpool_decode_update_and_maybe_write_cache_int8,
     )
 
@@ -101,10 +101,10 @@ def test_kpool_decode_rejects_invalid_ring_size(bad_ring: int) -> None:
 @pytest.mark.parametrize("mode", ["int8", "bf16"])
 def test_kpool_decode_ring8_multi_request_isolation_and_accuracy(mode: str) -> None:
     """Verify ring_size=8 (spec decode) never clobbers 2*own_block(+1) and matches ref."""
-    from vllm_metax.models.glm5next.metax.kpool_bf16 import (
+    from kernvane.models.glm5next.metax.kpool_bf16 import (
         kpool_decode_update_and_maybe_write_cache_bf16,
     )
-    from vllm_metax.models.glm5next.metax.kpool_int8 import (
+    from kernvane.models.glm5next.metax.kpool_int8 import (
         kpool_decode_update_and_maybe_write_cache_int8,
     )
 

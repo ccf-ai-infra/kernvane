@@ -6,7 +6,7 @@ import torch
 
 from vllm.model_executor.kernels.linear import init_int8_linear_kernel
 
-from vllm_metax.registry.linear_kernels.int8 import MctlassScaledMMLinearKernel
+from kernvane.registry.linear_kernels.int8 import MctlassScaledMMLinearKernel
 
 pytestmark = pytest.mark.requires_maca
 
@@ -68,7 +68,7 @@ def test_registered_int8_linear_matches_dequantized_matmul(
 
 
 def test_cutlass_capability_queries_for_unsupported_paths(device):
-    from vllm_metax.platform import MacaPlatform
+    from kernvane.platform import MacaPlatform
 
     MacaPlatform.import_kernels()
     assert not torch.ops._C.cutlass_group_gemm_supported(100)

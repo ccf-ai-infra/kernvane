@@ -7,7 +7,7 @@ import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import AutoTokenizer, LlamaTokenizerFast
 
-from vllm_metax.patch.bugfix import tokenizer as maca_tokenizer
+from kernvane.patch.bugfix import tokenizer as maca_tokenizer
 
 
 # Adapted from vLLM v0.33.0 tests/tokenizers_/test_detokenize.py.

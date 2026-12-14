@@ -547,7 +547,7 @@ class FusedRMSNormGated(CustomOp):
             and x.shape[-1] == 128
             and (self.weight is None or self.weight.dtype == torch.bfloat16)
         ):
-            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+            from kernvane.models.glm5next.metax.sage21_prefill_kernels import (
                 fused_rms_norm_gated_maca,
             )
 

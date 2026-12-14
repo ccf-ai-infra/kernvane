@@ -9,7 +9,7 @@ from vllm.config import AttentionConfig, CacheConfig, ParallelConfig, VllmConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_backend
 
-from vllm_metax.platform import MacaPlatform
+from kernvane.platform import MacaPlatform
 
 
 def _config(backend, *, block_size=64, dcp=False):
@@ -48,7 +48,7 @@ def test_selector_returns_plugin_backend_class(backend_name, head_size, block_si
             None,
             use_mla=backend_name.endswith("MLA") or backend_name == "FLASHMLA",
         )
-    assert backend.__module__.startswith("vllm_metax.")
+    assert backend.__module__.startswith("kernvane.")
 
 
 @pytest.mark.requires_maca
@@ -83,14 +83,14 @@ def test_selector_accepts_dcp_for_plugin_supported_backends(backend_name, head_s
             None,
             use_mla=backend_name != "FLASH_ATTN",
         )
-    assert backend.__module__.startswith("vllm_metax.")
+    assert backend.__module__.startswith("kernvane.")
 
 
 def test_selector_uses_maca_fa2_for_supported_fp16_head_sizes():
-    from vllm_metax.v1.attention.backends import fa_utils
+    from kernvane.v1.attention.backends import fa_utils
 
     with patch(
-        "vllm_metax.v1.attention.backends.fa_utils.get_current_vllm_config_or_none",
+        "kernvane.v1.attention.backends.fa_utils.get_current_vllm_config_or_none",
         return_value=None,
     ):
         assert fa_utils.get_flash_attn_version(head_size=128, kv_cache_dtype="auto") == 2

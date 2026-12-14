@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-import vllm_metax
+import kernvane
 
 
 @pytest.mark.requires_maca

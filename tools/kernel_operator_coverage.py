@@ -21,12 +21,12 @@ DISPATCH_KEYS = (
     "CompositeExplicitAutograd",
     "CompositeImplicitAutograd",
 )
-NATIVE_MODULES = ("vllm_metax._C_stable_libtorch", "vllm_metax._moe_C_stable_libtorch")
+NATIVE_MODULES = ("kernvane._C_stable_libtorch", "kernvane._moe_C_stable_libtorch")
 
 
 def python_registrations() -> dict[str, str]:
     registrations = {}
-    for path in sorted((ROOT / "vllm_metax").rglob("*.py")):
+    for path in sorted((ROOT / "kernvane").rglob("*.py")):
         for call in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
             if not (
                 isinstance(call, ast.Call)
@@ -88,7 +88,7 @@ def main() -> int:
         parser.error("the coverage report requires USE_PRECOMPILED_KERNEL=0")
 
     baseline = set(torch._C._dispatch_get_all_op_names())
-    from vllm_metax.platform import MacaPlatform
+    from kernvane.platform import MacaPlatform
 
     MacaPlatform.import_kernels()
     native = {

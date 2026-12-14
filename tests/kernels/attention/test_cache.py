@@ -4,8 +4,8 @@
 import pytest
 import torch
 
-from vllm_metax import envs
-from vllm_metax.platform import MacaPlatform
+from kernvane import envs
+from kernvane.platform import MacaPlatform
 
 pytestmark = pytest.mark.requires_maca
 

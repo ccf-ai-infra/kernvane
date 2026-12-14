@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_metax import envs as metax_envs
+from kernvane import envs as metax_envs
 
 
 def _make_mock_vllm_config(ignore=None, lora=None, layer_types=None):
@@ -35,7 +35,7 @@ def test_qsa_index_share_registered_and_default_false(monkeypatch):
     assert "VLLM_METAX_QSA_INDEX_SHARE" in metax_envs.environment_variables
     assert metax_envs.VLLM_METAX_QSA_INDEX_SHARE is False
 
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import use_qsa_index_share
+    from kernvane.models.qwen4_exp.metax.ops.qsa_indexer import use_qsa_index_share
 
     assert use_qsa_index_share() is False
     monkeypatch.setenv("VLLM_METAX_QSA_INDEX_SHARE", "1")
@@ -45,7 +45,7 @@ def test_qsa_index_share_registered_and_default_false(monkeypatch):
 
 
 def test_should_unfuse_qkv_indexer_handles_regex_and_prefix():
-    from vllm_metax.models.qwen4_exp.metax.model import _should_unfuse_qkv_indexer
+    from kernvane.models.qwen4_exp.metax.model import _should_unfuse_qkv_indexer
 
     # Exact substring / suffix match
     assert _should_unfuse_qkv_indexer(
@@ -74,8 +74,8 @@ def test_should_unfuse_qkv_indexer_handles_regex_and_prefix():
 
 
 def test_block_size_validation_uses_hook_not_class_name():
-    from vllm_metax.models.qwen4_exp.metax.qsa import Qwen4ExpQSAMetadataBuilder
-    from vllm_metax.v1.attention.backends.flash_attn import (
+    from kernvane.models.qwen4_exp.metax.qsa import Qwen4ExpQSAMetadataBuilder
+    from kernvane.v1.attention.backends.flash_attn import (
         FlashAttentionMetadataBuilder,
     )
 
@@ -111,7 +111,7 @@ def test_block_size_validation_uses_hook_not_class_name():
 def test_qsa_kv_cache_method_loads_and_refreshes_non_unit_scales():
     from vllm.model_executor.layers.attention.attention import set_default_quant_scales
     from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
-    from vllm_metax.models.qwen4_exp.metax.qsa import Qwen4ExpQSAAttention
+    from kernvane.models.qwen4_exp.metax.qsa import Qwen4ExpQSAAttention
 
     # Exercise Qwen4ExpQSAAttention.load_weights with checkpoint-mapped `attn.k_scale` / `attn.v_scale`
     layer = Qwen4ExpQSAAttention.__new__(Qwen4ExpQSAAttention)
@@ -145,7 +145,7 @@ def test_qsa_kv_cache_method_loads_and_refreshes_non_unit_scales():
 
 
 def test_qsa_indexer_fallback_rejects_uint8_packed_fp8():
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer_fallback import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa_indexer_fallback import (
         qsa_select_paged_decode,
     )
 
@@ -177,10 +177,10 @@ def test_qsa_state_cache_ring_capacity_divides_block_size():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 def test_gpu_qsa_decode_uint8_fp8_exact_per_row_and_share(monkeypatch):
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa_indexer import (
         qsa_select_paged_decode,
     )
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_prepare import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa_prepare import (
         qsa_encode_fp8_e4m3_uint8,
     )
 
@@ -256,7 +256,7 @@ def test_gpu_qsa_decode_uint8_fp8_exact_per_row_and_share(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 def test_gpu_qsa_hist_topk_scratch_resize_and_eq_cap_overflow():
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa_indexer import (
         _HIST_TOPK_SCRATCH,
         _topk,
     )
@@ -281,7 +281,7 @@ def test_gpu_qsa_hist_topk_scratch_resize_and_eq_cap_overflow():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 def test_gpu_qsa_prepare_main_slot_upper_bound_canary():
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_prepare import qsa_prepare
+    from kernvane.models.qwen4_exp.metax.ops.qsa_prepare import qsa_prepare
 
     device = torch.device("cuda")
     num_tokens = 4
@@ -381,11 +381,11 @@ def test_gpu_qsa_decode_two_queries_saturated_history_matches_independent_one_ro
     """Review #4902199803: two different queries under a saturated history budget
     must match independent one-row selections by default (share=off), whereas
     explicit anchor sharing drops the second query's distinct historical peak."""
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa_indexer import (
         expand_qsa_anchor_shared_indices,
         qsa_select_paged_decode,
     )
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_prepare import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa_prepare import (
         qsa_encode_fp8_e4m3_uint8,
     )
 
@@ -470,7 +470,7 @@ def test_gpu_qsa_decode_uint8_fp8_signed_cross_page_qlen1_and_qlen2(
 ):
     """Review #4902199809: verify signed E4M3FN byte 0xb8 (-1.0, NOT +184.0) vs
     0x38 (+1.0) across a page boundary with sharing both off and on, for qlen=1 and 2."""
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa_indexer import (
         qsa_select_paged_decode,
     )
 
@@ -518,7 +518,7 @@ def test_gpu_qsa_non_unit_kv_scales_fp8_and_nvfp4_roundtrip():
     """Verify non-unit checkpoint k_scale=2.5, v_scale=0.5 produce accurate
     sparse attention outputs on real FP8 and NVFP4 GPU store + attention kernels."""
     from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa import (
         qsa_sparse_paged_attention,
         qsa_store_fp8_kv_cache,
         qsa_store_nvfp4_kv_cache,
@@ -648,7 +648,7 @@ def test_gpu_qsa_non_unit_kv_scales_fp8_and_nvfp4_roundtrip():
 @pytest.mark.parametrize("optimized", ["0", "1"])
 def test_qsa_prefill_fallback_empty_table(monkeypatch, optimized):
     """A CPU-only dispatch regression: empty tables produce no GPU work."""
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa_indexer import (
         qsa_select_paged_prefill,
     )
 
@@ -674,7 +674,7 @@ def test_qsa_prefill_fallback_empty_table(monkeypatch, optimized):
 @pytest.mark.parametrize("optimized", ["0", "1"])
 def test_gpu_qsa_prefill_bf16_fallback_page_boundary(monkeypatch, optimized):
     """A partial last compressed block must remain addressable after rounding."""
-    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import (
+    from kernvane.models.qwen4_exp.metax.ops.qsa_indexer import (
         qsa_select_paged_prefill,
     )
 

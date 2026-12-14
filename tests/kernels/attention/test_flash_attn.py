@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm_metax.v1.attention.backends.fa_utils import (
+from kernvane.v1.attention.backends.fa_utils import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
     get_flash_attn_version,

@@ -36,7 +36,7 @@ def main():
     assert raw["text_config"]["mtp_num_hidden_layers"] == 1
     assert raw["text_config"]["mtp"]["num_hidden_layers"] == 1
     env = {"python": sys.version, "executable": sys.executable, "packages": {}}
-    for name in ("vllm", "vllm_metax", "transformers", "torch"):
+    for name in ("vllm", "kernvane", "transformers", "torch"):
         env["packages"][name] = {
             "distribution_version": importlib.metadata.version(name.replace("_", "-")),
             "origin": importlib.util.find_spec(name).origin,
@@ -49,7 +49,7 @@ def main():
     try:
         # Mirror the intended config registration without loading the full
         # plugin. Plugin startup is checked independently.
-        from vllm_metax.models.qwen4_exp.config import (
+        from kernvane.models.qwen4_exp.config import (
             Qwen4ExpConfig,
             Qwen4ExpTextConfig,
         )

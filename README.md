@@ -13,7 +13,7 @@ not an official MetaX release and not a fork of the vLLM core repository.
 ## Contents
 
 - `engine/` — vLLM `v0.33.0` source, pinned at `4ba787e`
-- `vllm_metax/` — the MetaX backend, based on `v0.33.0-dev` at `e99d9b5`
+- `kernvane/` — the MetaX backend, based on `v0.33.0-dev` at `e99d9b5`
 - `tools/kernvane.py` — `env` / `deps` / `plan` / `build` / `serve` launcher
   that prepares an environment over the installed image runtime, exports the
   tracked source and builds both wheels from one commit

@@ -17,7 +17,7 @@ def test_greedy_bonus_and_all_greedy_skip_contract() -> None:
         REPO_ROOT / "engine/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py"
     ).read_text(encoding="utf-8")
     patch = (
-        REPO_ROOT / "vllm_metax/patch/bugfix/triton_support/rejection_sample.py"
+        REPO_ROOT / "kernvane/patch/bugfix/triton_support/rejection_sample.py"
     ).read_text(encoding="utf-8")
 
     # _compute_local_logits_stats_kernel computes 8192-wide max/argmax for greedy bonus

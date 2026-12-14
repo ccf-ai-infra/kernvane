@@ -4,10 +4,10 @@
 import pytest
 import torch
 
-from vllm_metax.models.deepseek_v4.metax.gate_linear import (
+from kernvane.models.deepseek_v4.metax.gate_linear import (
     _maca_fp32_router_gemm_dispatch,
 )
-from vllm_metax.platform import MacaPlatform
+from kernvane.platform import MacaPlatform
 
 pytestmark = pytest.mark.requires_maca
 

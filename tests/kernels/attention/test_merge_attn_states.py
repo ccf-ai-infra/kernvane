@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from vllm_metax.v1.attention.ops.merge_attn_states import merge_attn_states
+from kernvane.v1.attention.ops.merge_attn_states import merge_attn_states
 
 pytestmark = pytest.mark.requires_maca
 

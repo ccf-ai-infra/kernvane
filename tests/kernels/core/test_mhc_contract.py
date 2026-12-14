@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from vllm_metax.model_executor.kernels.mhc import torch as mx_torch
-from vllm_metax.registry.custom_ops.layers.mhc import (
+from kernvane.model_executor.kernels.mhc import torch as mx_torch
+from kernvane.registry.custom_ops.layers.mhc import (
     HCHeadOp,
     MHCFusedPostPreOp,
     MHCPostOp,
@@ -58,7 +58,7 @@ def test_mhc_custom_ops_are_registered_by_plugin():
     }
     for name, plugin_class in expected.items():
         assert op_registry_oot[name] is plugin_class
-        assert plugin_class.forward_oot.__module__.startswith("vllm_metax.")
+        assert plugin_class.forward_oot.__module__.startswith("kernvane.")
 
 
 @pytest.mark.parametrize(

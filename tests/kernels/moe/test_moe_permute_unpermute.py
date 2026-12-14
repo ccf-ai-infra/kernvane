@@ -12,7 +12,7 @@ from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     moe_unpermute,
 )
 
-from vllm_metax.platform import MacaPlatform
+from kernvane.platform import MacaPlatform
 
 pytestmark = pytest.mark.requires_maca
 

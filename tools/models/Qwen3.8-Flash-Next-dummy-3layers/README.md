@@ -70,11 +70,11 @@ TP4/TP8 都满足保留维度的基本整除关系；QSA 的 KV heads 在 TP 大
 
 ## 启动和功能触发
 
-需要配套的 vLLM、vllm_metax 和 Transformers；当前 shell 的安装存在下述阻碍。
+需要配套的 vLLM、kernvane 和 Transformers；当前 shell 的安装存在下述阻碍。
 在配套环境、所选 GPU 空闲后执行（替换 GPU_IDS）：
 
 ```bash
-MODEL_DIR=/home/m01016/dummy_home/vllm_workspace/vllm-metax/tools/batched_test/models/Qwen3.8-Flash-Next-dummy-3layers
+MODEL_DIR=/home/m01016/dummy_home/vllm_workspace/kernvane/tools/batched_test/models/Qwen3.8-Flash-Next-dummy-3layers
 GPU_IDS=0,1,2,3 bash "$MODEL_DIR/run_serve.sh"
 
 # 单独验证 MTP：先停止前一个服务，再启动
@@ -132,7 +132,7 @@ MetaX 分发元数据为 `0.30.0+gf2fcc5.d20260929.maca3.8.2.6.torch2.10.0`。
 复查 CPU 资源（当前环境会因配置模块缺失返回 2，并保留独立资源检查结果）：
 
 ```bash
-PYTHONPATH=/home/m01016/dummy_home/vllm_workspace/vllm-metax \
+PYTHONPATH=/home/m01016/dummy_home/vllm_workspace/kernvane \
   HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
   python "$MODEL_DIR/validate_config.py"
 ```

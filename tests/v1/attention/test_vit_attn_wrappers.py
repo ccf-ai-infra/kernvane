@@ -5,7 +5,7 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from vllm_metax.v1.attention.ops.vit_attn_wrappers import vit_flash_attn_wrapper
+from kernvane.v1.attention.ops.vit_attn_wrappers import vit_flash_attn_wrapper
 
 pytestmark = pytest.mark.requires_maca
 

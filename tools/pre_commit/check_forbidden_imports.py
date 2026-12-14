@@ -90,7 +90,7 @@ CHECK_IMPORTS = {
         # Bootstrap and diagnostic tools must also work in stdlib-only Python.
         allowed_files={
             "setup.py",
-            "vllm_metax/collect_env.py",
+            "kernvane/collect_env.py",
             ".agents/skills/environment-check/scripts/metax_environment/preparation.py",
         },
     ),

@@ -11,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def test_triton_moe_general_fused_swiglu_int8_contract() -> None:
     src = (
-        REPO_ROOT / "vllm_metax/model_executor/layers/fused_moe/experts/triton_moe.py"
+        REPO_ROOT / "kernvane/model_executor/layers/fused_moe/experts/triton_moe.py"
     ).read_text(encoding="utf-8")
 
     # Supports both W8A8 and W4A8 dynamic per-token INT8 MoE with arbitrary (E, K, N, limit)
@@ -25,7 +25,7 @@ def test_triton_moe_general_fused_swiglu_int8_contract() -> None:
 
 
 def test_indexer_weights_proj_bf16_fp32_contract() -> None:
-    src = (REPO_ROOT / "vllm_metax/models/glm5next/common/attention.py").read_text(
+    src = (REPO_ROOT / "kernvane/models/glm5next/common/attention.py").read_text(
         encoding="utf-8"
     )
 

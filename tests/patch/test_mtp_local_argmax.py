@@ -13,7 +13,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PATCH_PATH = (
-    REPO_ROOT / "vllm_metax/patch/enhancement/performance/mtp_local_argmax.py"
+    REPO_ROOT / "kernvane/patch/enhancement/performance/mtp_local_argmax.py"
 )
 
 

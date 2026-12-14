@@ -6,7 +6,7 @@ import torch
 
 from vllm.v1.worker.gpu.spec_decode import rejection_sampler, rejection_sampler_utils
 
-from vllm_metax.patch.bugfix.triton_support.rejection_sample import rejection_sample
+from kernvane.patch.bugfix.triton_support.rejection_sample import rejection_sample
 
 
 # Adapted from vLLM v0.33.0 tests/v1/spec_decode/test_rejection_sampler_utils.py.

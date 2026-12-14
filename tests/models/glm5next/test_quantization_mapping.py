@@ -10,8 +10,8 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsConfig,
 )
 
-from vllm_metax.models.glm5next.common.model import Glm5NextForConditionalGeneration
-from vllm_metax.models.glm5next.common.quantization import get_mtp_quant_config
+from kernvane.models.glm5next.common.model import Glm5NextForConditionalGeneration
+from kernvane.models.glm5next.common.quantization import get_mtp_quant_config
 
 
 def w8a8_config(ignore: list[str]) -> CompressedTensorsConfig:
@@ -104,8 +104,8 @@ def test_mtp_fused_mla_retains_regex_shard_rules():
 def test_mtp_registry_resolves_the_patched_plugin_model():
     from vllm import ModelRegistry
 
-    from vllm_metax.models import register_model
-    from vllm_metax.models.glm5next.common.mtp import Glm5NextMTP
+    from kernvane.models import register_model
+    from kernvane.models.glm5next.common.mtp import Glm5NextMTP
 
     register_model()
     model, architecture = ModelRegistry.resolve_model_cls(
@@ -119,8 +119,8 @@ def test_mtp_loader_loads_checkpoint_rotation_weights():
     import torch
     from torch import nn
 
-    from vllm_metax.model_executor.layers.online_rotation import build_rotation
-    from vllm_metax.models.glm5next.common.mtp import Glm5NextMTP
+    from kernvane.model_executor.layers.online_rotation import build_rotation
+    from kernvane.models.glm5next.common.mtp import Glm5NextMTP
 
     draft = Glm5NextMTP.__new__(Glm5NextMTP)
     nn.Module.__init__(draft)

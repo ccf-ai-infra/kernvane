@@ -264,7 +264,7 @@ def build(output, jobs=None, provider=None, runtime_id=None):
             check=True,
         )
         wheels = sorted(staged.glob("*.whl"))
-        for prefix in ("vllm-", "vllm_metax-"):
+        for prefix in ("vllm-", "kernvane-"):
             if sum(p.name.startswith(prefix) for p in wheels) != 1:
                 raise ValueError(f"Expected exactly one wheel starting with {prefix}")
         if len(wheels) != 2:
@@ -468,9 +468,9 @@ def _wait_tcp_port(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> 
 
 def serve(args):
     info = plan(args.provider)
-    if version("vllm") != info["engine_version"] or not version(
-        "vllm-metax"
-    ).startswith(info["backend_version_base"] + "."):
+    if version("vllm") != info["engine_version"] or not version("kernvane").startswith(
+        info["backend_version_base"] + "."
+    ):
         raise ValueError("Install both Kernvane wheels built from this checkout.")
     extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
     env = os.environ | {"USE_PRECOMPILED_KERNEL": PROVIDERS[info["provider"]]}

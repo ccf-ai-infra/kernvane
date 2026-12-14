@@ -17,10 +17,10 @@ import torch
 import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_PATH = REPO_ROOT / "vllm_metax/ops/csrc/c550_moe_kda_ops.cu"
+CSRC_PATH = REPO_ROOT / "kernvane/ops/csrc/c550_moe_kda_ops.cu"
 
 _SPEC = importlib.util.spec_from_file_location(
-    "c550_moe_kda_ops_test", REPO_ROOT / "vllm_metax/ops/c550_moe_kda_ops.py"
+    "c550_moe_kda_ops_test", REPO_ROOT / "kernvane/ops/c550_moe_kda_ops.py"
 )
 assert _SPEC is not None and _SPEC.loader is not None
 ops_mod = importlib.util.module_from_spec(_SPEC)
@@ -82,22 +82,22 @@ def test_csrc_exports_and_wiring_present() -> None:
         assert sym in cu
 
     api_ops = (
-        REPO_ROOT / "vllm_metax/model_executor/layers/quantization/_python_api_ops.py"
+        REPO_ROOT / "kernvane/model_executor/layers/quantization/_python_api_ops.py"
     ).read_text(encoding="utf-8")
     assert "try_fast_w8a8_moe_gemm" in api_ops
 
-    ln_src = (REPO_ROOT / "vllm_metax/registry/custom_ops/layernorm.py").read_text(
+    ln_src = (REPO_ROOT / "kernvane/registry/custom_ops/layernorm.py").read_text(
         encoding="utf-8"
     )
     assert "class MacaFusedRMSNormGated" in ln_src
     assert "try_fast_rmsnorm_gated_d128_bf16" in ln_src
 
     kda_kern = (
-        REPO_ROOT / "vllm_metax/models/glm5next/metax/ops/third_party/kda/kernels.py"
+        REPO_ROOT / "kernvane/models/glm5next/metax/ops/third_party/kda/kernels.py"
     ).read_text(encoding="utf-8")
     assert "try_fast_kda_recurrent_k128" in kda_kern
 
-    kda_mod = (REPO_ROOT / "vllm_metax/models/glm5next/common/kda.py").read_text(
+    kda_mod = (REPO_ROOT / "kernvane/models/glm5next/common/kda.py").read_text(
         encoding="utf-8"
     )
     assert "_merged_fg_b_weight" in kda_mod

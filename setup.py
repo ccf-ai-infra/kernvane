@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 # cannot import envs directly because it depends on vllm,
 #  which is not installed yet
-envs = load_module_from_path("envs", os.path.join(ROOT_DIR, "vllm_metax", "envs.py"))
+envs = load_module_from_path("envs", os.path.join(ROOT_DIR, "kernvane", "envs.py"))
 
 
 VLLM_TARGET_DEVICE = "cuda"
@@ -215,7 +215,7 @@ class cmake_build_ext(build_ext):
         targets = []
 
         def target_name(s: str) -> str:
-            return s.removeprefix("vllm_metax.").removeprefix("vllm_flash_attn.")
+            return s.removeprefix("kernvane.").removeprefix("vllm_flash_attn.")
 
         # Build all the extensions
         for ext in self.extensions:
@@ -324,7 +324,7 @@ def get_plugin_version() -> str:
     base_version = get_version(
         version_scheme=fixed_version_scheme,
         local_scheme=always_hash,
-        write_to="vllm_metax/_version.py",
+        write_to="kernvane/_version.py",
     )
 
     if not _is_maca():
@@ -383,21 +383,21 @@ def get_requirements() -> list[str]:
 ext_modules = []
 
 
-ext_modules.append(CMakeExtension(name="vllm_metax.cumem_allocator"))
+ext_modules.append(CMakeExtension(name="kernvane.cumem_allocator"))
 
 if _is_maca():
-    ext_modules.append(CMakeExtension(name="vllm_metax._C_gemma_rmsnorm_wave64"))
+    ext_modules.append(CMakeExtension(name="kernvane._C_gemma_rmsnorm_wave64"))
 
 
 if _build_custom_ops():
-    ext_modules.append(CMakeExtension(name="vllm_metax._C_stable_libtorch"))
-    ext_modules.append(CMakeExtension(name="vllm_metax._moe_C_stable_libtorch"))
+    ext_modules.append(CMakeExtension(name="kernvane._C_stable_libtorch"))
+    ext_modules.append(CMakeExtension(name="kernvane._moe_C_stable_libtorch"))
 else:
     print("Using precompiled kernels, skipping building custom ops.")
 
 
 package_data = {
-    "vllm_metax": [
+    "kernvane": [
         "py.typed",
         "model_executor/layers/fused_moe/configs/*.json",
         "model_executor/layers/fused_moe/configs/*/*.json",

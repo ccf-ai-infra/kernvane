@@ -6,35 +6,35 @@ import sys
 
 import pytest
 
-import vllm_metax
+import kernvane
 
 
 def _entry_points(group: str):
     return {
         entry_point.name: entry_point
         for entry_point in metadata.entry_points().select(group=group)
-        if entry_point.name.startswith("metax")
+        if entry_point.name.startswith("kernvane")
     }
 
 
 def test_platform_entry_point_is_owned_by_plugin():
     entry_points = _entry_points("vllm.platform_plugins")
-    assert entry_points["metax"].value == "vllm_metax:register"
-    platform_path = entry_points["metax"].load()()
-    assert platform_path == "vllm_metax.platform.MacaPlatform"
+    assert entry_points["kernvane"].value == "kernvane:register"
+    platform_path = entry_points["kernvane"].load()()
+    assert platform_path == "kernvane.platform.MacaPlatform"
 
 
 def test_general_plugin_entry_points_cover_plugin_registration_surfaces():
     entry_points = _entry_points("vllm.general_plugins")
     assert set(entry_points) == {
-        "metax_attn_backends",
-        "metax_enhanced_model",
-        "metax_out_of_tree",
+        "kernvane_attn_backends",
+        "kernvane_enhanced_model",
+        "kernvane_out_of_tree",
     }
     expected = {
-        "metax_attn_backends": "vllm_metax:register_attn_backends",
-        "metax_enhanced_model": "vllm_metax:register_model",
-        "metax_out_of_tree": "vllm_metax:register_out_of_tree",
+        "kernvane_attn_backends": "kernvane:register_attn_backends",
+        "kernvane_enhanced_model": "kernvane:register_model",
+        "kernvane_out_of_tree": "kernvane:register_out_of_tree",
     }
     assert {name: ep.value for name, ep in entry_points.items()} == expected
     for entry_point in entry_points.values():
@@ -44,9 +44,9 @@ def test_general_plugin_entry_points_cover_plugin_registration_surfaces():
 
 
 def test_plugin_version_and_distribution_match():
-    distribution = metadata.distribution("vllm_metax")
-    assert distribution.version.startswith(vllm_metax.__version__)
-    assert metadata.version("vllm_metax").startswith(vllm_metax.__version__)
+    distribution = metadata.distribution("kernvane")
+    assert distribution.version.startswith(kernvane.__version__)
+    assert metadata.version("kernvane").startswith(kernvane.__version__)
 
 
 @pytest.mark.skipif(
@@ -56,11 +56,11 @@ def test_plugin_version_and_distribution_match():
 def test_source_mode_loads_plugin_extensions_without_mcoplib():
     assert not [name for name in sys.modules if name == "mcoplib" or name.startswith("mcoplib.")]
 
-    import vllm_metax._C_stable_libtorch as core_extension
-    import vllm_metax._moe_C_stable_libtorch as moe_extension
+    import kernvane._C_stable_libtorch as core_extension
+    import kernvane._moe_C_stable_libtorch as moe_extension
 
-    assert core_extension.__file__.startswith(str(vllm_metax.__file__).rsplit("/", 1)[0])
-    assert moe_extension.__file__.startswith(str(vllm_metax.__file__).rsplit("/", 1)[0])
+    assert core_extension.__file__.startswith(str(kernvane.__file__).rsplit("/", 1)[0])
+    assert moe_extension.__file__.startswith(str(kernvane.__file__).rsplit("/", 1)[0])
 
 
 def test_collect_env_console_entry_point_is_owned_by_plugin():
@@ -68,4 +68,5 @@ def test_collect_env_console_entry_point_is_owned_by_plugin():
         entry_point.name: entry_point
         for entry_point in metadata.entry_points().select(group="console_scripts")
     }
-    assert entry_points["vllm_collect_env"].value == "vllm_metax:collect_env"
+    assert entry_points["kernvane"].value == "kernvane.cli:main"
+    assert entry_points["kernvane-collect-env"].value == "kernvane:collect_env"

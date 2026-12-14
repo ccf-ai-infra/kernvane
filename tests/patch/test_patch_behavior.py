@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_metax.patch.enhancement.performance import pp_batch_balance
-from vllm_metax.patch.models.kimi_k3 import disable_gemm_rs_ar
+from kernvane.patch.enhancement.performance import pp_batch_balance
+from kernvane.patch.models.kimi_k3 import disable_gemm_rs_ar
 
 
 def test_pp_balance_transforms_target_schedule():

@@ -3,10 +3,10 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import pytest
 
-from vllm_metax.model_executor.kernels.mhc.tilelang_kernels import (
+from kernvane.model_executor.kernels.mhc.tilelang_kernels import (
     _MHC_POST_TILELANG_KERNEL,
 )
-from vllm_metax.model_executor.kernels.mhc.warmup import MHC_PRE_NORM_KERNEL
+from kernvane.model_executor.kernels.mhc.warmup import MHC_PRE_NORM_KERNEL
 
 
 @pytest.mark.parametrize("hidden_size", [4096, 7168])

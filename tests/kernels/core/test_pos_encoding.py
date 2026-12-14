@@ -7,7 +7,7 @@ import torch
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
-from vllm_metax.registry.custom_ops.layers.rotary_embedding.rotary_embedding import (
+from kernvane.registry.custom_ops.layers.rotary_embedding.rotary_embedding import (
     MacaRotaryEmbedding,
 )
 

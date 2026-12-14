@@ -49,7 +49,7 @@ def runtime_identity(source_roots=None):
         for dist in distributions:
             if (dist.metadata.get("Name") or "").lower().replace("_", "-") in {
                 "vllm",
-                "vllm-metax",
+                "kernvane",
             }:
                 roots.append(Path(dist.locate_file("")))
                 direct = dist.read_text("direct_url.json")
@@ -62,7 +62,7 @@ def runtime_identity(source_roots=None):
     sources = {}
     for checkout in roots:
         checkout = Path(checkout)
-        for folder in ("vllm_metax", "vllm", "csrc", "cmake", "requirements"):
+        for folder in ("kernvane", "vllm", "csrc", "cmake", "requirements"):
             for path in sorted((checkout / folder).rglob("*")):
                 if (
                     path.is_file()

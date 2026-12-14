@@ -3,20 +3,20 @@
 import pytest
 import torch
 
-import vllm_metax.v1.attention.registry  # noqa: F401
+import kernvane.v1.attention.registry  # noqa: F401
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
 EXPECTED_BACKENDS = {
-    "FLASH_ATTN": "vllm_metax.v1.attention.backends.flash_attn.MacaFlashAttentionBackend",
-    "FLASH_ATTN_DIFFKV": "vllm_metax.v1.attention.backends.flash_attn_diffkv.FlashAttentionDiffKVBackend",
-    "FLASHINFER": "vllm_metax.v1.attention.backends.flashinfer.MacaFlashInferBackend",
-    "TRITON_ATTN": "vllm_metax.v1.attention.backends.triton_attn.MacaTritonAttentionBackend",
-    "FLEX_ATTENTION": "vllm_metax.v1.attention.backends.flex_attention.MacaFlexAttentionBackend",
-    "TURBOQUANT": "vllm_metax.v1.attention.backends.turboquant_attn.MacaTurboQuantAttentionBackend",
-    "FLASHMLA": "vllm_metax.v1.attention.backends.mla.flashmla.MacaFlashMLABackend",
-    "FLASHMLA_SPARSE": "vllm_metax.v1.attention.backends.mla.flashmla_sparse.MacaFlashMLASparseBackend",
-    "TRITON_MLA": "vllm_metax.v1.attention.backends.mla.triton_mla.MacaTritonMLABackend",
+    "FLASH_ATTN": "kernvane.v1.attention.backends.flash_attn.MacaFlashAttentionBackend",
+    "FLASH_ATTN_DIFFKV": "kernvane.v1.attention.backends.flash_attn_diffkv.FlashAttentionDiffKVBackend",
+    "FLASHINFER": "kernvane.v1.attention.backends.flashinfer.MacaFlashInferBackend",
+    "TRITON_ATTN": "kernvane.v1.attention.backends.triton_attn.MacaTritonAttentionBackend",
+    "FLEX_ATTENTION": "kernvane.v1.attention.backends.flex_attention.MacaFlexAttentionBackend",
+    "TURBOQUANT": "kernvane.v1.attention.backends.turboquant_attn.MacaTurboQuantAttentionBackend",
+    "FLASHMLA": "kernvane.v1.attention.backends.mla.flashmla.MacaFlashMLABackend",
+    "FLASHMLA_SPARSE": "kernvane.v1.attention.backends.mla.flashmla_sparse.MacaFlashMLASparseBackend",
+    "TRITON_MLA": "kernvane.v1.attention.backends.mla.triton_mla.MacaTritonMLABackend",
 }
 
 
@@ -50,7 +50,7 @@ def test_plugin_backend_selection_returns_plugin_classes(device):
 
 @pytest.mark.requires_maca
 def test_maca_mla_priority_contains_only_plugin_supported_families(platform):
-    import vllm_metax.platform as plugin_platform
+    import kernvane.platform as plugin_platform
 
     priorities = plugin_platform._get_backend_priorities(True, None)
     assert [item.name for item in priorities] == [
@@ -66,4 +66,4 @@ def test_mla_prefill_registry_is_plugin_owned():
     )
 
     backend_class = MLAPrefillBackendEnum.FLASH_ATTN.get_class()
-    assert backend_class.__module__.startswith("vllm_metax.")
+    assert backend_class.__module__.startswith("kernvane.")

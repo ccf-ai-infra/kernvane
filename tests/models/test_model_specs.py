@@ -7,10 +7,10 @@ import pytest
 
 from vllm import ModelRegistry
 
-import vllm_metax.models
+import kernvane.models
 
 
-MODEL_ROOT = Path(vllm_metax.models.__file__).parent
+MODEL_ROOT = Path(kernvane.models.__file__).parent
 SPEC_PATHS = sorted(MODEL_ROOT.glob("*/SPEC.md"))
 
 
@@ -38,7 +38,7 @@ def test_model_spec_targets_plugin_runtime_and_maca(spec_path: Path):
         f"{architectures - set(ModelRegistry.models)}"
     )
     for arch in architectures:
-        assert ModelRegistry.models[arch].module_name.startswith("vllm_metax.")
+        assert ModelRegistry.models[arch].module_name.startswith("kernvane.")
 
 
 def test_all_architecture_specs_are_present():

@@ -74,7 +74,7 @@ def validate(ports: dict, inventory: dict[str, str]) -> list[str]:
         for implementation in entry.get("implementation", []):
             implementation_path = PurePosixPath(implementation)
             if (
-                implementation_path.parts[:1] not in {("vllm_metax",), ("csrc",)}
+                implementation_path.parts[:1] not in {("kernvane",), ("csrc",)}
                 or ".." in implementation_path.parts
                 or not (ROOT / implementation).is_file()
             ):

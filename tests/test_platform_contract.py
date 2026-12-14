@@ -6,9 +6,9 @@ import sys
 import pytest
 import torch
 
-import vllm_metax
-import vllm_metax.platform as metax_platform
-from vllm_metax.platform import MacaPlatform, MacaPlatformBase, MxsmlMacaPlatform
+import kernvane
+import kernvane.platform as metax_platform
+from kernvane.platform import MacaPlatform, MacaPlatformBase, MxsmlMacaPlatform
 
 
 @pytest.mark.requires_maca
@@ -48,11 +48,11 @@ def test_source_kernel_import_is_plugin_owned(platform):
         pytest.skip("source-kernel provider not selected")
 
     platform.import_kernels()
-    import vllm_metax._C_stable_libtorch as core_extension
-    import vllm_metax._moe_C_stable_libtorch as moe_extension
+    import kernvane._C_stable_libtorch as core_extension
+    import kernvane._moe_C_stable_libtorch as moe_extension
 
-    assert "vllm_metax" in core_extension.__file__
-    assert "vllm_metax" in moe_extension.__file__
+    assert "kernvane" in core_extension.__file__
+    assert "kernvane" in moe_extension.__file__
     assert "mcoplib" not in core_extension.__file__
     assert "mcoplib" not in moe_extension.__file__
     assert not [name for name in sys.modules if name == "mcoplib" or name.startswith("mcoplib.")]
@@ -92,7 +92,7 @@ def test_platform_native_feature_contract(platform):
     assert instance.use_custom_op_collectives()
     assert instance.use_custom_allreduce() is False
     assert instance.get_punica_wrapper().endswith("PunicaWrapperGPU")
-    assert instance.get_device_communicator_cls().startswith("vllm_metax.")
+    assert instance.get_device_communicator_cls().startswith("kernvane.")
 
 
 def test_quantization_capability_gating(platform):

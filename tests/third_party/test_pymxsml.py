@@ -2,13 +2,13 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import pytest
 
-from vllm_metax.utils import import_pymxsml
+from kernvane.utils import import_pymxsml
 
 
 def test_import_pymxsml_resolves_plugin_vendored_module():
     module = import_pymxsml()
-    assert module.__name__ == "vllm_metax.third_party.pymxsml"
-    assert module.__file__.endswith("vllm_metax/third_party/pymxsml.py")
+    assert module.__name__ == "kernvane.third_party.pymxsml"
+    assert module.__file__.endswith("kernvane/third_party/pymxsml.py")
 
 
 @pytest.mark.requires_maca

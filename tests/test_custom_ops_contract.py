@@ -2,8 +2,8 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import torch
 
-from vllm_metax._dummy_ops import dummy_ops
-from vllm_metax.platform import MacaPlatform
+from kernvane._dummy_ops import dummy_ops
+from kernvane.platform import MacaPlatform
 
 
 def test_gptq_schema_exposes_metax_workspace_arguments():

@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from vllm_metax.v1.attention.ops.triton_unified_attention import unified_attention
+from kernvane.v1.attention.ops.triton_unified_attention import unified_attention
 
 pytestmark = pytest.mark.requires_maca
 

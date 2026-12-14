@@ -37,11 +37,11 @@ def _imported_modules(path: Path) -> set[str]:
 def test_test_modules_import_plugin_subject(path: Path):
     modules = _imported_modules(path)
     imports_plugin = any(
-        module == "vllm_metax" or module.startswith("vllm_metax.")
+        module == "kernvane" or module.startswith("kernvane.")
         for module in modules
     )
     assert imports_plugin, (
-        f"{path.relative_to(TEST_ROOT)} does not import vllm_metax; "
+        f"{path.relative_to(TEST_ROOT)} does not import kernvane; "
         "upstream-only tests do not belong in the plugin suite"
     )
 
@@ -61,7 +61,7 @@ def test_vllm_imports_are_not_the_only_subject(path: Path):
         module == "vllm" or module.startswith("vllm.") for module in modules
     )
     imports_plugin = any(
-        module == "vllm_metax" or module.startswith("vllm_metax.")
+        module == "kernvane" or module.startswith("kernvane.")
         for module in modules
     )
     if imports_upstream:

@@ -179,7 +179,7 @@ def main():
             ],
         },
         "quantization_conversion": {
-            "authorization": "模型config改一下，改成vllm-metax支持的 int8_w8a8的量化的config",
+            "authorization": "模型config改一下，改成kernvane支持的 int8_w8a8的量化的config",
             "scope": "dummy configuration only; no real checkpoint weights converted",
             "source_quantization_metadata": "source_fp8_quantization_config.json",
             "active_config_key": "compression_config",

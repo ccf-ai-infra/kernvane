@@ -7,8 +7,8 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm_metax.model_executor.layers.attention.mla_attention import _use_masked_mha
-from vllm_metax.model_executor.layers.fused_moe.sage_w4a8_a2 import shape_supported
+from kernvane.model_executor.layers.attention.mla_attention import _use_masked_mha
+from kernvane.model_executor.layers.fused_moe.sage_w4a8_a2 import shape_supported
 
 
 def test_use_masked_mha_requires_opt_in_flag(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,7 +116,7 @@ def _reference_index_metadata(
 def test_masked_mha_index_metadata_matches_the_uncached_construction(
     q_lens: list[int],
 ) -> None:
-    from vllm_metax.models.glm5next.metax import sage21_prefill_kernels as kernels
+    from kernvane.models.glm5next.metax import sage21_prefill_kernels as kernels
 
     kernels._MHA_INDEX_CACHE.clear()
     device = torch.device("cpu")
@@ -130,7 +130,7 @@ def test_masked_mha_index_metadata_matches_the_uncached_construction(
 
 
 def test_masked_mha_index_metadata_reuses_one_step_and_rebuilds_on_a_new_batch() -> None:
-    from vllm_metax.models.glm5next.metax import sage21_prefill_kernels as kernels
+    from kernvane.models.glm5next.metax import sage21_prefill_kernels as kernels
 
     kernels._MHA_INDEX_CACHE.clear()
     device = torch.device("cpu")
@@ -144,7 +144,7 @@ def test_masked_mha_index_metadata_reuses_one_step_and_rebuilds_on_a_new_batch()
 
 
 def test_fn_bf16_cache_reuses_a_live_weight_and_follows_in_place_updates() -> None:
-    from vllm_metax.models.glm5next.metax import sage21_prefill_kernels as kernels
+    from kernvane.models.glm5next.metax import sage21_prefill_kernels as kernels
 
     kernels._FN_BF16_CACHE.clear()
     fn = torch.randn((24, 4 * 32))
@@ -164,7 +164,7 @@ def test_fn_bf16_cache_reuses_a_live_weight_and_follows_in_place_updates() -> No
 
 
 def test_fn_bf16_cache_does_not_return_an_entry_for_a_reused_id() -> None:
-    from vllm_metax.models.glm5next.metax import sage21_prefill_kernels as kernels
+    from kernvane.models.glm5next.metax import sage21_prefill_kernels as kernels
 
     kernels._FN_BF16_CACHE.clear()
     stale = torch.randn((24, 4 * 32)).to(torch.bfloat16).t().contiguous()
@@ -181,7 +181,7 @@ def test_fn_bf16_cache_does_not_return_an_entry_for_a_reused_id() -> None:
 
 
 def test_fn_bf16_cache_stays_bounded() -> None:
-    from vllm_metax.models.glm5next.metax import sage21_prefill_kernels as kernels
+    from kernvane.models.glm5next.metax import sage21_prefill_kernels as kernels
 
     kernels._FN_BF16_CACHE.clear()
     weights = [
@@ -203,7 +203,7 @@ def test_fn_bf16_cache_stays_bounded() -> None:
     reason="requires the MetaX GPU target",
 )
 def test_triton_prefill_kernels_parity() -> None:
-    from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+    from kernvane.models.glm5next.metax.sage21_prefill_kernels import (
         fast_moe_sum8,
         fused_rms_norm_gated_maca,
     )

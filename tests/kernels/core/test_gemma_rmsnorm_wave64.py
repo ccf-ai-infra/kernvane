@@ -7,7 +7,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm import ir
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
-from vllm_metax.registry.custom_ops.layernorm import (
+from kernvane.registry.custom_ops.layernorm import (
     MacaGemmaRMSNorm,
     _gemma_rmsnorm_wave64,
 )

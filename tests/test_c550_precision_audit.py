@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from vllm_metax.diagnostics.precision_audit import (
+from kernvane.diagnostics.precision_audit import (
     compute_tensor_diff,
     install_layer_hash_hooks,
     is_layer_hash_enabled,
@@ -21,7 +21,7 @@ from vllm_metax.diagnostics.precision_audit import (
     reload_audit_config,
     report_shadow_diff,
 )
-from vllm_metax.diagnostics.precision_registry import (
+from kernvane.diagnostics.precision_registry import (
     PRECISION_POINTS,
     PRECISION_REGISTRY,
     VALID_RISK_LEVELS,
@@ -59,7 +59,7 @@ def test_all_kernvane_env_flags_registered() -> None:
     """CI gate: every KERNVANE_* env flag in source must be registered."""
     registered = all_registered_env_flags()
     discovered: dict[str, list[str]] = {}
-    for root_name in ("vllm_metax", "engine"):
+    for root_name in ("kernvane", "engine"):
         root = REPO_ROOT / root_name
         if not root.exists():
             continue
@@ -75,7 +75,7 @@ def test_all_kernvane_env_flags_registered() -> None:
     unregistered = sorted(set(discovered) - registered)
     assert not unregistered, (
         "Found unregistered KERNVANE_* flags! Add each to "
-        "vllm_metax/diagnostics/precision_registry.py:\n"
+        "kernvane/diagnostics/precision_registry.py:\n"
         + "\n".join(
             f"  - {flag} (seen in {discovered[flag][0]})" for flag in unregistered
         )
@@ -218,7 +218,7 @@ class _ToyModel(nn.Module):
 def test_load_hooks_share_one_patch_and_do_not_stack(monkeypatch):
     from types import SimpleNamespace
 
-    from vllm_metax.patch.enhancement.static_eplb import static_eplb as hooks
+    from kernvane.patch.enhancement.static_eplb import static_eplb as hooks
 
     assert hooks.GPUModelRunner.load_model is hooks.load_model
     assert hooks.GPUModelRunnerV2.load_model is hooks.load_model_v2
@@ -318,7 +318,7 @@ def test_compute_tensor_diff_zero_tensors() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires GPU")
 def test_c550_int8_kv_656_live_shadow_hook(tmp_path: Path) -> None:
     """Live GPU verification of the mla.int8_kv_656 shadow probe."""
-    from vllm_metax.v1.attention.ops.mla_kv_int8_656 import (
+    from kernvane.v1.attention.ops.mla_kv_int8_656 import (
         concat_and_cache_mla_int8_656,
     )
 

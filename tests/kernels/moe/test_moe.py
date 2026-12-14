@@ -8,8 +8,8 @@ import torch.nn.functional as F
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
-from vllm_metax.model_executor.layers.fused_moe.fused_moe import fused_experts
-from vllm_metax.platform import MacaPlatform
+from kernvane.model_executor.layers.fused_moe.fused_moe import fused_experts
+from kernvane.platform import MacaPlatform
 
 
 @pytest.fixture

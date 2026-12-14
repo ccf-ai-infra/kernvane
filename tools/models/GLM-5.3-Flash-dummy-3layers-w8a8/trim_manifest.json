@@ -265,7 +265,7 @@
     ]
   },
   "quantization_conversion": {
-    "authorization": "\u6a21\u578bconfig\u6539\u4e00\u4e0b\uff0c\u6539\u6210vllm-metax\u652f\u6301\u7684 int8_w8a8\u7684\u91cf\u5316\u7684config",
+    "authorization": "\u6a21\u578bconfig\u6539\u4e00\u4e0b\uff0c\u6539\u6210kernvane\u652f\u6301\u7684 int8_w8a8\u7684\u91cf\u5316\u7684config",
     "scope": "dummy configuration only; no real checkpoint weights converted",
     "source_quantization_metadata": "source_fp8_quantization_config.json",
     "active_config_key": "compression_config",

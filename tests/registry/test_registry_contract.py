@@ -4,23 +4,23 @@ import pytest
 
 from vllm.model_executor.layers.quantization import get_quantization_config
 
-import vllm_metax.registry  # noqa: F401
-import vllm_metax.registry.custom_ops.activation as activation_ops
-import vllm_metax.registry.custom_ops.layernorm as layernorm_ops
+import kernvane.registry  # noqa: F401
+import kernvane.registry.custom_ops.activation as activation_ops
+import kernvane.registry.custom_ops.layernorm as layernorm_ops
 
 
 QUANTIZATION_CLASSES = {
-    "awq": "vllm_metax.registry.quant_config.auto_awq.MacaAutoAWQConfig",
-    "auto_awq": "vllm_metax.registry.quant_config.auto_awq.MacaAutoAWQConfig",
-    "gptq": "vllm_metax.registry.quant_config.auto_gptq.MacaAutoGPTQConfig",
-    "auto_gptq": "vllm_metax.registry.quant_config.auto_gptq.MacaAutoGPTQConfig",
-    "compressed-tensors": "vllm_metax.registry.quant_config.compressed_tensors.MacaCompressedTensorsConfig",
-    "fp8": "vllm_metax.registry.quant_config.fp8.MacaFp8Config",
-    "mxfp4": "vllm_metax.registry.quant_config.mxfp4.MacaMxfp4Config",
-    "mxfp8": "vllm_metax.registry.quant_config.minimax_m3.MacaMiniMaxM3MxFp8Config",
-    "modelopt_mxfp8": "vllm_metax.registry.quant_config.minimax_m3.MacaMiniMaxM3MxFp8Config",
-    "deepseek_v4_fp8": "vllm_metax.registry.quant_config.deepseek_fp8.MacaDeepseekV41FP8Config",
-    "moe_wna16": "vllm_metax.registry.quant_config.moe_wna16.MacaMoeWNA16Config",
+    "awq": "kernvane.registry.quant_config.auto_awq.MacaAutoAWQConfig",
+    "auto_awq": "kernvane.registry.quant_config.auto_awq.MacaAutoAWQConfig",
+    "gptq": "kernvane.registry.quant_config.auto_gptq.MacaAutoGPTQConfig",
+    "auto_gptq": "kernvane.registry.quant_config.auto_gptq.MacaAutoGPTQConfig",
+    "compressed-tensors": "kernvane.registry.quant_config.compressed_tensors.MacaCompressedTensorsConfig",
+    "fp8": "kernvane.registry.quant_config.fp8.MacaFp8Config",
+    "mxfp4": "kernvane.registry.quant_config.mxfp4.MacaMxfp4Config",
+    "mxfp8": "kernvane.registry.quant_config.minimax_m3.MacaMiniMaxM3MxFp8Config",
+    "modelopt_mxfp8": "kernvane.registry.quant_config.minimax_m3.MacaMiniMaxM3MxFp8Config",
+    "deepseek_v4_fp8": "kernvane.registry.quant_config.deepseek_fp8.MacaDeepseekV41FP8Config",
+    "moe_wna16": "kernvane.registry.quant_config.moe_wna16.MacaMoeWNA16Config",
 }
 
 
@@ -48,8 +48,8 @@ def test_out_of_tree_layer_registration_is_plugin_owned(class_name, replacement)
 
 
 def test_registry_modules_import_without_precompiled_kernel_fallback():
-    from vllm_metax.registry.linear_kernels import fp8, int8, mp, mxfp8
-    from vllm_metax.registry.quant_config import (
+    from kernvane.registry.linear_kernels import fp8, int8, mp, mxfp8
+    from kernvane.registry.quant_config import (
         auto_awq,
         auto_gptq,
         compressed_tensors,
@@ -93,7 +93,7 @@ def test_registered_fp8_quantizer_respects_configuration(custom_ops, enabled):
     from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
     from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 
-    from vllm_metax.registry.custom_ops.layers.quantization.input_quant_fp8 import (
+    from kernvane.registry.custom_ops.layers.quantization.input_quant_fp8 import (
         QuantFP8 as MacaQuantFP8,
     )
 

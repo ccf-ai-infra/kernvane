@@ -4,9 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_metax.utils.math_util import is_power_of_2
-from vllm_metax.utils.mccl import find_mccl_library
-from vllm_metax.utils.msprobe_debug import (
+from kernvane.utils.math_util import is_power_of_2
+from kernvane.utils.mccl import find_mccl_library
+from kernvane.utils.msprobe_debug import (
     build_precision_debugger,
     is_msprobe_dump_requested,
     resolve_worker_cls,
@@ -42,7 +42,7 @@ def test_msprobe_dump_selects_plugin_worker():
     config = {"dump_config_path": "/tmp/msprobe.json"}
     assert is_msprobe_dump_requested(config) is True
     assert resolve_worker_cls(config, enforce_eager=True) == (
-        "vllm_metax.v1.worker.gpu_worker.MacaWorker"
+        "kernvane.v1.worker.gpu_worker.MacaWorker"
     )
 
 

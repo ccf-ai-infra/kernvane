@@ -7,7 +7,7 @@ from torch.nn import functional as F
 
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import selective_scan_fn
 
-from vllm_metax.platform import MacaPlatform
+from kernvane.platform import MacaPlatform
 
 pytestmark = pytest.mark.requires_maca
 

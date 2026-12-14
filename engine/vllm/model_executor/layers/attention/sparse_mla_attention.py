@@ -1031,7 +1031,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             os.environ.get("KERNVANE_SAGE21_MASKED_MHA", "0") == "1"
             and current_platform.is_maca()
         ):
-            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+            from kernvane.models.glm5next.metax.sage21_prefill_kernels import (
                 run_sage21_masked_mha_ctk64,
             )
 

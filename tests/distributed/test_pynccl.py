@@ -9,12 +9,12 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-import vllm_metax
-from vllm_metax.distributed.device_communicators.pynccl_wrapper import MCCLLibrary
+import kernvane
+from kernvane.distributed.device_communicators.pynccl_wrapper import MCCLLibrary
 
 
 def _check_collectives(rank, init_method):
-    vllm_metax.register_out_of_tree()
+    kernvane.register_out_of_tree()
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
     device = torch.device("cuda", rank)

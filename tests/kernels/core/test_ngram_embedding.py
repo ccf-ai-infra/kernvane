@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from vllm_metax.platform import MacaPlatform
+from kernvane.platform import MacaPlatform
 
 
 @pytest.mark.requires_maca

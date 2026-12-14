@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_metax import envs as metax_envs
+from kernvane import envs as metax_envs
 
 
 def _make_vllm_config(*, mamba_cache_mode="align", max_num_seqs=32, num_spec_tokens=3):
@@ -29,7 +29,7 @@ def test_gdn_spec_blks0_restricted_to_supported_layers_and_wy_limits(monkeypatch
     exceed WY capacity (33 requests or 129 rows)."""
     from vllm.model_executor.layers.mamba.abstract import MambaBase
     from vllm.v1.kv_cache_interface import MambaSpec
-    from vllm_metax.patch.enhancement.performance import gdn_fp16_sr_patch
+    from kernvane.patch.enhancement.performance import gdn_fp16_sr_patch
 
     class OrdinaryNonGDNMambaLayer(MambaBase):
         @property
@@ -70,7 +70,7 @@ def test_gdn_spec_blks0_restricted_to_supported_layers_and_wy_limits(monkeypatch
     non_gdn = OrdinaryNonGDNMambaLayer.__new__(OrdinaryNonGDNMambaLayer)
     gdn = SupportedGDNLayer.__new__(SupportedGDNLayer)
 
-    from vllm_metax.patch.enhancement.performance.gdn_mtp_triton import (
+    from kernvane.patch.enhancement.performance.gdn_mtp_triton import (
         _DeferredGDNState,
     )
 
@@ -107,7 +107,7 @@ def test_gdn_spec_blks0_restricted_to_supported_layers_and_wy_limits(monkeypatch
 
 
 def test_wy_uses_allocated_slots_and_keeps_spec_conv_history(monkeypatch):
-    from vllm_metax.patch.enhancement.performance import gdn_fp16_sr_patch as patch
+    from kernvane.patch.enhancement.performance import gdn_fp16_sr_patch as patch
 
     monkeypatch.setenv("VLLM_METAX_WY_GDN", "1")
     monkeypatch.setenv("VLLM_METAX_GDN_WY_SPEC_BLKS0", "1")
@@ -137,7 +137,7 @@ def test_wy_uses_allocated_slots_and_keeps_spec_conv_history(monkeypatch):
 @pytest.mark.parametrize("requests,qlen", [(1, 3), (32, 4), (33, 3), (26, 5)])
 def test_gpu_gdn_multislot_accepted_column(monkeypatch, requests, qlen):
     """Numerical oracle for WY and direct: q=e0, k=v=0, decay=1/2."""
-    from vllm_metax.patch.enhancement.performance import gdn_mtp_triton as gdn
+    from kernvane.patch.enhancement.performance import gdn_mtp_triton as gdn
 
     monkeypatch.setenv("VLLM_METAX_WY_GDN", "1")
     monkeypatch.setenv("VLLM_METAX_GDN_WY_SPEC_BLKS0", "1")
@@ -189,7 +189,7 @@ def test_gpu_gdn_multislot_accepted_column(monkeypatch, requests, qlen):
 def test_patch_decorator_import_orders_and_unrelated_bindings(monkeypatch):
     """Review #4902200106: verify @patch updates pre-imported same-name aliases,
     serves post-patch imports, and preserves unrelated bindings."""
-    from vllm_metax.patch.utils import patch as mx_patch
+    from kernvane.patch.utils import patch as mx_patch
 
     def orig_fn():
         return "orig"
@@ -238,7 +238,7 @@ def test_int8_lm_head_optin_target_sharing_and_real_weight_refresh(monkeypatch):
         ParallelLMHead,
         UnquantizedEmbeddingMethod,
     )
-    from vllm_metax.patch.enhancement.performance import int8_lm_head_patch
+    from kernvane.patch.enhancement.performance import int8_lm_head_patch
 
     assert eagle_utils.load_eagle_model is int8_lm_head_patch._load_eagle_model_metax
     assert "int8" in online_lm_head._LM_HEAD_METHODS
@@ -340,7 +340,7 @@ def test_int8_lm_head_optin_target_sharing_and_real_weight_refresh(monkeypatch):
 def test_merged_moe_gate_respects_lora_and_rebuilds_on_weight_refresh(monkeypatch):
     """Verify cached merged MoE gate is disabled under LoRA, rebuilds inside
     forward() on weight refresh, and restores unmerged gates if LoRA activates."""
-    from vllm_metax.models.qwen4_exp.metax.model import Qwen4ExpSparseMoeBlock
+    from kernvane.models.qwen4_exp.metax.model import Qwen4ExpSparseMoeBlock
 
     block = Qwen4ExpSparseMoeBlock.__new__(Qwen4ExpSparseMoeBlock)
     torch.nn.Module.__init__(block)
@@ -457,7 +457,7 @@ def test_gpu_chunk_delta_h_strided_indices_whole_pool_canary(stride):
     """Review #4902200099: verify chunk_delta_h honors stride(0) and nonzero
     storage offsets for h0_indices/ht_indices/has_init/seq_lens, matches the
     contiguous reference numerically, and never corrupts non-target slots."""
-    from vllm_metax.patch.bugfix.triton_support.chunk_delta_h import (
+    from kernvane.patch.bugfix.triton_support.chunk_delta_h import (
         chunk_gated_delta_rule_fwd_h,
         set_prefill_direct_state_ctx,
     )
@@ -561,11 +561,11 @@ def test_gpu_wy_thresholds_32_33_reqs_128_129_rows_and_mixed_prefill(monkeypatch
     128 vs 129 rows), verify multi-slot fallback restores accepted-1 for accepted>1,
     verify 1-column fallback fails loudly instead of silently outputting zeros,
     and verify mixed prefill + spec-decode state isolation."""
-    from vllm_metax.patch.bugfix.triton_support.chunk_delta_h import (
+    from kernvane.patch.bugfix.triton_support.chunk_delta_h import (
         chunk_gated_delta_rule_fwd_h,
         set_prefill_direct_state_ctx,
     )
-    from vllm_metax.patch.enhancement.performance import gdn_mtp_triton
+    from kernvane.patch.enhancement.performance import gdn_mtp_triton
 
     device = torch.device("cuda")
     torch.manual_seed(19)

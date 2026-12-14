@@ -17,7 +17,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_metax.v1.core.kv_cache_config_builder import MacaKVCacheConfigBuilder
+from kernvane.v1.core.kv_cache_config_builder import MacaKVCacheConfigBuilder
 
 
 # Adapted from vLLM v0.33.0 tests/v1/core/test_kv_cache_config_builder.py.

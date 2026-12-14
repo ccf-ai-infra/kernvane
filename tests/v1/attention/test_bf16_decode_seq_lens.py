@@ -8,7 +8,7 @@ from unittest.mock import patch
 import torch
 import pytest
 
-from vllm_metax.v1.attention.backends.mla import flashmla_sparse
+from kernvane.v1.attention.backends.mla import flashmla_sparse
 
 
 def _build(query_starts, decode_tokens, seq_lens, req_id_per_token=None, *, num_decodes=None, prefill_tokens=0, num_prefills=0):

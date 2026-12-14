@@ -3,13 +3,13 @@
 import pytest
 import torch
 
-import vllm_metax._custom_ops as mx_ops
+import kernvane._custom_ops as mx_ops
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     GroupedTopKRouter,
 )
-from vllm_metax.patch.enhancement.performance import grouped_topk_router as maca_router
+from kernvane.patch.enhancement.performance import grouped_topk_router as maca_router
 
 
 def _single_group_reference(logits, bias, topk, *, sigmoid, renormalize, scale):

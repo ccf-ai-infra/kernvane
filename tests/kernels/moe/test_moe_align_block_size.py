@@ -6,7 +6,7 @@ from collections import defaultdict
 import pytest
 import torch
 
-from vllm_metax.platform import MacaPlatform
+from kernvane.platform import MacaPlatform
 
 pytestmark = pytest.mark.requires_maca
 

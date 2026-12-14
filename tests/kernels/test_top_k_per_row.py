@@ -4,8 +4,8 @@
 import pytest
 import torch
 
-from vllm_metax.model_executor.layers.indexer_topk import SparseIndexerTopk
-from vllm_metax.platform import MacaPlatform
+from kernvane.model_executor.layers.indexer_topk import SparseIndexerTopk
+from kernvane.platform import MacaPlatform
 
 pytestmark = pytest.mark.requires_maca
 

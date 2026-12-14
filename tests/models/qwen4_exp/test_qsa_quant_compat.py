@@ -5,12 +5,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import vllm_metax.envs as mx_envs
-from vllm_metax.models.qwen4_exp.metax.model import _should_unfuse_qkv_indexer
-from vllm_metax.models.qwen4_exp.metax.qsa import (
+import kernvane.envs as mx_envs
+from kernvane.models.qwen4_exp.metax.model import _should_unfuse_qkv_indexer
+from kernvane.models.qwen4_exp.metax.qsa import (
     qsa_kv_cache_dtype,
 )
-from vllm_metax.models.qwen4_exp.metax.mtp import _remap_ignored_layers
+from kernvane.models.qwen4_exp.metax.mtp import _remap_ignored_layers
 
 
 @pytest.mark.parametrize(

@@ -10,23 +10,23 @@ import torch
 os.environ.setdefault("USE_PRECOMPILED_KERNEL", "0")
 os.environ.setdefault("VLLM_USE_V1", "1")
 
-import vllm_metax
+import kernvane
 
-vllm_metax.register_out_of_tree()
-vllm_metax.register_attn_backends()
-vllm_metax.register_model()
+kernvane.register_out_of_tree()
+kernvane.register_attn_backends()
+kernvane.register_model()
 
 
 @pytest.fixture(scope="session")
 def platform():
-    from vllm_metax.platform import MacaPlatform
+    from kernvane.platform import MacaPlatform
 
     return MacaPlatform
 
 
 @pytest.fixture(scope="session")
 def device() -> torch.device:
-    from vllm_metax.platform import MacaPlatform
+    from kernvane.platform import MacaPlatform
 
     return torch.device(MacaPlatform.device_type)
 

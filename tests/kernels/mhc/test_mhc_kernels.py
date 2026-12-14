@@ -7,7 +7,7 @@ import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.mhc import MHCPostOp as VllmMHCPostOp
 
-from vllm_metax.registry.custom_ops.layers.mhc import MHCPostOp
+from kernvane.registry.custom_ops.layers.mhc import MHCPostOp
 
 
 @pytest.mark.requires_maca

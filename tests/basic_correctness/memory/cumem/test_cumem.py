@@ -4,8 +4,8 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from vllm_metax.device_allocator import get_mem_allocator_instance
-from vllm_metax.device_allocator.sleep_mode_backend import MacaMemBackend
+from kernvane.device_allocator import get_mem_allocator_instance
+from kernvane.device_allocator.sleep_mode_backend import MacaMemBackend
 
 
 # Adapted from vLLM v0.33.0 tests/basic_correctness/memory/cumem/test_cumem.py.

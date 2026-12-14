@@ -2,12 +2,12 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import torch
 
-from vllm_metax.model_executor.layers.fused_moe.oracle import int8, mxfp4, unquantized
-from vllm_metax.model_executor.layers.indexer_topk import (
+from kernvane.model_executor.layers.fused_moe.oracle import int8, mxfp4, unquantized
+from kernvane.model_executor.layers.indexer_topk import (
     SparseIndexerTopk,
     get_indexer_topk,
 )
-from vllm_metax.model_executor.layers.online_rotation import (
+from kernvane.model_executor.layers.online_rotation import (
     CompositeHadamardRotation,
     build_rotation,
 )
@@ -22,13 +22,13 @@ def test_int8_backend_priority_and_kernel_classes_are_plugin_owned():
     for backend in int8._get_priority_backends(None):
         kernels = int8.backend_to_kernel_cls(backend)
         assert kernels
-        assert all(kernel.__module__.startswith("vllm_metax.") for kernel in kernels)
+        assert all(kernel.__module__.startswith("kernvane.") for kernel in kernels)
 
 
 def test_mxfp4_backend_priority_and_roundup_contract():
     assert [backend.value for backend in mxfp4._get_priority_backends()] == ["TRITON"]
     triton = mxfp4._get_priority_backends()[0]
-    assert mxfp4.backend_to_kernel_cls(triton)[0].__module__.startswith("vllm_metax.")
+    assert mxfp4.backend_to_kernel_cls(triton)[0].__module__.startswith("kernvane.")
     assert mxfp4.mxfp4_round_up_hidden_size_and_intermediate_size(
         triton, 4097, 8193
     ) == (4097, 8193)
@@ -40,13 +40,13 @@ def test_unquantized_priority_and_kernel_classes_are_plugin_owned():
     for backend in priorities:
         kernels = unquantized.backend_to_kernel_cls(backend)
         assert kernels
-        assert all(kernel.__module__.startswith("vllm_metax.") for kernel in kernels)
+        assert all(kernel.__module__.startswith("kernvane.") for kernel in kernels)
 
 
 def test_indexer_topk_factory_returns_plugin_module():
     topk = get_indexer_topk("torch")
     assert isinstance(topk, SparseIndexerTopk)
-    assert type(topk).__module__.startswith("vllm_metax.")
+    assert type(topk).__module__.startswith("kernvane.")
 
 
 def test_indexer_topk_debug_backend_masks_past_row_end(device):

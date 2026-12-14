@@ -13,8 +13,8 @@ import pytest
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEEP_GEMM_PATH = REPO_ROOT / "vllm_metax/utils/deep_gemm.py"
-SPARSE_INDEXER_PATH = REPO_ROOT / "vllm_metax/models/glm5next/metax/sparse_indexer.py"
+DEEP_GEMM_PATH = REPO_ROOT / "kernvane/utils/deep_gemm.py"
+SPARSE_INDEXER_PATH = REPO_ROOT / "kernvane/models/glm5next/metax/sparse_indexer.py"
 
 
 def test_int8_mqa_logits_defaults_to_maca_c_on_non_fp8() -> None:

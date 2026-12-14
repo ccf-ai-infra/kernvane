@@ -6,8 +6,8 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 
-from vllm_metax import _custom_ops as maca_ops
-from vllm_metax.registry.linear_kernels.mp import _apply_gptq_impl, _gptq_shuffle
+from kernvane import _custom_ops as maca_ops
+from kernvane.registry.linear_kernels.mp import _apply_gptq_impl, _gptq_shuffle
 
 pytestmark = pytest.mark.requires_maca
 

@@ -6,7 +6,7 @@ Consolidated deployment reference, verified 8× C550 TP8 baselines, Mooncake
 
 For model architecture contracts (K-pool geometry, quantization mapping, and
 sparse indexer layout), see
-[vllm_metax/models/glm5next/SPEC.md](../../../vllm_metax/models/glm5next/SPEC.md).
+[kernvane/models/glm5next/SPEC.md](../../../kernvane/models/glm5next/SPEC.md).
 For C550 kernel rooflines and negative proofs, see
 [metax_c550_optimization_guide.md](../metax_c550_optimization_guide.md).
 For production tuning, see the [serving benchmark runbook](../production_serving_benchmark.md).

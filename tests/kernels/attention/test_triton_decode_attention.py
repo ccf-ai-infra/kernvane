@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from vllm_metax.v1.attention.ops.triton_decode_attention import decode_attention_fwd
+from kernvane.v1.attention.ops.triton_decode_attention import decode_attention_fwd
 
 pytestmark = pytest.mark.requires_maca
 
