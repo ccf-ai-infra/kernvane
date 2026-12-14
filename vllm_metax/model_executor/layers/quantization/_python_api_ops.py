@@ -493,9 +493,7 @@ def mctlassEx_fused_moe_gemm(
             report_shadow_diff,
         )
 
-        shadow_pt = (
-            "moe.w8a8_w2_sdot4" if mul_routed_weight else "moe.w8a8_w13_sdot4"
-        )
+        shadow_pt = "moe.w8a8_w2_sdot4" if mul_routed_weight else "moe.w8a8_w13_sdot4"
         if is_shadow_enabled(shadow_pt):
             ref_c1 = torch.empty_like(c1)
             mctlass_moe_gemm(

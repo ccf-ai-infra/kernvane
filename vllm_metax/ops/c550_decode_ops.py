@@ -504,9 +504,7 @@ def can_use_sparse_mla_int8_decode(
     *,
     has_rope: bool = True,
 ) -> bool:
-    valid_head_dim = (
-        q.size(3) == 576 or (not has_rope and q.size(3) == 512)
-    )
+    valid_head_dim = q.size(3) == 576 or (not has_rope and q.size(3) == 512)
     return (
         q.is_cuda
         and kv_cache.is_cuda
@@ -537,9 +535,7 @@ def try_sparse_mla_int8_decode(
     """Run native H=8/16 INT8 656B KV Sparse MLA kernel if eligible, else None."""
     if not is_c550_mla_int8_decode_enabled():
         return None
-    if not can_use_sparse_mla_int8_decode(
-        q, kv_cache, topk_indices, has_rope=has_rope
-    ):
+    if not can_use_sparse_mla_int8_decode(q, kv_cache, topk_indices, has_rope=has_rope):
         return None
     ext = get_decode_ops_ext()
     if ext is None:

@@ -2,6 +2,7 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """NoPE pilot: compact selected physical slots before BF16 Masked MHA."""
 
+from collections.abc import Callable
 import json
 import math
 import os
@@ -45,24 +46,38 @@ def _gather_selected_int8(
     scale_ptr = (base + 512).to(tl.pointer_type(tl.float32))
     for g in tl.static_range(4):
         q = tl.load(base + g * 128 + offs, mask=valid, other=0).to(tl.float32)
-        scale = tl.load(scale_ptr + g, mask=valid, other=0.)
+        scale = tl.load(scale_ptr + g, mask=valid, other=0.0)
         tl.store(OUTPUT + i.to(tl.int64) * 512 + g * 128 + offs, q * scale)
 
 
 def gather_selected(cache, slots):
     if (
-        cache.ndim != 3 or cache.shape[2] != SLOT_BYTES
-        or cache.dtype != torch.int8 or cache.stride(-1) != 1
-        or slots.ndim != 1 or slots.dtype != torch.int32 or not slots.is_contiguous()
+        cache.ndim != 3
+        or cache.shape[2] != SLOT_BYTES
+        or cache.dtype != torch.int8
+        or cache.stride(-1) != 1
+        or slots.ndim != 1
+        or slots.dtype != torch.int32
+        or not slots.is_contiguous()
         or slots.device != cache.device
     ):
-        raise ValueError("requires signed INT8 656B cache and contiguous physical slots")
+        raise ValueError(
+            "requires signed INT8 656B cache and contiguous physical slots"
+        )
     page = cache.shape[1]
-    out = torch.empty((slots.numel(), LATENT), device=cache.device, dtype=torch.bfloat16)
+    out = torch.empty(
+        (slots.numel(), LATENT), device=cache.device, dtype=torch.bfloat16
+    )
     if slots.numel():
         _gather_selected_int8[(slots.numel(),)](
-            cache, slots, out, cache.stride(0), cache.stride(1), page,
-            cache.shape[0] * page, num_warps=4,
+            cache,
+            slots,
+            out,
+            cache.stride(0),
+            cache.stride(1),
+            page,
+            cache.shape[0] * page,
+            num_warps=4,
         )
     return out
 
@@ -78,67 +93,84 @@ def compact_references(refs, nslots):
 
 
 @triton.jit
-def _mark_selected(REF, BITMAP, LENGTH:tl.constexpr, SLOTS:tl.constexpr, TILE:tl.constexpr):
-    i=tl.program_id(0)*TILE+tl.arange(0,TILE)
-    slot=tl.load(REF+i,i<LENGTH,other=-1)
-    valid=(i<LENGTH)&(slot>=0)&(slot<SLOTS)
-    value=(tl.full((TILE,),1,tl.uint32) << (slot&31)).to(tl.int32)
-    tl.atomic_or(BITMAP+(slot>>5),value,mask=valid,sem="relaxed")
+def _mark_selected(
+    REF, BITMAP, LENGTH: tl.constexpr, SLOTS: tl.constexpr, TILE: tl.constexpr
+):
+    i = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    slot = tl.load(REF + i, i < LENGTH, other=-1)
+    valid = (i < LENGTH) & (slot >= 0) & (slot < SLOTS)
+    value = (tl.full((TILE,), 1, tl.uint32) << (slot & 31)).to(tl.int32)
+    tl.atomic_or(BITMAP + (slot >> 5), value, mask=valid, sem="relaxed")
 
 
 @triton.jit
-def _read_active(BITMAP, FLAGS, SLOTS:tl.constexpr, TILE:tl.constexpr):
-    slot=tl.program_id(0)*TILE+tl.arange(0,TILE)
-    word=tl.load(BITMAP+(slot>>5),slot<SLOTS,other=0).to(tl.uint32)
-    flag=(word >> (slot&31))&1
-    tl.store(FLAGS+slot,flag.to(tl.int32),slot<SLOTS)
+def _read_active(BITMAP, FLAGS, SLOTS: tl.constexpr, TILE: tl.constexpr):
+    slot = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    word = tl.load(BITMAP + (slot >> 5), slot < SLOTS, other=0).to(tl.uint32)
+    flag = (word >> (slot & 31)) & 1
+    tl.store(FLAGS + slot, flag.to(tl.int32), slot < SLOTS)
 
 
 @triton.jit
-def _pack_active(PREFIX, FLAGS, SELECTED, SLOTS:tl.constexpr, TILE:tl.constexpr):
-    slot=tl.program_id(0)*TILE+tl.arange(0,TILE)
-    flag=tl.load(FLAGS+slot,slot<SLOTS,other=0)
-    rank=tl.load(PREFIX+slot,slot<SLOTS,other=0)-1
-    tl.store(SELECTED+rank,slot,mask=(slot<SLOTS)&(flag!=0))
+def _pack_active(PREFIX, FLAGS, SELECTED, SLOTS: tl.constexpr, TILE: tl.constexpr):
+    slot = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    flag = tl.load(FLAGS + slot, slot < SLOTS, other=0)
+    rank = tl.load(PREFIX + slot, slot < SLOTS, other=0) - 1
+    tl.store(SELECTED + rank, slot, mask=(slot < SLOTS) & (flag != 0))
 
 
 @triton.jit
-def _remap_active(REF, PREFIX, LOCAL, LENGTH:tl.constexpr, SLOTS:tl.constexpr, TILE:tl.constexpr):
-    i=tl.program_id(0)*TILE+tl.arange(0,TILE)
-    slot=tl.load(REF+i,i<LENGTH,other=-1)
-    valid=(i<LENGTH)&(slot>=0)&(slot<SLOTS)
-    rank=tl.load(PREFIX+slot,valid,other=0)-1
-    tl.store(LOCAL+i,rank,mask=i<LENGTH)
+def _remap_active(
+    REF, PREFIX, LOCAL, LENGTH: tl.constexpr, SLOTS: tl.constexpr, TILE: tl.constexpr
+):
+    i = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    slot = tl.load(REF + i, i < LENGTH, other=-1)
+    valid = (i < LENGTH) & (slot >= 0) & (slot < SLOTS)
+    rank = tl.load(PREFIX + slot, valid, other=0) - 1
+    tl.store(LOCAL + i, rank, mask=i < LENGTH)
 
 
 def bitmap_plan(refs, nslots):
     """Count exact selected membership before reserving projected K/V."""
-    if (refs.ndim!=2 or refs.dtype!=torch.int32 or not refs.is_contiguous()
-            or nslots<=0 or not refs.numel()):
+    if (
+        refs.ndim != 2
+        or refs.dtype != torch.int32
+        or not refs.is_contiguous()
+        or nslots <= 0
+        or not refs.numel()
+    ):
         raise ValueError("invalid bitmap reference layout")
-    length=refs.numel()
-    bitmap=torch.zeros((triton.cdiv(nslots,32),),dtype=torch.int32,device=refs.device)
-    flags=torch.empty((nslots,),dtype=torch.int32,device=refs.device)
-    _mark_selected[(triton.cdiv(length,1024),)](refs,bitmap,length,nslots,1024,num_warps=4)
-    _read_active[(triton.cdiv(nslots,512),)](bitmap,flags,nslots,512,num_warps=4)
-    prefix=torch.cumsum(flags,0,dtype=torch.int32)
-    n=int(prefix[-1].item())
-    return flags,prefix,n
+    length = refs.numel()
+    bitmap = torch.zeros(
+        (triton.cdiv(nslots, 32),), dtype=torch.int32, device=refs.device
+    )
+    flags = torch.empty((nslots,), dtype=torch.int32, device=refs.device)
+    _mark_selected[(triton.cdiv(length, 1024),)](
+        refs, bitmap, length, nslots, 1024, num_warps=4
+    )
+    _read_active[(triton.cdiv(nslots, 512),)](bitmap, flags, nslots, 512, num_warps=4)
+    prefix = torch.cumsum(flags, 0, dtype=torch.int32)
+    n = int(prefix[-1].item())
+    return flags, prefix, n
 
 
-def bitmap_materialize(refs,nslots,flags,prefix,n):
-    length=refs.numel()
-    out=torch.empty((n,),dtype=torch.int32,device=refs.device)
-    local=torch.empty_like(refs)
-    _pack_active[(triton.cdiv(nslots,512),)](prefix,flags,out,nslots,512,num_warps=4)
-    _remap_active[(triton.cdiv(length,1024),)](refs,prefix,local,length,nslots,1024,num_warps=4)
-    return out,local
+def bitmap_materialize(refs, nslots, flags, prefix, n):
+    length = refs.numel()
+    out = torch.empty((n,), dtype=torch.int32, device=refs.device)
+    local = torch.empty_like(refs)
+    _pack_active[(triton.cdiv(nslots, 512),)](
+        prefix, flags, out, nslots, 512, num_warps=4
+    )
+    _remap_active[(triton.cdiv(length, 1024),)](
+        refs, prefix, local, length, nslots, 1024, num_warps=4
+    )
+    return out, local
 
 
 def compact_bitmap(refs, nslots):
     """Exact physical remap using a bounded bitmap instead of sorting all references."""
-    flags,prefix,n=bitmap_plan(refs,nslots)
-    return bitmap_materialize(refs,nslots,flags,prefix,n)
+    flags, prefix, n = bitmap_plan(refs, nslots)
+    return bitmap_materialize(refs, nslots, flags, prefix, n)
 
 
 def build_logical_refs(context, q_rows, coherent, device):
@@ -158,7 +190,9 @@ def build_logical_refs(context, q_rows, coherent, device):
     pos = context - q_rows + i
     tail = (pos // 4 * 4)[:, None] + four
     tail = torch.where(tail <= pos[:, None], tail, -1)
-    extra = torch.full((q_rows, TOPK_WIDTH - 2052), -1, dtype=torch.int32, device=device)
+    extra = torch.full(
+        (q_rows, TOPK_WIDTH - 2052), -1, dtype=torch.int32, device=device
+    )
     return torch.cat((historical, tail, extra), dim=1)
 
 
@@ -205,17 +239,22 @@ def time_call(call):
     peak_delta = torch.cuda.max_memory_allocated() - initial
     del result
     return dict(
-        wall_ms=walls, device_span_ms=devices, median_wall_ms=median(walls),
-        median_device_span_ms=median(devices), peak_delta_bytes=peak_delta,
+        wall_ms=walls,
+        device_span_ms=devices,
+        median_wall_ms=median(walls),
+        median_device_span_ms=median(devices),
+        peak_delta_bytes=peak_delta,
     )
 
 
-def main(context=CTX, q_sizes=(256,1024), *, large=False):
+def main(context=CTX, q_sizes=(256, 1024), *, large=False):
     from flash_mla.flash_mla_interface import flash_mla_with_kvcache, get_mla_metadata
     from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
         run_sage21_masked_mha_ctk64,
     )
-    from vllm_metax.v1.attention.ops.mla_kv_int8_656 import concat_and_cache_mla_int8_656
+    from vllm_metax.v1.attention.ops.mla_kv_int8_656 import (
+        concat_and_cache_mla_int8_656,
+    )
 
     if torch.cuda.device_count() != 1 or "C550" not in torch.cuda.get_device_name(0):
         raise RuntimeError("the pilot requires the isolated C550 GPU")
@@ -224,7 +263,7 @@ def main(context=CTX, q_sizes=(256,1024), *, large=False):
     torch.manual_seed(512940)
     sm_scale = HEAD_DIM**-0.5
     phases = ("compact", "read_upcast", "kv_projection", "attention_and_mask")
-    whole_chunk=large or os.environ.get("KERNVANE_MASKED_MHA_COMPACT_CHUNK")=="1"
+    whole_chunk = large or os.environ.get("KERNVANE_MASKED_MHA_COMPACT_CHUNK") == "1"
 
     def emit(**row):
         print(json.dumps(row), flush=True)
@@ -234,9 +273,11 @@ def main(context=CTX, q_sizes=(256,1024), *, large=False):
     wk = weight[:, :HEAD_DIM].contiguous()
     wv = weight[:, HEAD_DIM:].transpose(1, 2).contiguous()
     page_table = torch.randperm(context // PAGE, dtype=torch.int32, device=device)
-    cache = torch.empty((context // PAGE, PAGE, SLOT_BYTES), dtype=torch.int8, device=device)
+    cache = torch.empty(
+        (context // PAGE, PAGE, SLOT_BYTES), dtype=torch.int8, device=device
+    )
     for start in range(0, context, 4096):
-        n=min(4096,context-start)
+        n = min(4096, context - start)
         data = torch.empty((n, LATENT), dtype=dtype, device=device).normal_(std=0.65)
         positions = torch.arange(start, start + n, dtype=torch.int32, device=device)
         slots = physical_refs(positions, page_table)
@@ -252,15 +293,19 @@ def main(context=CTX, q_sizes=(256,1024), *, large=False):
             integer = record[:, :LATENT].reshape(-1, 4, 128).float()
             scales = record[:, LATENT:528].contiguous().view(torch.float32)
             latent = (integer * scales.unsqueeze(-1)).reshape(-1, LATENT).to(dtype)
-            kv = torch.nn.functional.linear(latent.float(), weight.flatten(0, 1).float())
+            kv = torch.nn.functional.linear(
+                latent.float(), weight.flatten(0, 1).float()
+            )
             k, v = kv.reshape(-1, HEADS, 2 * HEAD_DIM).split(HEAD_DIM, dim=-1)
             logits = torch.einsum("hd,nhd->hn", q[i].float(), k) * sm_scale
             out.append(torch.einsum("hn,nhd->hd", logits.softmax(dim=-1), v))
         return torch.stack(out)
 
     for q_rows in q_sizes:
-        q = torch.empty((q_rows, HEADS, HEAD_DIM), dtype=dtype, device=device).normal_(std=.7)
-        group_rows=q_rows if whole_chunk else QUERY_TILE
+        q = torch.empty((q_rows, HEADS, HEAD_DIM), dtype=dtype, device=device).normal_(
+            std=0.7
+        )
+        group_rows = q_rows if whole_chunk else QUERY_TILE
         cu_q = torch.tensor([0, group_rows], dtype=torch.int32, device=device)
         for fixture in ("coherent", "scattered"):
             logical = build_logical_refs(context, q_rows, fixture == "coherent", device)
@@ -268,30 +313,59 @@ def main(context=CTX, q_sizes=(256,1024), *, large=False):
             samples = [0, q_rows // 2, q_rows - 1]
             expected = oracle(q, refs, samples)
             metadata, _ = get_mla_metadata()
-            native_out = torch.empty((1, q_rows, PADDED_HEADS, LATENT), dtype=dtype, device=device)
+            native_out = torch.empty(
+                (1, q_rows, PADDED_HEADS, LATENT), dtype=dtype, device=device
+            )
 
-            def current():
+            def current(
+                q=q, q_rows=q_rows, metadata=metadata, refs=refs, native_out=native_out
+            ):
                 q_latent = torch.bmm(q.transpose(0, 1), wk).transpose(0, 1)
-                padded = torch.zeros((1, q_rows, PADDED_HEADS, 576), dtype=dtype, device=device)
+                padded = torch.zeros(
+                    (1, q_rows, PADDED_HEADS, 576), dtype=dtype, device=device
+                )
                 padded[0, :, :HEADS, :LATENT] = q_latent
                 raw, _lse = flash_mla_with_kvcache(
-                    q=padded, k_cache=cache.unsqueeze(-2), block_table=None,
-                    cache_seqlens=None, head_dim_v=LATENT, tile_scheduler_metadata=metadata,
-                    is_fp8_kvcache=True, indices=refs[None], softmax_scale=sm_scale,
+                    q=padded,
+                    k_cache=cache.unsqueeze(-2),
+                    block_table=None,
+                    cache_seqlens=None,
+                    head_dim_v=LATENT,
+                    tile_scheduler_metadata=metadata,
+                    is_fp8_kvcache=True,
+                    indices=refs[None],
+                    softmax_scale=sm_scale,
                     out=native_out,
                 )
-                return torch.bmm(raw[0, :, :HEADS].transpose(0, 1).contiguous(), wv).transpose(0, 1)
+                return torch.bmm(
+                    raw[0, :, :HEADS].transpose(0, 1).contiguous(), wv
+                ).transpose(0, 1)
 
-            old=stats(current()[samples],expected)
+            old = stats(current()[samples], expected)
             if not qualifies(old):
-                emit(event="native_numerical_mismatch",q_rows=q_rows,fixture=fixture,context=context,numeric=old)
-                raise RuntimeError("the native INT8 MLA baseline must match its independent oracle")
-            emit(event="masked_int8_screen",arm="native_int8_sparse_mla",q_rows=q_rows,
-                 fixture=fixture, context=context, numeric=old, **time_call(current))
+                emit(
+                    event="native_numerical_mismatch",
+                    q_rows=q_rows,
+                    fixture=fixture,
+                    context=context,
+                    numeric=old,
+                )
+                raise RuntimeError(
+                    "the native INT8 MLA baseline must match its independent oracle"
+                )
+            emit(
+                event="masked_int8_screen",
+                arm="native_int8_sparse_mla",
+                q_rows=q_rows,
+                fixture=fixture,
+                context=context,
+                numeric=old,
+                **time_call(current),
+            )
 
             cover = []
             for i in range(0, q_rows, group_rows):
-                inp=refs[i:i+group_rows]
+                inp = refs[i : i + group_rows]
                 slots, remap = compact_references(inp, context)
                 cover.append(slots.numel())
                 if not torch.equal(
@@ -300,81 +374,130 @@ def main(context=CTX, q_sizes=(256,1024), *, large=False):
                 ):
                     raise RuntimeError("compaction changed physical membership")
                 if whole_chunk:
-                    alt,alt_remap=compact_bitmap(inp,context)
-                    if not torch.equal(slots,alt) or not torch.equal(remap,alt_remap):
+                    alt, alt_remap = compact_bitmap(inp, context)
+                    if not torch.equal(slots, alt) or not torch.equal(remap, alt_remap):
                         raise RuntimeError("bitmap and stable reindexing disagreed")
-            emit(event="masked_int8_selection_density",q_rows=q_rows,context=context,
-                 fixture=fixture,query_tile=group_rows,
-                 projected_rows_per_tile=cover,all_history_rows=context)
-            if any(n<=0 or n>MAX_SELECTED_PER_TILE for n in cover):
+            emit(
+                event="masked_int8_selection_density",
+                q_rows=q_rows,
+                context=context,
+                fixture=fixture,
+                query_tile=group_rows,
+                projected_rows_per_tile=cover,
+                all_history_rows=context,
+            )
+            if any(n <= 0 or n > MAX_SELECTED_PER_TILE for n in cover):
                 # Bounded workspace: do not materialize a dense expanded cache.
-                emit(event="masked_int8_fallback",q_rows=q_rows,fixture=fixture,context=context,
-                     reason="tile_projection_budget",max_selected=MAX_SELECTED_PER_TILE)
+                emit(
+                    event="masked_int8_fallback",
+                    q_rows=q_rows,
+                    fixture=fixture,
+                    context=context,
+                    reason="tile_projection_budget",
+                    max_selected=MAX_SELECTED_PER_TILE,
+                )
                 continue
 
-            def candidate(compact,profile=None):
-                outputs=[]
+            def candidate(
+                compact,
+                profile=None,
+                *,
+                q=q,
+                refs=refs,
+                q_rows=q_rows,
+                group_rows=group_rows,
+                cu_q=cu_q,
+            ):
+                outputs = []
                 for i in range(0, q_rows, group_rows):
-                    marks=[]
+                    marks: list[torch.cuda.Event] = []
 
-                    def boundary():
+                    def boundary(marks=marks):
                         if profile is not None:
-                            event=torch.cuda.Event(enable_timing=True)
+                            event = torch.cuda.Event(enable_timing=True)
                             event.record()
                             marks.append(event)
 
                     boundary()
-                    selected, local=compact(refs[i:i+group_rows],context)
+                    selected, local = compact(refs[i : i + group_rows], context)
                     boundary()
-                    latent=gather_selected(cache,selected)
+                    latent = gather_selected(cache, selected)
                     boundary()
-                    packed=torch.nn.functional.linear(latent,weight.flatten(0,1))
-                    k,v=packed.reshape(-1,HEADS,2*HEAD_DIM).split(HEAD_DIM,dim=-1)
+                    packed = torch.nn.functional.linear(latent, weight.flatten(0, 1))
+                    k, v = packed.reshape(-1, HEADS, 2 * HEAD_DIM).split(
+                        HEAD_DIM, dim=-1
+                    )
                     boundary()
-                    n=selected.numel()
-                    cu_k=torch.tensor([0,n],dtype=torch.int32,device=device)
-                    result=run_sage21_masked_mha_ctk64(
-                        q=q[i:i+group_rows], k=k, v=v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
-                        max_seqlen_q=group_rows, max_seqlen_k=n, topk_per_req=[local],
-                        q_lens=[group_rows], sm_scale=sm_scale,
+                    n = selected.numel()
+                    cu_k = torch.tensor([0, n], dtype=torch.int32, device=device)
+                    result = run_sage21_masked_mha_ctk64(
+                        q=q[i : i + group_rows],
+                        k=k,
+                        v=v,
+                        cu_seqlens_q=cu_q,
+                        cu_seqlens_k=cu_k,
+                        max_seqlen_q=group_rows,
+                        max_seqlen_k=n,
+                        topk_per_req=[local],
+                        q_lens=[group_rows],
+                        sm_scale=sm_scale,
                         causal=False,  # the exact input set is already causal
                     )
                     boundary()
                     if profile is not None:
                         profile.append(marks)
                     outputs.append(result)
-                return torch.cat(outputs,dim=0)
+                return torch.cat(outputs, dim=0)
 
-            arms=(("compact_int8_then_bf16_masked_mha",compact_references),)
+            arms: tuple[tuple[str, Callable], ...] = (
+                ("compact_int8_then_bf16_masked_mha", compact_references),
+            )
             if whole_chunk:
-                arms=(("chunk_unique_int8_then_masked_mha",compact_references),
-                      ("chunk_bitmap_int8_then_masked_mha",compact_bitmap))
+                arms = (
+                    ("chunk_unique_int8_then_masked_mha", compact_references),
+                    ("chunk_bitmap_int8_then_masked_mha", compact_bitmap),
+                )
             if large:
-                arms=arms[1:]
-            for arm,compact in arms:
-                actual=candidate(compact)[samples]
-                numeric=stats(actual,expected)
-                against=stats(actual,current()[samples])
+                arms = arms[1:]
+            for arm, compact in arms:
+                actual = candidate(compact)[samples]
+                numeric = stats(actual, expected)
+                against = stats(actual, current()[samples])
                 if not qualifies(numeric) or not qualifies(against):
-                    emit(event="masked_int8_numerical_reject",arm=arm,q_rows=q_rows,
-                         fixture=fixture,context=context,numeric=numeric,vs_native=against)
+                    emit(
+                        event="masked_int8_numerical_reject",
+                        arm=arm,
+                        q_rows=q_rows,
+                        fixture=fixture,
+                        context=context,
+                        numeric=numeric,
+                        vs_native=against,
+                    )
                     continue
-                stage_events=[]
-                candidate(compact,stage_events)
+                stage_events: list[list[torch.cuda.Event]] = []
+                candidate(compact, stage_events)
                 torch.cuda.synchronize()
-                stage_ms={
-                    stage:sum(t[i].elapsed_time(t[i+1]) for t in stage_events)
-                    for i,stage in enumerate(phases)
+                stage_ms = {
+                    stage: sum(t[i].elapsed_time(t[i + 1]) for t in stage_events)
+                    for i, stage in enumerate(phases)
                 }
-                emit(event="masked_int8_screen",arm=arm,q_rows=q_rows,fixture=fixture,
-                     context=context,numeric=numeric,vs_native=against,
-                     measured_device_stage_ms=stage_ms,**time_call(lambda:candidate(compact)))
+                emit(
+                    event="masked_int8_screen",
+                    arm=arm,
+                    q_rows=q_rows,
+                    fixture=fixture,
+                    context=context,
+                    numeric=numeric,
+                    vs_native=against,
+                    measured_device_stage_ms=stage_ms,
+                    **time_call(lambda compact=compact: candidate(compact)),
+                )
 
 
 def run_screen():
     with torch.inference_mode():
-        if os.environ.get("KERNVANE_MASKED_MHA_LONG")=="1":
-            for context in (131072,262144,524288):
-                main(context,(1024,),large=True)
+        if os.environ.get("KERNVANE_MASKED_MHA_LONG") == "1":
+            for context in (131072, 262144, 524288):
+                main(context, (1024,), large=True)
         else:
             main()
