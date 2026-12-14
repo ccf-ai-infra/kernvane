@@ -771,42 +771,9 @@ def _get_masked_mha_ext() -> Any:
     global _MASKED_MHA_EXT
     if _MASKED_MHA_EXT is not None:
         return _MASKED_MHA_EXT
-    try:
-        from vllm_metax.models.glm5next.metax import (  # type: ignore[attr-defined]
-            _sage21_masked_mha_ctk64,
-        )
+    from vllm_metax.ops.attention.mla import load_masked_mha_ctk64_ext
 
-        _MASKED_MHA_EXT = _sage21_masked_mha_ctk64
-        return _MASKED_MHA_EXT
-    except ImportError:
-        pass
-
-    from torch.utils.cpp_extension import load
-
-    cu_path = Path(__file__).resolve().parent / "csrc" / "sage21_masked_mha_ctk64.cu"
-    maca_path = os.environ.get("MACA_PATH", "/opt/maca")
-    include_paths = [
-        path
-        for path in (
-            os.path.join(maca_path, "include"),
-            os.path.join(maca_path, "tools", "cu-bridge", "include"),
-        )
-        if os.path.isdir(path)
-    ]
-    _MASKED_MHA_EXT = load(
-        name="_sage21_masked_mha_ctk64",
-        sources=[str(cu_path)],
-        extra_include_paths=include_paths,
-        extra_cuda_cflags=[
-            "-O3",
-            "-std=c++17",
-            "-U__CUDA_NO_HALF_OPERATORS__",
-            "-U__CUDA_NO_HALF_CONVERSIONS__",
-            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
-            "-U__CUDA_NO_HALF2_OPERATORS__",
-        ],
-        verbose=False,
-    )
+    _MASKED_MHA_EXT = load_masked_mha_ctk64_ext()
     return _MASKED_MHA_EXT
 
 

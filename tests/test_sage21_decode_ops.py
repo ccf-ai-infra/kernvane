@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_DIR = REPO_ROOT / "vllm_metax/models/glm5next/metax/csrc"
+CSRC_DIR = REPO_ROOT / "vllm_metax/ops/csrc"
 _MOD_PATH = REPO_ROOT / "vllm_metax/ops/c550_decode_ops.py"
 _SPEC = importlib.util.spec_from_file_location("c550_decode_ops", _MOD_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
@@ -56,15 +56,15 @@ def test_autotune_config_lookup(
 
 
 def test_csrc_primitives_and_kernels_present() -> None:
-    prim = (CSRC_DIR / "c550_primitives.cuh").read_text(encoding="utf-8")
-    cu = (CSRC_DIR / "sage21_decode_ops.cu").read_text(encoding="utf-8")
+    prim = (CSRC_DIR / "common/c550_primitives.cuh").read_text(encoding="utf-8")
+    cu = (CSRC_DIR / "c550_decode_ops.cu").read_text(encoding="utf-8")
 
     assert "constexpr int WARP_SIZE = 64;" in prim
     assert "small_m_bf16_gemv_fp32_kernel" in prim
     assert "warp_reduce_sum" in prim
     assert "warp_reduce_max" in prim
 
-    assert '#include "c550_primitives.cuh"' in cu
+    assert '#include "common/c550_primitives.cuh"' in cu
     assert "fused_gate_linear_fp32" in cu
     assert "fused_silu_mul_clamp_int8_quant" in cu
     assert "fused_rmsnorm_int8_quant" in cu
@@ -219,7 +219,7 @@ def test_int8_kv_656_source_and_opt_in_contract() -> None:
 def test_general_gate_linear_mma_contract() -> None:
     assert dop.MAX_GATE_LINEAR_M == 64
 
-    cu = (CSRC_DIR / "sage21_decode_ops.cu").read_text(encoding="utf-8")
+    cu = (CSRC_DIR / "c550_decode_ops.cu").read_text(encoding="utf-8")
     assert "fused_gate_linear_fp32_mma_v3_kernel" in cu
     assert "fused_gate_reduce_sk_kernel" in cu
     assert "if (M >= 8 && (K % 256 == 0) && (K >= 2048))" in cu
@@ -237,7 +237,7 @@ def test_general_gate_linear_mma_contract() -> None:
 
 
 def test_universal_fused_ops_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    cu = (CSRC_DIR / "sage21_decode_ops.cu").read_text(encoding="utf-8")
+    cu = (CSRC_DIR / "c550_decode_ops.cu").read_text(encoding="utf-8")
     for sym in (
         "silu_mul_int8_quant_d256_kernel",
         "silu_mul_int8_quant_w64_vec8_kernel",

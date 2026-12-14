@@ -10,7 +10,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
-#include "c550_primitives.cuh"
+#include "common/c550_primitives.cuh"
 
 using namespace kernvane::c550;
 
