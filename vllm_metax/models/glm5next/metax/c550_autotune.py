@@ -14,32 +14,28 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 from pathlib import Path
 from typing import Callable
 
 import torch
 import torch.nn.functional as F
 
-CSRC_DIR = Path(__file__).resolve().parent / "csrc"
-DEFAULT_SO_DEST = Path(__file__).resolve().parent / "_sage21_decode_ops.so"
+from vllm_metax.ops._build import (
+    CSRC_DIR,
+    DECODE_OPS_DEFAULT_SO,
+    build_decode_ops_ext,
+)
+
+DEFAULT_SO_DEST = DECODE_OPS_DEFAULT_SO
 CANDIDATE_BLOCK_THREADS = (128, 256, 512)
 
 
 def build_extension(build_dir: Path, install: bool = False):
-    from torch.utils.cpp_extension import load
-
-    build_dir.mkdir(parents=True, exist_ok=True)
-    ext = load(
-        name="_sage21_decode_ops",
-        sources=[str(CSRC_DIR / "sage21_decode_ops.cu")],
-        build_directory=str(build_dir),
-        extra_cuda_cflags=["-O3"],
-        verbose=False,
+    return build_decode_ops_ext(
+        build_dir=build_dir,
+        install=install,
+        install_dest=DEFAULT_SO_DEST,
     )
-    if install:
-        shutil.copy2(ext.__file__, DEFAULT_SO_DEST)
-    return ext
 
 
 def _bench_us(fn: Callable[[], object], warmup: int = 30, iters: int = 200) -> float:

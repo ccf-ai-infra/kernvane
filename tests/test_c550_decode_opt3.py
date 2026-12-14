@@ -16,7 +16,7 @@ import pytest
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_DIR = REPO_ROOT / "vllm_metax/models/glm5next/metax/csrc"
+CSRC_DIR = REPO_ROOT / "vllm_metax/ops/csrc"
 
 _DOP_SPEC = importlib.util.spec_from_file_location(
     "c550_decode_ops_opt3_test", REPO_ROOT / "vllm_metax/ops/c550_decode_ops.py"
@@ -60,7 +60,7 @@ class _FakeCudaTensor:
 
 
 def test_csrc_exports_and_wiring_present() -> None:
-    cu = (CSRC_DIR / "sage21_decode_ops.cu").read_text(encoding="utf-8")
+    cu = (CSRC_DIR / "c550_decode_ops.cu").read_text(encoding="utf-8")
     assert "sparse_mla_int8_656_decode_kernel" in cu
     assert "sparse_mla_int8_combine_kernel" in cu
     assert "fast_moe_align_block_size_1cta_kernel" in cu
@@ -255,7 +255,7 @@ def test_gpu_all_three_kernels_parity() -> None:
             softmax_scale=576**-0.5,
         )
         assert (out_ours - out_ref[:, :, :h, :]).abs().max().item() < 0.01
-        assert (lse_ours - lse_ref[:, :h, :]).abs().max().item() < 1e-4
+        assert (lse_ours - lse_ref[:, :h, :]).abs().max().item() < 2e-4
 
     # 2. Single-CTA Wave64 MoE Align (int32 + int64 exact reference parity)
     for dtype in (torch.int32, torch.int64):

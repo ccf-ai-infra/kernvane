@@ -14,12 +14,19 @@ Optional per-shape ``block_threads`` dispatch table can be provided via
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
 
 import torch
+
+logger = logging.getLogger(__name__)
+
+CSRC_DIR = Path(__file__).resolve().parent / "csrc"
+CSRC_PATH = CSRC_DIR / "c550_decode_ops.cu"
 
 _EXT: Any = None
 _EXT_TRIED: bool = False
@@ -108,23 +115,90 @@ def select_block_threads(op_name: str, shape_key: str, default: int = 256) -> in
     return cfg.get(f"{op_name}:{shape_key}", cfg.get(op_name, default))
 
 
+def _get_build_helper() -> Any | None:
+    try:
+        from vllm_metax.ops import _build
+
+        return _build
+    except Exception:
+        build_py = Path(__file__).resolve().parent / "_build.py"
+        if not build_py.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_c550_ops_build", build_py)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def _try_load_cached_decode_ext(build_helper: Any) -> Any | None:
+    if not CSRC_PATH.is_file():
+        return None
+    src_hash = build_helper.compute_sources_sha256([CSRC_PATH])
+    cache_dir = build_helper.get_kernvane_cache_dir("c550_decode") / src_hash
+    if not cache_dir.is_dir():
+        return None
+    for so_file in sorted(cache_dir.glob("_c550_decode_ops*.so")):
+        spec = importlib.util.spec_from_file_location("_c550_decode_ops", so_file)
+        if spec is None or spec.loader is None:
+            continue
+        try:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception as exc:
+            logger.warning("Failed to load cached extension %s: %s", so_file, exc)
+    return None
+
+
 def get_decode_ops_ext() -> Any | None:
-    """Return the compiled C550 decode ops extension if available."""
+    """Return the compiled C550 decode ops extension if available.
+
+    Prefers a source-hash-verified extension over any stale prebuilt ``.so``.
+    """
     global _EXT, _EXT_TRIED
     if _EXT_TRIED:
         return _EXT
     _EXT_TRIED = True
+
+    build_helper = _get_build_helper()
+    stale_fallback: Any = None
+
     for mod_name in (
         "vllm_metax.ops._c550_decode_ops",
         "vllm_metax.models.glm5next.metax._sage21_decode_ops",
     ):
         try:
-            _EXT = importlib.import_module(mod_name)
-            return _EXT
+            mod = importlib.import_module(mod_name)
         except ImportError:
             continue
-    _EXT = None
-    return None
+        mod_file = getattr(mod, "__file__", None)
+        if build_helper is not None and mod_file and CSRC_PATH.is_file():
+            fresh, reason = build_helper.check_prebuilt_so_freshness(
+                Path(mod_file), [CSRC_PATH]
+            )
+            if not fresh:
+                logger.warning(
+                    "Prebuilt decode extension %s is stale (%s). "
+                    "Rebuild with: python -m vllm_metax.ops._build --decode --install",
+                    mod_file,
+                    reason,
+                )
+                if stale_fallback is None:
+                    stale_fallback = mod
+                continue
+        _EXT = mod
+        return _EXT
+
+    if build_helper is not None:
+        cached = _try_load_cached_decode_ext(build_helper)
+        if cached is not None:
+            _EXT = cached
+            return _EXT
+
+    _EXT = stale_fallback
+    return _EXT
 
 
 def can_use_rmsnorm_bf16(

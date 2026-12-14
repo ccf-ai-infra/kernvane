@@ -23,6 +23,7 @@ import argparse
 import ctypes
 import fcntl
 import hashlib
+import importlib.util
 import logging
 import os
 import shutil
@@ -190,6 +191,23 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
+def _get_build_helper() -> Any | None:
+    try:
+        from vllm_metax.ops import _build
+
+        return _build
+    except Exception:
+        build_py = Path(__file__).resolve().parent / "_build.py"
+        if not build_py.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_c550_ops_build", build_py)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
 def build_moe_kda_so(dest_path: Path | None = None) -> Path:
     """Compile ``c550_moe_kda_ops.cu`` with ``mxcc`` into a shared library."""
     mxcc = _find_mxcc()
@@ -198,8 +216,13 @@ def build_moe_kda_so(dest_path: Path | None = None) -> Path:
     if not CSRC_PATH.is_file():
         raise FileNotFoundError(f"Kernel source not found: {CSRC_PATH}")
 
-    src_bytes = CSRC_PATH.read_bytes()
-    src_hash = hashlib.sha256(src_bytes).hexdigest()[:12]
+    build_helper = _get_build_helper()
+    if build_helper is not None:
+        full_hash = build_helper.compute_sources_sha256([CSRC_PATH])
+        src_hash = full_hash[:12]
+    else:
+        full_hash = hashlib.sha256(CSRC_PATH.read_bytes()).hexdigest()[:16]
+        src_hash = full_hash[:12]
 
     if dest_path is None:
         cache_root = (
@@ -218,7 +241,14 @@ def build_moe_kda_so(dest_path: Path | None = None) -> Path:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
         try:
             if dest_path.is_file() and dest_path.stat().st_size > 0:
-                return dest_path
+                if build_helper is not None:
+                    fresh, _ = build_helper.check_prebuilt_so_freshness(
+                        dest_path, [CSRC_PATH]
+                    )
+                    if fresh:
+                        return dest_path
+                else:
+                    return dest_path
             tmp_so = dest_path.with_name(f"{dest_path.name}.{os.getpid()}.tmp")
             maca_path = os.environ.get("MACA_PATH", "/opt/maca")
             cmd = [
@@ -246,6 +276,8 @@ def build_moe_kda_so(dest_path: Path | None = None) -> Path:
                     f"mxcc build failed (rc={proc.returncode}): {proc.stderr[-1000:]}"
                 )
             os.replace(tmp_so, dest_path)
+            if build_helper is not None:
+                build_helper.write_sidecar_hash(dest_path, full_hash)
             return dest_path
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
@@ -258,32 +290,72 @@ def get_moe_kda_lib() -> ctypes.CDLL | None:
         return _LIB
     _LIB_TRIED = True
 
-    so_candidates: list[Path] = []
+    build_helper = _get_build_helper()
+    auto_build = (
+        _env_flag_enabled("KERNVANE_C550_MOE_KDA_AUTO_BUILD", "1")
+        and _find_mxcc() is not None
+        and CSRC_PATH.is_file()
+    )
+
     env_so = os.environ.get("KERNVANE_C550_MOE_KDA_SO", "").strip()
     if env_so:
-        so_candidates.append(Path(env_so))
-    so_candidates.append(DEFAULT_SO_PATH)
-
-    for candidate in so_candidates:
+        candidate = Path(env_so)
         if candidate.is_file():
+            if build_helper is not None and CSRC_PATH.is_file():
+                fresh, reason = build_helper.check_prebuilt_so_freshness(
+                    candidate, [CSRC_PATH]
+                )
+                if not fresh:
+                    logger.warning(
+                        "Explicit KERNVANE_C550_MOE_KDA_SO=%s appears stale (%s).",
+                        candidate,
+                        reason,
+                    )
             try:
                 _LIB = _configure_lib_signatures(ctypes.CDLL(str(candidate)))
                 return _LIB
             except OSError as exc:
                 logger.warning("Failed to load %s: %s", candidate, exc)
 
-    if not _env_flag_enabled("KERNVANE_C550_MOE_KDA_AUTO_BUILD", "1"):
-        return None
-    if _find_mxcc() is None or not CSRC_PATH.is_file():
-        return None
+    stale_default: Path | None = None
+    if DEFAULT_SO_PATH.is_file():
+        is_fresh = True
+        if build_helper is not None and CSRC_PATH.is_file():
+            is_fresh, reason = build_helper.check_prebuilt_so_freshness(
+                DEFAULT_SO_PATH, [CSRC_PATH]
+            )
+            if not is_fresh:
+                logger.warning(
+                    "Prebuilt %s is stale (%s); %s",
+                    DEFAULT_SO_PATH,
+                    reason,
+                    "rebuilding fresh library into cache."
+                    if auto_build
+                    else "auto-build unavailable, falling back to prebuilt library.",
+                )
+                stale_default = DEFAULT_SO_PATH
+        if is_fresh:
+            try:
+                _LIB = _configure_lib_signatures(ctypes.CDLL(str(DEFAULT_SO_PATH)))
+                return _LIB
+            except OSError as exc:
+                logger.warning("Failed to load %s: %s", DEFAULT_SO_PATH, exc)
 
-    try:
-        built_so = build_moe_kda_so()
-        _LIB = _configure_lib_signatures(ctypes.CDLL(str(built_so)))
-        return _LIB
-    except Exception as exc:
-        logger.warning("On-demand build of c550_moe_kda_ops failed: %s", exc)
-        return None
+    if auto_build:
+        try:
+            built_so = build_moe_kda_so()
+            _LIB = _configure_lib_signatures(ctypes.CDLL(str(built_so)))
+            return _LIB
+        except Exception as exc:
+            logger.warning("On-demand build of c550_moe_kda_ops failed: %s", exc)
+
+    if stale_default is not None:
+        try:
+            _LIB = _configure_lib_signatures(ctypes.CDLL(str(stale_default)))
+            return _LIB
+        except OSError as exc:
+            logger.warning("Failed to load %s: %s", stale_default, exc)
+    return None
 
 
 # ---------------------------------------------------------------------------
