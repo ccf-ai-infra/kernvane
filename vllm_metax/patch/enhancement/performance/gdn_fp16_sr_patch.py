@@ -187,6 +187,7 @@ def _mamba_base_get_kv_cache_spec_metax(
         isinstance(spec, MambaSpec)
         and spec.num_speculative_blocks > 0
         and _is_supported_gdn_spec_blks0_layer(self)
+        and metax_envs.VLLM_METAX_GDN_MTP_TRITON
         and wy_spec_blks0_enabled()
         and vllm_config.cache_config.mamba_cache_mode == "align"
         and _wy_covers_scheduler_limits(vllm_config)
@@ -1726,6 +1727,13 @@ def _postprocess_mamba_align_metax_kernel(
     )
 
 
+def _use_single_slot_align(ctx: Any) -> bool:
+    # The worker allocates [groups, requests, 1 + num_speculative_blocks].
+    # Only specialize its copy kernels when the single-slot request was granted.
+    indices = ctx.aligned_state_indices
+    return wy_spec_blks0_enabled() and indices is not None and indices.shape[-1] == 1
+
+
 _ORIG_RUN_FUSED_PRECOPY = (
     _worker_mamba_utils_mod.MambaSpecDecodeGPUContext.run_fused_precopy
 )
@@ -1746,7 +1754,7 @@ def _run_fused_precopy_metax(
     token_bias_gpu: torch.Tensor,
     idx_mapping: torch.Tensor | None,
 ) -> None:
-    if not wy_spec_blks0_enabled():
+    if not _use_single_slot_align(self):
         return _ORIG_RUN_FUSED_PRECOPY(
             self, num_reqs, state_idx_gpu, src_col_gpu, token_bias_gpu, idx_mapping
         )
@@ -1790,7 +1798,7 @@ def _run_fused_postprocess_align_metax(
     new_num_computed_tokens_gpu: torch.Tensor,
     idx_mapping: torch.Tensor,
 ) -> None:
-    if not wy_spec_blks0_enabled():
+    if not _use_single_slot_align(self):
         return _ORIG_RUN_FUSED_POSTPROCESS_ALIGN(
             self,
             num_reqs,

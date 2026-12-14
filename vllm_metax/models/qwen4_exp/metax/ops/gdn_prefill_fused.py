@@ -7,6 +7,7 @@ HBM roundtrip + 30 extra Triton launches) with a single 128-bit coalesced [16, 1
 matching both kernels' exact BF16*BF16->FP32 accumulation, SiLU->BF16 rounding, and [16, 128]
 num_warps=4 L2-norm reduction order (0 bit diffs across all shapes and seqlen >= 1).
 """
+
 from __future__ import annotations
 
 import os
@@ -229,18 +230,33 @@ def _fused_conv1d_post_conv_f2_kernel(
         # Update conv_state (state_len = 3); col0/col1/col2 already zeroed when !load_init
         tl.debug_barrier()
         if seqlen >= 3:
-            tl.store(cs_base + 0 * stride_istate_tok, tl.load(x_base + (seqlen - 3) * stride_x_tok))
-            tl.store(cs_base + 1 * stride_istate_tok, tl.load(x_base + (seqlen - 2) * stride_x_tok))
-            tl.store(cs_base + 2 * stride_istate_tok, tl.load(x_base + (seqlen - 1) * stride_x_tok))
+            tl.store(
+                cs_base + 0 * stride_istate_tok,
+                tl.load(x_base + (seqlen - 3) * stride_x_tok),
+            )
+            tl.store(
+                cs_base + 1 * stride_istate_tok,
+                tl.load(x_base + (seqlen - 2) * stride_x_tok),
+            )
+            tl.store(
+                cs_base + 2 * stride_istate_tok,
+                tl.load(x_base + (seqlen - 1) * stride_x_tok),
+            )
         else:
             if seqlen == 2:
                 tl.store(cs_base + 0 * stride_istate_tok, col2)
-                tl.store(cs_base + 1 * stride_istate_tok, tl.load(x_base + 0 * stride_x_tok))
-                tl.store(cs_base + 2 * stride_istate_tok, tl.load(x_base + 1 * stride_x_tok))
+                tl.store(
+                    cs_base + 1 * stride_istate_tok, tl.load(x_base + 0 * stride_x_tok)
+                )
+                tl.store(
+                    cs_base + 2 * stride_istate_tok, tl.load(x_base + 1 * stride_x_tok)
+                )
             else:
                 tl.store(cs_base + 0 * stride_istate_tok, col1)
                 tl.store(cs_base + 1 * stride_istate_tok, col2)
-                tl.store(cs_base + 2 * stride_istate_tok, tl.load(x_base + 0 * stride_x_tok))
+                tl.store(
+                    cs_base + 2 * stride_istate_tok, tl.load(x_base + 0 * stride_x_tok)
+                )
     else:
         prior = x_base + (token_offset - 1) * stride_x_tok
         col2 = tl.load(prior, cache_modifier=".ca")
@@ -307,7 +323,9 @@ def _fused_conv1d_post_conv_f2_kernel(
         sp = tl.where(x_sp <= SOFTPLUS_THRESHOLD, sp, x_sp)
         g_2d = neg_exp_A[None, :] * sp
         beta_2d = tl.sigmoid(b_2d)
-        tl.store(g_ptr + t_vec[:, None] * 32 + hv16[None, :], g_2d, mask=mask_m[:, None])
+        tl.store(
+            g_ptr + t_vec[:, None] * 32 + hv16[None, :], g_2d, mask=mask_m[:, None]
+        )
         tl.store(
             beta_ptr + t_vec[:, None] * 32 + hv16[None, :],
             beta_2d,

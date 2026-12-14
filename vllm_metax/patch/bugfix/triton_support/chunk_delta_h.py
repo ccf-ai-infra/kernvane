@@ -363,9 +363,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             ht_base = ht + i_nh.to(tl.int64) * V * K
 
         if USE_SR:
-            token_pos = (
-                tl.load(seq_lens + i_n * stride_seq_lens) if HAS_SEQ_LENS else T
-            )
+            token_pos = tl.load(seq_lens + i_n * stride_seq_lens) if HAS_SEQ_LENS else T
             seed_u32 = _sr_mix_seed(token_pos, layer_id)
             head_elem_base = (i_h * V * K).to(tl.uint32)
         else:

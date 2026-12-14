@@ -106,6 +106,86 @@ def test_gdn_spec_blks0_restricted_to_supported_layers_and_wy_limits(monkeypatch
     assert non_gdn.get_kv_cache_spec(cfg_129_rows).num_speculative_blocks == 3
 
 
+def test_wy_uses_allocated_slots_and_keeps_spec_conv_history(monkeypatch):
+    from vllm_metax.patch.enhancement.performance import gdn_fp16_sr_patch as patch
+
+    monkeypatch.setenv("VLLM_METAX_WY_GDN", "1")
+    monkeypatch.setenv("VLLM_METAX_GDN_WY_SPEC_BLKS0", "1")
+    monkeypatch.setenv("VLLM_METAX_GDN_DEFERRED_CONV", "1")
+    ctx = SimpleNamespace(aligned_state_indices=None)
+    assert not patch._use_single_slot_align(ctx)
+    ctx.aligned_state_indices = torch.empty((2, 33, 4), dtype=torch.int32)
+    assert not patch._use_single_slot_align(ctx)
+    ctx.aligned_state_indices = torch.empty((2, 32, 1), dtype=torch.int32)
+    assert patch._use_single_slot_align(ctx)
+    # Temporal state and conv state use different addressing. Until the
+    # deferred conv writer is connected the normal update needs all k slots.
+    layer = SimpleNamespace(
+        tp_size=1,
+        num_k_heads=2,
+        num_v_heads=4,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_size=4,
+        num_spec=3,
+    )
+    conv, _ = patch._qwen_gdn_mod.QwenGatedDeltaNetAttention.get_state_shape(layer)
+    assert sorted(conv) == [6, 1024]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("requests,qlen", [(1, 3), (32, 4), (33, 3), (26, 5)])
+def test_gpu_gdn_multislot_accepted_column(monkeypatch, requests, qlen):
+    """Numerical oracle for WY and direct: q=e0, k=v=0, decay=1/2."""
+    from vllm_metax.patch.enhancement.performance import gdn_mtp_triton as gdn
+
+    monkeypatch.setenv("VLLM_METAX_WY_GDN", "1")
+    monkeypatch.setenv("VLLM_METAX_GDN_WY_SPEC_BLKS0", "1")
+    # Simulate an allocation kept multi-slot due to the configured maximum.
+    # A later, smaller batch can enter WY even if a larger one cannot.
+    deferred = gdn._DeferredGDNState()
+    deferred.hook_registered = True
+    monkeypatch.setattr(gdn, "_DEFERRED_GDN", deferred)
+    device = torch.device("cuda")
+    n = requests * qlen
+    h, hv, d = 2, 4, 128
+    qkv = torch.zeros(n, (2 * h + hv) * d, device=device, dtype=torch.bfloat16)
+    qkv[:, : h * d : d] = 1
+    ab = torch.zeros(n, hv, dtype=qkv.dtype, device=device)
+    zeros = torch.zeros(hv, device=device)
+    slots = torch.arange(1, n + 1, device=device, dtype=torch.int32).view(
+        requests, qlen
+    )
+    accepted = 2 + torch.arange(requests, device=device, dtype=torch.int32) % (qlen - 1)
+    state = torch.full((n + 2, hv, d, d), -7.0, dtype=torch.float16, device=device)
+    # Each physical slot is distinct; col 0 must never win when accepted > 1.
+    state[1:-1, :, :, 0] = slots.flatten().view(n, 1, 1).to(state.dtype)
+    out = gdn.fused_gdn_decode_post_conv_mtp_metax(
+        mixed_qkv=qkv,
+        a=ab,
+        b=ab,
+        A_log=zeros,
+        dt_bias=zeros,
+        state_indices=slots,
+        cu_seqlens=torch.arange(0, n + 1, qlen, device=device, dtype=torch.int32),
+        num_accepted_tokens=accepted,
+        state=state,
+        scale=1.0,
+        layer_id=0,
+        max_query_len=qlen,
+        apply_epilogue=False,
+    )
+    expected = slots.gather(1, (accepted.long() - 1)[:, None]).float() * 0.5
+    first = out[::qlen].float()
+    torch.testing.assert_close(
+        first, expected[:, :, None].expand_as(first), rtol=0.005, atol=0
+    )
+    assert deferred.initialized == (
+        requests <= deferred.MAX_REQS and n <= deferred.MAX_TOKS
+    )
+    assert (state[[0, -1]] == -7).all()
+
+
 def test_patch_decorator_import_orders_and_unrelated_bindings(monkeypatch):
     """Review #4902200106: verify @patch updates pre-imported same-name aliases,
     serves post-patch imports, and preserves unrelated bindings."""
@@ -200,7 +280,9 @@ def test_int8_lm_head_optin_target_sharing_and_real_weight_refresh(monkeypatch):
         copy.quant_method.process_weights_after_loading(copy)
         return copy
 
-    monkeypatch.setattr(online_lm_head, "_quantize_copy", lambda h, q: _make_int8_copy(h))
+    monkeypatch.setattr(
+        online_lm_head, "_quantize_copy", lambda h, q: _make_int8_copy(h)
+    )
     draft_head1 = _make_int8_copy(orig_head1)
     online_lm_head._SOURCES[draft_head1] = (orig_head1, "int8")
 
@@ -213,7 +295,9 @@ def test_int8_lm_head_optin_target_sharing_and_real_weight_refresh(monkeypatch):
     target2 = _Model(orig_head2)
     draft1 = _Model(draft_head1)
 
-    monkeypatch.setattr(int8_lm_head_patch, "_ORIG_LOAD_EAGLE_MODEL", lambda tm, cfg: draft1)
+    monkeypatch.setattr(
+        int8_lm_head_patch, "_ORIG_LOAD_EAGLE_MODEL", lambda tm, cfg: draft1
+    )
     monkeypatch.setattr(eagle_utils, "get_target_lm_head", lambda tm, tlm: tm.lm_head)
     cfg_int8 = SimpleNamespace(
         speculative_config=SimpleNamespace(draft_lm_head_quantization="int8")
@@ -294,6 +378,7 @@ def test_merged_moe_gate_respects_lora_and_rebuilds_on_weight_refresh(monkeypatc
         routed_output_transform=None,
         routed_scaling_factor=1.0,
     )
+
     # Attach callable experts + shared_expert stubs
     class _CallableExperts:
         def __init__(self, gate):
@@ -340,7 +425,9 @@ def test_merged_moe_gate_respects_lora_and_rebuilds_on_weight_refresh(monkeypatc
 
     x = torch.randn(3, 16)
     out1 = block.forward(x)
-    assert torch.allclose(captured_logits[-1], torch.nn.functional.linear(x, block.gate.weight), atol=1e-5)
+    assert torch.allclose(
+        captured_logits[-1], torch.nn.functional.linear(x, block.gate.weight), atol=1e-5
+    )
 
     # In-place weight refresh -> forward() MUST detect Parameter._version change and rebuild!
     with torch.no_grad():
@@ -348,8 +435,12 @@ def test_merged_moe_gate_respects_lora_and_rebuilds_on_weight_refresh(monkeypatc
         block.shared_expert_gate.weight.add_(0.75)
     out2 = block.forward(x)
     assert torch.allclose(block._merged_gate_w[:4], block.gate.weight.data)
-    assert torch.allclose(block._merged_gate_w[4:5], block.shared_expert_gate.weight.data)
-    assert torch.allclose(captured_logits[-1], torch.nn.functional.linear(x, block.gate.weight), atol=1e-5)
+    assert torch.allclose(
+        block._merged_gate_w[4:5], block.shared_expert_gate.weight.data
+    )
+    assert torch.allclose(
+        captured_logits[-1], torch.nn.functional.linear(x, block.gate.weight), atol=1e-5
+    )
     assert not torch.allclose(out1, out2)
 
     # Dynamic LoRA activation -> _restore_unmerged_gates cleanly restores original hooks
@@ -399,7 +490,9 @@ def test_gpu_chunk_delta_h_strided_indices_whole_pool_canary(stride):
     table = torch.full((N + 2, stride), 1, dtype=torch.int32, device=device)
     hi_table = torch.zeros((N + 2, stride), dtype=torch.bool, device=device)
     sl_table = torch.full((N + 2, stride), 999, dtype=torch.int32, device=device)
-    for r, (s, hi, sl) in enumerate(zip(target_slots, has_init_vals, seq_lens_vals)):
+    for r, (s, hi, sl) in enumerate(
+        zip(target_slots, has_init_vals, seq_lens_vals, strict=True)
+    ):
         table[r + 1, col] = s
         hi_table[r + 1, col] = hi
         sl_table[r + 1, col] = sl
@@ -412,8 +505,12 @@ def test_gpu_chunk_delta_h_strided_indices_whole_pool_canary(stride):
 
     # Reference run with contiguous offset-0 tensors
     canary_val = 6.25
-    ref_pool = torch.full((num_slots, H, V, K), canary_val, dtype=torch.float16, device=device)
-    ssm_pool = torch.full((num_slots, H, V, K), canary_val, dtype=torch.float16, device=device)
+    ref_pool = torch.full(
+        (num_slots, H, V, K), canary_val, dtype=torch.float16, device=device
+    )
+    ssm_pool = torch.full(
+        (num_slots, H, V, K), canary_val, dtype=torch.float16, device=device
+    )
     for idx_i, s in enumerate(target_slots):
         val = 0.25 * (idx_i + 1)
         ref_pool[s].fill_(val)
@@ -449,11 +546,13 @@ def test_gpu_chunk_delta_h_strided_indices_whole_pool_canary(stride):
             assert torch.equal(ssm_pool[s], ref_pool[s]), (
                 f"Target slot {s} diverged from contiguous ref for stride={stride}"
             )
-            assert not torch.equal(ssm_pool[s], torch.full_like(ssm_pool[s], canary_val))
-        else:
-            assert torch.equal(
+            assert not torch.equal(
                 ssm_pool[s], torch.full_like(ssm_pool[s], canary_val)
-            ), f"Canary slot {s} corrupted for stride={stride}!"
+            )
+        else:
+            assert torch.equal(ssm_pool[s], torch.full_like(ssm_pool[s], canary_val)), (
+                f"Canary slot {s} corrupted for stride={stride}!"
+            )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
@@ -486,14 +585,18 @@ def test_gpu_wy_thresholds_32_33_reqs_128_129_rows_and_mixed_prefill(monkeypatch
     def _run_batch(num_reqs: int, qlen: int, num_cols: int, accepted_val: int):
         num_toks = num_reqs * qlen
         num_slots = num_reqs * num_cols + 4
-        state = torch.full((num_slots, HV, V, K), 0.125, dtype=torch.float16, device=device)
+        state = torch.full(
+            (num_slots, HV, V, K), 0.125, dtype=torch.float16, device=device
+        )
         # Give each column a distinct value so reading col (accepted-1) vs col 0 differs
         state_indices = torch.arange(
             1, 1 + num_reqs * num_cols, dtype=torch.int32, device=device
         ).view(num_reqs, num_cols)
         for c in range(num_cols):
             state[state_indices[:, c].long()] = 0.1 * (c + 1)
-        mixed_qkv = torch.randn((num_toks, qkv_dim), dtype=torch.bfloat16, device=device) * 0.1
+        mixed_qkv = (
+            torch.randn((num_toks, qkv_dim), dtype=torch.bfloat16, device=device) * 0.1
+        )
         a = torch.randn((num_toks, HV), dtype=torch.bfloat16, device=device) * 0.1
         b = torch.randn((num_toks, HV), dtype=torch.bfloat16, device=device) * 0.1
         cu = torch.arange(0, num_toks + 1, qlen, dtype=torch.int32, device=device)
@@ -526,19 +629,26 @@ def test_gpu_wy_thresholds_32_33_reqs_128_129_rows_and_mixed_prefill(monkeypatch
     assert over_toks_reqs <= max_reqs and over_toks_reqs * over_toks_qlen > max_toks
 
     # 1) Inside WY limits: exact boundary (32 reqs x 4 = 128 on PR2; 32 x 9 = 288 on PR3+)
-    out_32, _, _ = _run_batch(num_reqs=max_reqs, qlen=in_qlen, num_cols=in_qlen, accepted_val=2)
+    out_32, _, _ = _run_batch(
+        num_reqs=max_reqs, qlen=in_qlen, num_cols=in_qlen, accepted_val=2
+    )
     assert torch.isfinite(out_32).all() and out_32.abs().sum().item() > 0.0
 
     # 2) Above MAX_REQS (33 reqs x qlen=3 = 99 rows): WY declines -> multi-slot fallback works
     #    with accepted=2 (> 1) restoring column accepted-1 = 1!
-    out_33, state_33, idx_33 = _run_batch(num_reqs=max_reqs + 1, qlen=3, num_cols=3, accepted_val=2)
+    out_33, state_33, idx_33 = _run_batch(
+        num_reqs=max_reqs + 1, qlen=3, num_cols=3, accepted_val=2
+    )
     assert torch.isfinite(out_33).all() and out_33.abs().sum().item() > 0.0
     # Verify non-zero per-request outputs (no silent zeroing on any of the 33 requests)
     assert (out_33.view(max_reqs + 1, -1).abs().sum(dim=1) > 0).all()
 
     # 3) Above MAX_TOKS (reqs <= MAX_REQS, rows > MAX_TOKS): multi-slot fallback works
     out_over_toks, _, _ = _run_batch(
-        num_reqs=over_toks_reqs, qlen=over_toks_qlen, num_cols=over_toks_qlen, accepted_val=3
+        num_reqs=over_toks_reqs,
+        qlen=over_toks_qlen,
+        num_cols=over_toks_qlen,
+        accepted_val=3,
     )
     assert torch.isfinite(out_over_toks).all()
     assert (out_over_toks.view(over_toks_reqs, -1).abs().sum(dim=1) > 0).all()
@@ -548,7 +658,9 @@ def test_gpu_wy_thresholds_32_33_reqs_128_129_rows_and_mixed_prefill(monkeypatch
     with pytest.raises(RuntimeError, match="multi-slot state_indices"):
         _run_batch(num_reqs=max_reqs + 1, qlen=3, num_cols=1, accepted_val=2)
     with pytest.raises(RuntimeError, match="multi-slot state_indices"):
-        _run_batch(num_reqs=over_toks_reqs, qlen=over_toks_qlen, num_cols=1, accepted_val=2)
+        _run_batch(
+            num_reqs=over_toks_reqs, qlen=over_toks_qlen, num_cols=1, accepted_val=2
+        )
 
     # 5) Mixed prefill + spec-decode sharing one physical state pool with disjoint slots
     pool = torch.full((24, HV, V, K), 4.5, dtype=torch.float16, device=device)
@@ -591,7 +703,11 @@ def test_gpu_wy_thresholds_32_33_reqs_128_129_rows_and_mixed_prefill(monkeypatch
         layer_id=0,
     )
     chunk_gated_delta_rule_fwd_h(
-        k=pk, w=pw, u=pu, g=pg, output_final_state=True,
+        k=pk,
+        w=pw,
+        u=pu,
+        g=pg,
+        output_final_state=True,
         cu_seqlens=torch.tensor([0, prefill_T], dtype=torch.int32, device=device),
     )
     torch.cuda.synchronize()

@@ -21,8 +21,9 @@ deferred ssm_state commit under VLLM_METAX_GDN_WY_SPEC_BLKS0=1):
   `token_bias` shift for PLE short_conv), and `postprocess_align` skips GDN deferred
   conv states for already-committed requests.
 
-Controlled by `VLLM_METAX_GDN_DEFERRED_CONV=1` (requires `VLLM_METAX_GDN_WY_SPEC_BLKS0=1`).
+Experimental kernels only. The installed worker still uses ordinary conv updates.
 """
+
 from __future__ import annotations
 
 import os
@@ -30,18 +31,13 @@ from typing import Any
 
 import torch
 
-from vllm.model_executor.layers.mamba.gdn import (
-    qwen_gdn_linear_attn as _qwen_gdn_mod,
-)
 from vllm.model_executor.layers.mamba.mamba_utils import (
-    MambaStateShapeCalculator,
     is_conv_state_dim_first,
 )
 from vllm.triton_utils import tl, triton
 from vllm_metax.patch.enhancement.performance.gdn_mtp_triton import (
     wy_spec_blks0_enabled,
 )
-from vllm_metax.patch.utils import patch
 
 
 _DEBUG_ENV_CACHED: bool | None = None
@@ -57,9 +53,7 @@ def gdn_deferred_conv_enabled() -> bool:
 def gdn_deferred_conv_debug_enabled() -> bool:
     global _DEBUG_ENV_CACHED
     if _DEBUG_ENV_CACHED is None:
-        _DEBUG_ENV_CACHED = (
-            os.environ.get("VLLM_METAX_GDN_DEF_CONV_DEBUG", "0") == "1"
-        )
+        _DEBUG_ENV_CACHED = os.environ.get("VLLM_METAX_GDN_DEF_CONV_DEBUG", "0") == "1"
     return _DEBUG_ENV_CACHED
 
 
@@ -67,29 +61,8 @@ def _u64_to_i64(addr: int) -> int:
     return addr - (1 << 64) if addr >= (1 << 63) else addr
 
 
-# Patch QwenGatedDeltaNetAttention.get_state_shape so paged conv_state width is
-# conv_kernel_size - 1 (num_spec=0) when deferred conv commit is active.
-_ORIG_GDN_GET_STATE_SHAPE = _qwen_gdn_mod.QwenGatedDeltaNetAttention.get_state_shape
-
-
-@patch(
-    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-    "QwenGatedDeltaNetAttention.get_state_shape",
-)
-def _gdn_get_state_shape_metax(self: Any) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    if gdn_deferred_conv_enabled():
-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
-            self.tp_size,
-            self.num_k_heads,
-            self.num_v_heads,
-            self.head_k_dim,
-            self.head_v_dim,
-            self.conv_kernel_size,
-            0,  # committed width = conv_kernel_size - 1
-        )
-    return _ORIG_GDN_GET_STATE_SHAPE(self)
-
-
+# Keep the normal speculative conv history until both deferred forward and
+# commit are wired into the worker. A flag alone must not shrink live storage.
 @triton.jit(do_not_specialize=["num_requests", "layer_idx"])
 def _gdn_spec_conv1d_deferred_kernel(
     x_ptr,
@@ -317,26 +290,39 @@ def _commit_deferred_gdn_conv_kernel(
             bt_addr = tl.load(layer_bt_ptrs_ptr + i_l)
             if bt_addr != 0:
                 bt_ptr = bt_addr.to(tl.pointer_type(tl.int32))
-                align_dst = tl.load(
-                    bt_ptr + req_slot * bt_stride_req + dest_col
-                ).to(tl.int64)
-                if (align_dst > 0) & (align_dst != slot) & (k_align > 0) & (k_align <= acc):
+                align_dst = tl.load(bt_ptr + req_slot * bt_stride_req + dest_col).to(
+                    tl.int64
+                )
+                if (
+                    (align_dst > 0)
+                    & (align_dst != slot)
+                    & (k_align > 0)
+                    & (k_align <= acc)
+                ):
                     dst_al_row = conv_base + align_dst * stride_slot
                     for j in tl.static_range(3):
-                        v_al = tl.load(
-                            buf_base + (k_align - 1 + j) * dim, mask=mask_w
-                        )
+                        v_al = tl.load(buf_base + (k_align - 1 + j) * dim, mask=mask_w)
                         if CONV_STATE_DIM_FIRST:
-                            tl.store(dst_al_row + idx_feats * stride_dim + j * stride_tok, v_al, mask=mask_w)
+                            tl.store(
+                                dst_al_row + idx_feats * stride_dim + j * stride_tok,
+                                v_al,
+                                mask=mask_w,
+                            )
                         else:
-                            tl.store(dst_al_row + j * stride_tok + idx_feats, v_al, mask=mask_w)
+                            tl.store(
+                                dst_al_row + j * stride_tok + idx_feats,
+                                v_al,
+                                mask=mask_w,
+                            )
 
     # Step B: Always commit accepted 3-slot window `[acc-1 : acc+2]` into working slot.
     dst_row = conv_base + slot * stride_slot
     for j in tl.static_range(3):
         val = tl.load(buf_base + (acc - 1 + j) * dim, mask=mask_w)
         if CONV_STATE_DIM_FIRST:
-            tl.store(dst_row + idx_feats * stride_dim + j * stride_tok, val, mask=mask_w)
+            tl.store(
+                dst_row + idx_feats * stride_dim + j * stride_tok, val, mask=mask_w
+            )
         else:
             tl.store(dst_row + j * stride_tok + idx_feats, val, mask=mask_w)
 
@@ -419,10 +405,18 @@ class _DeferredGDNConvState:
 
         with torch.inference_mode(False), torch.no_grad():
             self.conv_ptrs = torch.zeros(self.MAX_LAYERS, dtype=torch.int64, device=dev)
-            self.conv_slot_strides = torch.zeros(self.MAX_LAYERS, dtype=torch.int64, device=dev)
-            self.conv_dim_strides = torch.zeros(self.MAX_LAYERS, dtype=torch.int64, device=dev)
-            self.conv_tok_strides = torch.zeros(self.MAX_LAYERS, dtype=torch.int64, device=dev)
-            self.layer_bt_ptrs = torch.zeros(self.MAX_LAYERS, dtype=torch.int64, device=dev)
+            self.conv_slot_strides = torch.zeros(
+                self.MAX_LAYERS, dtype=torch.int64, device=dev
+            )
+            self.conv_dim_strides = torch.zeros(
+                self.MAX_LAYERS, dtype=torch.int64, device=dev
+            )
+            self.conv_tok_strides = torch.zeros(
+                self.MAX_LAYERS, dtype=torch.int64, device=dev
+            )
+            self.layer_bt_ptrs = torch.zeros(
+                self.MAX_LAYERS, dtype=torch.int64, device=dev
+            )
             self.deferred_buf = torch.empty(
                 (self.MAX_LAYERS, self.max_reqs, self.max_slots, self.dim),
                 dtype=dt,
@@ -488,7 +482,7 @@ class _DeferredGDNConvState:
         dim_stride = int(conv_state_view.stride(1))
         self.conv_dim_strides[idx] = dim_stride
         if idx == 0:
-            self._dim_first = (dim_stride != 1)
+            self._dim_first = dim_stride != 1
         self.conv_tok_strides[idx] = int(conv_state_view.stride(2))
         resolved_bt = (
             bt_addr if bt_addr is not None else self.state_ptr_to_bt_addr.get(ptr, 0)
@@ -596,7 +590,9 @@ class _DeferredGDNConvState:
             req_cap = max(int(max_num_reqs), 32)
             slot_cap = max(8, int(num_spec_tokens) + 3)
             self.initialized = False  # clean re-alloc with exact live layer count
-            if self.ensure_init(live_conv_views[0], max_reqs=req_cap, max_slots=slot_cap):
+            if self.ensure_init(
+                live_conv_views[0], max_reqs=req_cap, max_slots=slot_cap
+            ):
                 for cv, cw, lname in zip(
                     live_conv_views, live_conv_weights, live_layer_names, strict=True
                 ):
@@ -681,7 +677,9 @@ class _DeferredGDNConvState:
             raise RuntimeError("DeferredGDNConvState not initialized before capture")
         layer_idx = self.register_layer(conv_state_view, weight)
         if layer_idx < 0:
-            raise RuntimeError("DeferredGDNConvState layer not registered before capture")
+            raise RuntimeError(
+                "DeferredGDNConvState layer not registered before capture"
+            )
 
         if x.dtype != conv_state_view.dtype:
             x = x.to(conv_state_view.dtype)
@@ -830,7 +828,11 @@ class _DeferredGDNConvState:
         indices: torch.Tensor | None,
         tag: str,
     ) -> None:
-        if not self._dbg_shadow_3 or indices is None or torch.cuda.is_current_stream_capturing():
+        if (
+            not self._dbg_shadow_3
+            or indices is None
+            or torch.cuda.is_current_stream_capturing()
+        ):
             return
         key = (_u64_to_i64(int(conv_state_view.data_ptr())), int(weight.data_ptr()))
         li = self.layer_key_to_idx.get(key)
@@ -852,7 +854,11 @@ class _DeferredGDNConvState:
         token_bias_gpu: torch.Tensor,
         idx_mapping: torch.Tensor,
     ) -> None:
-        if not self._dbg_shadow_3 or num_reqs <= 0 or torch.cuda.is_current_stream_capturing():
+        if (
+            not self._dbg_shadow_3
+            or num_reqs <= 0
+            or torch.cuda.is_current_stream_capturing()
+        ):
             return
         idx_list = idx_mapping[:num_reqs].detach().cpu().tolist()
         dst_list = dst_col_gpu.detach().cpu().tolist()
@@ -865,10 +871,12 @@ class _DeferredGDNConvState:
                 migrated.append((bi, r, src_list[r], dst_list[r], tb_list[r]))
         if not migrated:
             return
-        for li, sh in self._dbg_shadow_3.items():
-            cv = self._dbg_conv_views[li]
-            # Sync shadow from live dst slot after precopy and verify against src
-            bt_addr = int(self.layer_bt_ptrs[li].item()) if self.layer_bt_ptrs is not None else 0
+        for li in self._dbg_shadow_3:
+            bt_addr = (
+                int(self.layer_bt_ptrs[li].item())
+                if self.layer_bt_ptrs is not None
+                else 0
+            )
             print(
                 f"[GDN_DEF_CONV_DEBUG] precopy L={li} migrated={migrated} bt_addr={bt_addr:#x}",
                 flush=True,
@@ -895,7 +903,9 @@ class _DeferredGDNConvState:
         sh = self._dbg_shadow_3[li]
         slots = conv_state_indices.detach().cpu().tolist()
         qsl = query_start_loc.detach().cpu().tolist()
-        bidx = batch_indices.detach().cpu().tolist() if batch_indices is not None else None
+        bidx = (
+            batch_indices.detach().cpu().tolist() if batch_indices is not None else None
+        )
         for i_n, s in enumerate(slots):
             if s <= 0:
                 continue
@@ -904,7 +914,9 @@ class _DeferredGDNConvState:
                 continue
             live_cs = conv_state_view[s].transpose(0, 1)  # (3, dim)
             sh_cs = sh[s]  # (3, dim)
-            cs_diff = int((live_cs.view(torch.int16) != sh_cs.view(torch.int16)).sum().item())
+            cs_diff = int(
+                (live_cs.view(torch.int16) != sh_cs.view(torch.int16)).sum().item()
+            )
             if cs_diff > 0 and self._dbg_mismatches < 25:
                 self._dbg_mismatches += 1
                 mad = float((live_cs.float() - sh_cs.float()).abs().max().item())
@@ -918,7 +930,11 @@ class _DeferredGDNConvState:
             w0, w1, w2, w3 = weight[:, 0], weight[:, 1], weight[:, 2], weight[:, 3]
             for t in range(bos, eos):
                 xt = x_in[t]
-                acc = bias.float() if bias is not None else torch.zeros_like(xt, dtype=torch.float32)
+                acc = (
+                    bias.float()
+                    if bias is not None
+                    else torch.zeros_like(xt, dtype=torch.float32)
+                )
                 acc = acc + (c0 * w0).float()
                 acc = acc + (c1 * w1).float()
                 acc = acc + (c2 * w2).float()
@@ -927,13 +943,17 @@ class _DeferredGDNConvState:
                 if silu_act:
                     acc = acc / (1.0 + torch.exp(-acc))
                 ref_t = acc.to(out_def.dtype)
-                bd = int((out_def[t].view(torch.int16) != ref_t.view(torch.int16)).sum().item())
+                bd = int(
+                    (out_def[t].view(torch.int16) != ref_t.view(torch.int16))
+                    .sum()
+                    .item()
+                )
                 if bd > 0 and self._dbg_mismatches < 25:
                     self._dbg_mismatches += 1
                     mad = float((out_def[t].float() - ref_t.float()).abs().max().item())
                     print(
                         f"[GDN_DEF_CONV_DEBUG] EAGER_OUT_MISMATCH step={self._dbg_step} "
-                        f"L={li} i_n={i_n} t={t-bos} slot={s} bitdiffs={bd} mad={mad:.4e}",
+                        f"L={li} i_n={i_n} t={t - bos} slot={s} bitdiffs={bd} mad={mad:.4e}",
                         flush=True,
                     )
 
@@ -944,6 +964,12 @@ class _DeferredGDNConvState:
         idx_mapping: torch.Tensor,
         num_computed_tokens_gpu: torch.Tensor | None,
     ) -> None:
+        # A partial setup cannot verify a commit; fail before reading buffers.
+        assert self.pending_num_reqs is not None
+        assert self.saved_batch_idx is not None
+        assert self.saved_num_toks is not None
+        assert self.saved_slot is not None
+        assert self.deferred_buf is not None
         self._dbg_step += 1
         pending = int(self.pending_num_reqs.item())
         if pending <= 0:
@@ -1002,7 +1028,9 @@ class _DeferredGDNConvState:
                 )
                 if h12_diff > 0 and self._dbg_mismatches < 25:
                     self._dbg_mismatches += 1
-                    mad = float((buf_row[0:2].float() - sh[s, 1:3].float()).abs().max().item())
+                    mad = float(
+                        (buf_row[0:2].float() - sh[s, 1:3].float()).abs().max().item()
+                    )
                     comp_v = comp_all[r] if comp_all is not None else -1
                     print(
                         f"[GDN_DEF_CONV_DEBUG] H12_MISMATCH step={self._dbg_step} L={li} "
@@ -1020,7 +1048,9 @@ class _DeferredGDNConvState:
                 )
                 if cmt_diff > 0 and self._dbg_mismatches < 25:
                     self._dbg_mismatches += 1
-                    mad = float((live_after.float() - expected_next.float()).abs().max().item())
+                    mad = float(
+                        (live_after.float() - expected_next.float()).abs().max().item()
+                    )
                     print(
                         f"[GDN_DEF_CONV_DEBUG] COMMIT_MISMATCH step={self._dbg_step} L={li} "
                         f"i_n={i_n} slot={s} bidx={b} r={r} acc={acc}/{max_t} "

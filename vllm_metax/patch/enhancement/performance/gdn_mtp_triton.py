@@ -1562,7 +1562,9 @@ def fused_gdn_decode_post_conv_mtp_metax(
             int(state_indices.shape[1]), (num_tokens + num_requests - 1) // num_requests
         )
     )
-    inplace_spec_slot = wy_spec_blks0_enabled() or (state_indices.shape[1] == 1)
+    # The allocation may have declined single-slot mode at the scheduler
+    # limits. Even a small replay must read accepted - 1 on a multi-slot table.
+    inplace_spec_slot = state_indices.shape[1] == 1
 
     use_wy = (
         wy_gdn_enabled()
