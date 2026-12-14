@@ -2069,7 +2069,10 @@ class FlashMLASparseImpl(
         kernel_metadata: FlashMLASparseMetadata.FP8KernelMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # q shape: (batch, seq_len, num_heads, head_dim)
+        shadow_fast_out: tuple[torch.Tensor, torch.Tensor] | None = None
+        shadow_point_id: str | None = None
         if is_int8_kv_656_enabled():
+            from vllm_metax.diagnostics.precision_audit import is_shadow_enabled
             from vllm_metax.ops.c550_decode_ops import try_sparse_mla_int8_decode
 
             fast_out = try_sparse_mla_int8_decode(
@@ -2079,7 +2082,14 @@ class FlashMLASparseImpl(
                 self.softmax_scale,
             )
             if fast_out is not None:
-                return fast_out
+                if is_shadow_enabled("mla.int8_q_mma"):
+                    shadow_fast_out = fast_out
+                    shadow_point_id = "mla.int8_q_mma"
+                elif is_shadow_enabled("mla.int8_decode"):
+                    shadow_fast_out = fast_out
+                    shadow_point_id = "mla.int8_decode"
+                else:
+                    return fast_out
 
         actual_num_heads = q.size(2)
         padded_num_heads = self.fp8_decode_padded_heads
@@ -2115,6 +2125,17 @@ class FlashMLASparseImpl(
         if actual_num_heads < padded_num_heads:
             out = out[:, :, :actual_num_heads, :]
             lse = lse[:, :actual_num_heads, :]
+
+        if shadow_fast_out is not None and shadow_point_id is not None:
+            from vllm_metax.diagnostics.precision_audit import report_shadow_diff
+
+            report_shadow_diff(
+                shadow_point_id,
+                shadow_fast_out[0],
+                out,
+                extra={"actual_num_heads": actual_num_heads},
+            )
+            return shadow_fast_out
 
         return out, lse
 
