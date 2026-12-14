@@ -61,6 +61,13 @@ if TYPE_CHECKING:
     VLLM_METAX_FUSED_MOE_FINALIZE: bool = False
     VLLM_METAX_TARGET_LM_HEAD_INT8: bool = False
     VLLM_METAX_MTP_W8A8: bool = False
+    VLLM_METAX_ADAPTIVE_K: bool = False
+    VLLM_METAX_MTP_SKIP_DEAD_KV: bool = False
+    VLLM_METAX_GDN_FUSE_QKVZ_BA: bool = False
+    VLLM_METAX_QSA_FUSE_QKV_INDEX: bool = False
+    VLLM_METAX_MOE_FUSE_SHARED_GATE: bool = False
+    VLLM_METAX_HC_UP_W8A8: bool = False
+    VLLM_METAX_HC_DOWN_OPT: bool = False
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Installation Time Env Vars ==================
@@ -284,6 +291,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt in to online symmetric W8A8 quantization for MTP draft linears and MoE.
     "VLLM_METAX_MTP_W8A8": lambda: (os.getenv("VLLM_METAX_MTP_W8A8", "0") == "1"),
+    # Opt in to dynamic Adaptive-K speculative decoding horizon (k <= 11).
+    "VLLM_METAX_ADAPTIVE_K": lambda: (os.getenv("VLLM_METAX_ADAPTIVE_K", "0") == "1"),
+    # Opt in to skipping dead KV positions in MTP draft steps s2..sk.
+    "VLLM_METAX_MTP_SKIP_DEAD_KV": lambda: (
+        os.getenv("VLLM_METAX_MTP_SKIP_DEAD_KV", "0") == "1"
+    ),
+    # Opt in to FULL-CG decode linear fusion of GDN in_proj_qkvz + in_proj_ba.
+    "VLLM_METAX_GDN_FUSE_QKVZ_BA": lambda: (
+        os.getenv("VLLM_METAX_GDN_FUSE_QKVZ_BA", "0") == "1"
+    ),
+    # Opt in to FULL-CG decode linear fusion of QSA QKV + indexer projection.
+    "VLLM_METAX_QSA_FUSE_QKV_INDEX": lambda: (
+        os.getenv("VLLM_METAX_QSA_FUSE_QKV_INDEX", "0") == "1"
+    ),
+    # Opt in to FULL-CG decode linear fusion of MoE shared gate + router.
+    "VLLM_METAX_MOE_FUSE_SHARED_GATE": lambda: (
+        os.getenv("VLLM_METAX_MOE_FUSE_SHARED_GATE", "0") == "1"
+    ),
+    # Opt in to FULL-CG W8A8 HyperConnection up-projection fusion.
+    "VLLM_METAX_HC_UP_W8A8": lambda: (os.getenv("VLLM_METAX_HC_UP_W8A8", "0") == "1"),
+    # Opt in to FULL-CG HyperConnection down-projection fusion.
+    "VLLM_METAX_HC_DOWN_OPT": lambda: (os.getenv("VLLM_METAX_HC_DOWN_OPT", "0") == "1"),
     # =================== Debug Env Vars ==================
     # if set, use vllm's fused_moe implementation instead of maca's one for debugging and comparison
     "USE_VLLM_TRITON_EXPERT": lambda: bool(

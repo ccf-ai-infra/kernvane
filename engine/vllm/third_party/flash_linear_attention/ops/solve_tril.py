@@ -459,6 +459,163 @@ def merge_16x16_to_64x64_inverse_kernel(
         )
 
 
+
+@triton.jit(do_not_specialize=["T"])
+def _merge_16x16_to_64x64_c550_kernel(
+    A,
+    Ai,
+    cu_seqlens,
+    chunk_indices,
+    T,
+    H: tl.constexpr,
+    BT: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+):
+    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    i_b, i_h = i_bh // H, i_bh % H
+    if IS_VARLEN:
+        i_n, i_t = (
+            tl.load(chunk_indices + i_t * 2).to(tl.int32),
+            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
+        )
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
+        T = eos - bos
+    else:
+        bos, eos = i_b * T, i_b * T + T
+
+    o_i = tl.arange(0, 16)
+    m_A = o_i[:, None] > o_i[None, :]
+    m_I = o_i[:, None] == o_i[None, :]
+    A += (bos * H + i_h) * BT
+    Ai += (bos * H + i_h) * BT
+
+    o_t = (i_t * BT + o_i).to(tl.int64)
+    p_A_11 = A + o_t[:, None] * (H * BT) + o_i[None, :]
+    p_A_22 = A + (o_t[:, None] + 16) * (H * BT) + (o_i[None, :] + 16)
+    p_A_33 = A + (o_t[:, None] + 32) * (H * BT) + (o_i[None, :] + 32)
+    p_A_44 = A + (o_t[:, None] + 48) * (H * BT) + (o_i[None, :] + 48)
+
+    b_Ai_11 = tl.load(p_A_11, mask=(o_t[:, None] < T), other=0.0).to(tl.float32)
+    b_Ai_22 = tl.load(p_A_22, mask=(o_t[:, None] + 16 < T), other=0.0).to(tl.float32)
+    b_Ai_33 = tl.load(p_A_33, mask=(o_t[:, None] + 32 < T), other=0.0).to(tl.float32)
+    b_Ai_44 = tl.load(p_A_44, mask=(o_t[:, None] + 48 < T), other=0.0).to(tl.float32)
+
+    b_Ai_11 = -tl.where(m_A, b_Ai_11, 0)
+    b_Ai_22 = -tl.where(m_A, b_Ai_22, 0)
+    b_Ai_33 = -tl.where(m_A, b_Ai_33, 0)
+    b_Ai_44 = -tl.where(m_A, b_Ai_44, 0)
+
+    rem = T - i_t * BT
+    if rem >= 64:
+        for i in range(2, 16):
+            row_m = (o_i == i)[:, None]
+            b_a_11 = -tl.load(A + (i_t * BT + i) * H * BT + o_i)
+            b_a_22 = -tl.load(A + (i_t * BT + 16 + i) * H * BT + o_i + 16)
+            b_a_33 = -tl.load(A + (i_t * BT + 32 + i) * H * BT + o_i + 32)
+            b_a_44 = -tl.load(A + (i_t * BT + 48 + i) * H * BT + o_i + 48)
+            b_a_11 += tl.sum(b_a_11[:, None] * b_Ai_11, 0)
+            b_a_22 += tl.sum(b_a_22[:, None] * b_Ai_22, 0)
+            b_a_33 += tl.sum(b_a_33[:, None] * b_Ai_33, 0)
+            b_a_44 += tl.sum(b_a_44[:, None] * b_Ai_44, 0)
+            b_Ai_11 = tl.where(row_m, b_a_11, b_Ai_11)
+            b_Ai_22 = tl.where(row_m, b_a_22, b_Ai_22)
+            b_Ai_33 = tl.where(row_m, b_a_33, b_Ai_33)
+            b_Ai_44 = tl.where(row_m, b_a_44, b_Ai_44)
+    else:
+        for i in range(2, min(16, rem)):
+            b_a_11 = -tl.load(A + (i_t * BT + i) * H * BT + o_i)
+            b_a_11 += tl.sum(b_a_11[:, None] * b_Ai_11, 0)
+            b_Ai_11 = tl.where((o_i == i)[:, None], b_a_11, b_Ai_11)
+        for i in range(18, min(32, rem)):
+            b_a_22 = -tl.load(A + (i_t * BT + i) * H * BT + o_i + 16)
+            b_a_22 += tl.sum(b_a_22[:, None] * b_Ai_22, 0)
+            b_Ai_22 = tl.where((o_i == i - 16)[:, None], b_a_22, b_Ai_22)
+        for i in range(34, min(48, rem)):
+            b_a_33 = -tl.load(A + (i_t * BT + i) * H * BT + o_i + 32)
+            b_a_33 += tl.sum(b_a_33[:, None] * b_Ai_33, 0)
+            b_Ai_33 = tl.where((o_i == i - 32)[:, None], b_a_33, b_Ai_33)
+        for i in range(50, min(64, rem)):
+            b_a_44 = -tl.load(A + (i_t * BT + i) * H * BT + o_i + 48)
+            b_a_44 += tl.sum(b_a_44[:, None] * b_Ai_44, 0)
+            b_Ai_44 = tl.where((o_i == i - 48)[:, None], b_a_44, b_Ai_44)
+
+    b_Ai_11 += m_I
+    b_Ai_22 += m_I
+    b_Ai_33 += m_I
+    b_Ai_44 += m_I
+
+    p_A_21 = A + (o_t[:, None] + 16) * (H * BT) + o_i[None, :]
+    p_A_31 = A + (o_t[:, None] + 32) * (H * BT) + o_i[None, :]
+    p_A_32 = A + (o_t[:, None] + 32) * (H * BT) + (o_i[None, :] + 16)
+    p_A_41 = A + (o_t[:, None] + 48) * (H * BT) + o_i[None, :]
+    p_A_42 = A + (o_t[:, None] + 48) * (H * BT) + (o_i[None, :] + 16)
+    p_A_43 = A + (o_t[:, None] + 48) * (H * BT) + (o_i[None, :] + 32)
+    b_A_21 = tl.load(p_A_21, mask=(o_t[:, None] + 16 < T), other=0.0).to(tl.float32)
+    b_A_31 = tl.load(p_A_31, mask=(o_t[:, None] + 32 < T), other=0.0).to(tl.float32)
+    b_A_32 = tl.load(p_A_32, mask=(o_t[:, None] + 32 < T), other=0.0).to(tl.float32)
+    b_A_41 = tl.load(p_A_41, mask=(o_t[:, None] + 48 < T), other=0.0).to(tl.float32)
+    b_A_42 = tl.load(p_A_42, mask=(o_t[:, None] + 48 < T), other=0.0).to(tl.float32)
+    b_A_43 = tl.load(p_A_43, mask=(o_t[:, None] + 48 < T), other=0.0).to(tl.float32)
+
+    b_Ai_21 = -tl.dot(
+        tl.dot(b_Ai_22, b_A_21, input_precision=DOT_PRECISION),
+        b_Ai_11,
+        input_precision=DOT_PRECISION,
+    )
+    b_Ai_32 = -tl.dot(
+        tl.dot(b_Ai_33, b_A_32, input_precision=DOT_PRECISION),
+        b_Ai_22,
+        input_precision=DOT_PRECISION,
+    )
+    b_Ai_43 = -tl.dot(
+        tl.dot(b_Ai_44, b_A_43, input_precision=DOT_PRECISION),
+        b_Ai_33,
+        input_precision=DOT_PRECISION,
+    )
+    b_Ai_31 = -tl.dot(
+        b_Ai_33,
+        tl.dot(b_A_31, b_Ai_11, input_precision=DOT_PRECISION)
+        + tl.dot(b_A_32, b_Ai_21, input_precision=DOT_PRECISION),
+        input_precision=DOT_PRECISION,
+    )
+    b_Ai_42 = -tl.dot(
+        b_Ai_44,
+        tl.dot(b_A_42, b_Ai_22, input_precision=DOT_PRECISION)
+        + tl.dot(b_A_43, b_Ai_32, input_precision=DOT_PRECISION),
+        input_precision=DOT_PRECISION,
+    )
+    b_Ai_41 = -tl.dot(
+        b_Ai_44,
+        tl.dot(b_A_41, b_Ai_11, input_precision=DOT_PRECISION)
+        + tl.dot(b_A_42, b_Ai_21, input_precision=DOT_PRECISION)
+        + tl.dot(b_A_43, b_Ai_31, input_precision=DOT_PRECISION),
+        input_precision=DOT_PRECISION,
+    )
+
+    dst_ty = Ai.dtype.element_ty
+    tl.store(Ai + o_t[:, None] * (H * BT) + o_i[None, :], b_Ai_11.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] < T))
+    tl.store(Ai + (o_t[:, None] + 16) * (H * BT) + (o_i[None, :] + 16), b_Ai_22.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] + 16 < T))
+    tl.store(Ai + (o_t[:, None] + 32) * (H * BT) + (o_i[None, :] + 32), b_Ai_33.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] + 32 < T))
+    tl.store(Ai + (o_t[:, None] + 48) * (H * BT) + (o_i[None, :] + 48), b_Ai_44.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] + 48 < T))
+    tl.store(Ai + (o_t[:, None] + 16) * (H * BT) + o_i[None, :], b_Ai_21.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] + 16 < T))
+    tl.store(Ai + (o_t[:, None] + 32) * (H * BT) + o_i[None, :], b_Ai_31.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] + 32 < T))
+    tl.store(Ai + (o_t[:, None] + 32) * (H * BT) + (o_i[None, :] + 16), b_Ai_32.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] + 32 < T))
+    tl.store(Ai + (o_t[:, None] + 48) * (H * BT) + o_i[None, :], b_Ai_41.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] + 48 < T))
+    tl.store(Ai + (o_t[:, None] + 48) * (H * BT) + (o_i[None, :] + 16), b_Ai_42.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] + 48 < T))
+    tl.store(Ai + (o_t[:, None] + 48) * (H * BT) + (o_i[None, :] + 32), b_Ai_43.to(dst_ty, fp_downcast_rounding="rtne"), mask=(o_t[:, None] + 48 < T))
+
+    b_z = tl.zeros((16, 16), dtype=dst_ty)
+    tl.store(Ai + o_t[:, None] * (H * BT) + (o_i[None, :] + 16), b_z, mask=(o_t[:, None] < T))
+    tl.store(Ai + o_t[:, None] * (H * BT) + (o_i[None, :] + 32), b_z, mask=(o_t[:, None] < T))
+    tl.store(Ai + o_t[:, None] * (H * BT) + (o_i[None, :] + 48), b_z, mask=(o_t[:, None] < T))
+    tl.store(Ai + (o_t[:, None] + 16) * (H * BT) + (o_i[None, :] + 32), b_z, mask=(o_t[:, None] + 16 < T))
+    tl.store(Ai + (o_t[:, None] + 16) * (H * BT) + (o_i[None, :] + 48), b_z, mask=(o_t[:, None] + 16 < T))
+    tl.store(Ai + (o_t[:, None] + 32) * (H * BT) + (o_i[None, :] + 48), b_z, mask=(o_t[:, None] + 32 < T))
+
 @input_guard
 def solve_tril(
     A: torch.Tensor,
@@ -491,6 +648,49 @@ def solve_tril(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
+
+    if (
+        BT == 64
+        and not is_tma_supported
+        and os.environ.get("VLLM_METAX_GDN_C550_PREFILL_TUNE", "1") != "0"
+    ):
+        Ai = torch.empty_like(A, dtype=output_dtype)
+        if (
+            os.environ.get("VLLM_METAX_GDN_MERGE16_C550", "1") != "0"
+            and A.dtype == torch.float32
+            and output_dtype == torch.bfloat16
+            and A.is_contiguous()
+            and FLA_TRIL_PRECISION == "ieee"
+            and (cu_seqlens is None or (cu_seqlens.dtype == torch.int32 and cu_seqlens.is_contiguous() and chunk_indices is not None and chunk_indices.dtype == torch.int32 and chunk_indices.is_contiguous()))
+            and not torch.compiler.is_compiling()
+        ):
+            try:
+                from vllm_metax.ops.c550_qwen4_ops import (
+                    get_gdn_prefill_c550_ops,
+                )
+
+                _gdn_ext = get_gdn_prefill_c550_ops()
+            except Exception:
+                _gdn_ext = None
+            if _gdn_ext is not None:
+                _gdn_ext.merge_16x16_to_64x64_c550(
+                    A, Ai, cu_seqlens, chunk_indices, NT, B, T, H
+                )
+                return Ai
+        _merge_16x16_to_64x64_c550_kernel[(NT, B * H)](
+            A=A,
+            Ai=Ai,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            T=T,
+            H=H,
+            BT=BT,
+            IS_VARLEN=cu_seqlens is not None,
+            DOT_PRECISION=FLA_TRIL_PRECISION,
+            num_warps=4,
+            num_stages=2,
+        )
+        return Ai
 
     Ai = torch.zeros_like(A, dtype=output_dtype)
     if BT == 16:

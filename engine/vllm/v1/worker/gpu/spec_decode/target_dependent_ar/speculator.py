@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from typing import Any
 
 import torch
@@ -282,13 +283,33 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             # The target model's attention metadata and slot mappings
             # can directly be used for draft prefill, because of the
             # identical batch shape and KV cache layout.
+            pw_mode = prefill_batch_desc.cg_mode
+            pw_tokens = prefill_batch_desc.num_tokens
+            if (
+                pw_mode == CUDAGraphMode.PIECEWISE
+                and os.environ.get("VLLM_METAX_MTP_S1_PRUNE", "1") != "0"
+                and os.environ.get("VLLM_METAX_MTP_S1_PRUNE_PW_BYPASS", "1") != "0"
+                and self.pcp_manager is None
+                and num_reqs > 0
+                and num_tokens >= num_reqs * 2
+                and getattr(
+                    getattr(self.model, "model", None),
+                    "supports_s1_last_token_prune",
+                    False,
+                )
+            ):
+                # Bypass PIECEWISE CG on 1-layer MTP for mixed/prefill batches so
+                # post-qsa_prepare ops (QSA attn, o_proj, 256-expert MoE, HC) prune
+                # from M tokens down to R=num_reqs last-accepted tokens.
+                pw_mode = CUDAGraphMode.NONE
+                pw_tokens = num_tokens
             self._prefill(
                 num_reqs,
-                prefill_batch_desc.num_tokens,
+                pw_tokens,
                 attn_metadata,
                 slot_mappings,
                 num_tokens_across_dp=num_tokens_across_dp,
-                cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
+                cudagraph_runtime_mode=pw_mode,
                 mm_inputs=mm_inputs,
                 skip_sample=num_speculative_tokens == 0,
             )
@@ -370,6 +391,26 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
 
         return self.draft_tokens[:num_reqs]
 
+    def _can_use_s1_prune(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        cudagraph_runtime_mode: CUDAGraphMode,
+        attn_metadata: dict[str, Any] | None,
+    ) -> bool:
+        if os.environ.get("VLLM_METAX_MTP_S1_PRUNE", "1") == "0":
+            return False
+        if (
+            cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+            or attn_metadata is None
+            or self.pcp_manager is not None
+            or num_reqs <= 0
+            or num_reqs >= num_tokens
+        ):
+            return False
+        inner_model = getattr(self.model, "model", None)
+        return bool(getattr(inner_model, "supports_s1_last_token_prune", False))
+
     @torch.inference_mode()
     def _run_model(
         self,
@@ -379,6 +420,7 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        s1_prune_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -418,6 +460,11 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
                 hidden_states=self.hidden_states[:num_tokens],
                 inputs_embeds=inputs_embeds,
             )
+            if (
+                s1_prune_indices is not None
+                and cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+            ):
+                model_inputs["s1_prune_indices"] = s1_prune_indices
             if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
                 # Draft prefill with PIECEWISE cudagraph (compiled PW or breakable),
                 # chosen inside run_pw_graph.
@@ -456,6 +503,9 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         sample_src_positions = positions + 1
         idx_mapping = self.idx_mapping[:num_reqs]
 
+        use_s1_prune = self._can_use_s1_prune(
+            num_reqs, num_tokens, cudagraph_runtime_mode, attn_metadata
+        )
         last_hidden_states, hidden_states = self._run_model(
             num_tokens,
             attn_metadata,
@@ -463,6 +513,7 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            s1_prune_indices=last_token_indices if use_s1_prune else None,
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
@@ -472,7 +523,10 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             # No drafts are needed; this pass only keeps the drafter KV in sync.
             return
 
-        sample_hidden_states = last_hidden_states[last_token_indices]
+        if use_s1_prune:
+            sample_hidden_states = last_hidden_states
+        else:
+            sample_hidden_states = last_hidden_states[last_token_indices]
         self.draft_tokens[:num_reqs, 0] = self.sample_draft(
             sample_hidden_states,
             sample_src_positions,
@@ -484,6 +538,8 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         )
         if last_hidden_states is hidden_states:
             self.hidden_states[:num_reqs] = sample_hidden_states
+        elif use_s1_prune:
+            self.hidden_states[:num_reqs] = hidden_states
         else:
             self.hidden_states[:num_reqs] = hidden_states[last_token_indices]
         self.input_buffers.positions[:num_reqs] = positions
@@ -594,6 +650,52 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             num_speculative_steps,
         )
 
+    def _can_skip_dead_kv_metadata(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        cudagraph_runtime_mode: CUDAGraphMode,
+    ) -> bool:
+        """Skip dead MTP s2..sk KV slot_mappings/metadata when QSA uses skip_topk Q-only fast path."""
+        if (
+            os.environ.get("VLLM_METAX_MTP_SKIP_DEAD_KV", "1") == "0"
+            or not getattr(self, "share_mtp_topk_indices", False)
+            or attn_metadata is None
+            or self.block_tables.cp_size != 1
+            or self.pcp_manager is not None
+            or num_reqs <= 0
+            or num_reqs > num_tokens_padded
+            or num_tokens_padded > 128
+        ):
+            return False
+        if cudagraph_runtime_mode != CUDAGraphMode.FULL:
+            from vllm.v1.worker.gpu.cudagraph_utils import is_capturing_full_cudagraph
+
+            if not is_capturing_full_cudagraph():
+                return False
+        for md in attn_metadata.values():
+            if getattr(md, "num_prefills", 0) or getattr(md, "num_prefill_tokens", 0):
+                return False
+        inner_model = getattr(self.model, "model", None)
+        if not bool(getattr(inner_model, "supports_s1_last_token_prune", False)):
+            return False
+        layers = getattr(inner_model, "layers", None)
+        if not layers or len(layers) != 1:
+            return False
+        attn = getattr(layers[0], "self_attn", None)
+        if attn is None or not hasattr(attn, "can_use_skip_topk_fast"):
+            return False
+        return bool(
+            attn.can_use_skip_topk_fast(
+                num_tokens_padded,
+                self.input_buffers.positions[:num_tokens_padded],
+                self.dtype,
+                check_ctx=False,
+                ensure_init=True,
+            )
+        )
+
     def _generate_fused_drafts(
         self,
         num_reqs: int,
@@ -607,10 +709,15 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         idx_mapping = self.idx_mapping[:num_reqs]
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        skip_dead_kv_meta = self._can_skip_dead_kv_metadata(
+            num_reqs, num_tokens_padded, attn_metadata, cudagraph_runtime_mode
+        )
 
         for step in range(1, num_speculative_steps):
-            if attn_metadata is not None and (
-                self.advance_draft_positions or step == 1
+            if (
+                not skip_dead_kv_meta
+                and attn_metadata is not None
+                and (self.advance_draft_positions or step == 1)
             ):
                 self.block_tables.compute_slot_mappings(
                     idx_mapping,

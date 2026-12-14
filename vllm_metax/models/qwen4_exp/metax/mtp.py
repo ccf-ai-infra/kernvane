@@ -15,8 +15,11 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
 """
 
 from collections.abc import Iterable
+import gc
+import os
 
 import regex as re
+from vllm.logger import init_logger
 import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
@@ -70,6 +73,148 @@ from vllm_metax.models.qwen4_exp.metax.model import (
     _maybe_merge_moe_gates,
     is_hc_sequence_parallel_enabled,
 )
+
+
+logger = init_logger(__name__)
+
+
+def _quantize_bf16_linear_to_w8a8_inplace(layer: nn.Module) -> bool:
+    """Online symmetric per-channel W8A8 INT8 quantization for an MTP BF16 linear."""
+    from compressed_tensors.quantization import QuantizationStrategy
+    from vllm.model_executor.kernels.linear import init_int8_linear_kernel
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+        CompressedTensorsW8A8Int8,
+    )
+    from vllm.model_executor.utils import replace_parameter
+
+    if not isinstance(getattr(layer, "quant_method", None), UnquantizedLinearMethod):
+        return False
+    w = getattr(layer, "weight", None)
+    if (
+        w is None
+        or w.ndim != 2
+        or w.dtype != torch.bfloat16
+        or getattr(layer, "bias", None) is not None
+        or getattr(layer, "tp_size", 1) > 1
+    ):
+        return False
+    n, k = w.shape
+    if n % 16 != 0 or k % 16 != 0:
+        return False
+
+    wf = w.data.float()
+    scale = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_(min=1e-12)
+    wq = (wf / scale).round().clamp_(-127.0, 127.0).to(torch.int8).contiguous()
+    del wf
+
+    replace_parameter(layer, "weight", nn.Parameter(wq, requires_grad=False))
+    layer.register_parameter(
+        "weight_scale", nn.Parameter(scale.contiguous(), requires_grad=False)
+    )
+    layer.register_parameter("input_zero_point", None)
+    layer.register_parameter("input_scale", None)
+    layer.register_parameter("azp_adj", None)
+    layer.logical_widths = [n]
+
+    scheme = CompressedTensorsW8A8Int8(
+        strategy=QuantizationStrategy.CHANNEL,
+        is_static_input_scheme=False,
+        input_symmetric=True,
+    )
+    scheme.kernel = init_int8_linear_kernel(
+        is_channelwise=True,
+        is_static_input_scheme=False,
+        input_symmetric=True,
+        module_name="CompressedTensorsW8A8Int8",
+        is_fused_module=False,
+    )
+    layer.scheme = scheme
+    layer._modules.pop("quant_method", None)
+    layer.quant_method = CompressedTensorsLinearMethod(quantization_config=None)  # type: ignore[arg-type]
+    return True
+
+
+def _quantize_bf16_moe_to_w8a8_inplace(experts: nn.Module) -> bool:
+    """Online symmetric per-channel W8A8 INT8 quantization for MTP RoutedExperts."""
+    from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
+    from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
+    from vllm.model_executor.utils import replace_parameter
+    from vllm_metax.registry.quant_config.compressed_tensors_moe.compressed_tensors_moe_w8a8_int8 import (
+        CompressedTensorsW8A8Int8MoEMethod,
+    )
+
+    re_mod = getattr(experts, "routed_experts", None)
+    if re_mod is None:
+        return False
+    if not isinstance(getattr(re_mod, "quant_method", None), UnquantizedFusedMoEMethod):
+        return False
+    moe_cfg = getattr(re_mod, "moe_config", None)
+    if moe_cfg is None or moe_cfg.tp_size > 1 or moe_cfg.ep_size > 1:
+        return False
+    w13 = getattr(re_mod, "w13_weight", None)
+    w2 = getattr(re_mod, "w2_weight", None)
+    if (
+        w13 is None
+        or w2 is None
+        or w13.ndim != 3
+        or w2.ndim != 3
+        or w13.dtype != torch.bfloat16
+        or w2.dtype != torch.bfloat16
+    ):
+        return False
+
+    def _chunk_quant_3d(w_3d: torch.Tensor, chunk_e: int = 16):
+        e, n, k = w_3d.shape
+        q = torch.empty((e, n, k), dtype=torch.int8, device=w_3d.device)
+        sc = torch.empty((e, n, 1), dtype=torch.float32, device=w_3d.device)
+        for s0 in range(0, e, chunk_e):
+            sl = slice(s0, min(s0 + chunk_e, e))
+            wf = w_3d[sl].float()
+            scale = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_(min=1e-12)
+            q[sl] = (wf / scale).round().clamp_(-127.0, 127.0).to(torch.int8)
+            sc[sl] = scale
+        return q, sc
+
+    w13_q, w13_s = _chunk_quant_3d(w13.data)
+    replace_parameter(re_mod, "w13_weight", nn.Parameter(w13_q, requires_grad=False))
+    del w13
+    torch.cuda.empty_cache()
+
+    w2_q, w2_s = _chunk_quant_3d(w2.data)
+    replace_parameter(re_mod, "w2_weight", nn.Parameter(w2_q, requires_grad=False))
+    del w2
+
+    re_mod.register_parameter(
+        "w13_weight_scale", nn.Parameter(w13_s, requires_grad=False)
+    )
+    re_mod.register_parameter(
+        "w2_weight_scale", nn.Parameter(w2_s, requires_grad=False)
+    )
+    re_mod.register_parameter("w13_input_scale", None)
+    re_mod.register_parameter("w2_input_scale", None)
+
+    w_args = QuantizationArgs(
+        num_bits=8,
+        type="int",
+        symmetric=True,
+        dynamic=False,
+        strategy=QuantizationStrategy.CHANNEL,
+    )
+    a_args = QuantizationArgs(
+        num_bits=8,
+        type="int",
+        symmetric=True,
+        dynamic=True,
+        strategy=QuantizationStrategy.TOKEN,
+    )
+    qm = CompressedTensorsW8A8Int8MoEMethod(w_args, a_args, moe_cfg)
+    re_mod._modules.pop("quant_method", None)
+    experts._replace_quant_method(qm)
+    return True
 
 
 def _remap_ignored_layers(
@@ -271,6 +416,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )
+        self._fc_w8a8_checked = False
+        self._fc_emb_kernel = None
+        self._fc_hid_kernel = None
 
     def _iter_qsa_attentions(self):
         """Yield MTP attention modules that own a QSA indexer."""
@@ -295,6 +443,19 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             selected = buffer.index_select(0, row_indices)
             buffer[:num_rows].copy_(selected)
 
+    @property
+    def supports_s1_last_token_prune(self) -> bool:
+        return (
+            self.num_mtp_layers == 1
+            and get_pp_group().is_first_rank
+            and get_pp_group().is_last_rank
+            and not self.use_hc_sequence_parallel
+            and not self.use_sequence_parallel
+            and len(self.layers) == 1
+            and getattr(self.layers[0], "self_attn", None) is not None
+            and getattr(self.layers[0], "ple", None) is None
+        )
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -306,6 +467,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
+        s1_prune_indices: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
         hc_count = self.hc_count
         hidden_size = self.hidden_size
@@ -316,21 +478,89 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             if inputs_embeds is None:
                 assert input_ids is not None
                 inputs_embeds = self.embed_input_ids(input_ids)
-            # Embedding branch: pre-norm -> fc_embedding -> [T, H].
-            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
-            inputs_embeds = self.fc_embedding(inputs_embeds)
-
-            # Backbone hidden is multi-stream [T, hc_count*H] (scheme A:
-            # the main model truly emits the pre-final-mixer multi stream
-            # on the first step; subsequent steps reuse the prior draft
-            # step's multi stream).
             num_tokens = hidden_states.shape[0]
-            hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
-            hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(
-                num_tokens, hc_count, hidden_size
+            use_c550_norm = (
+                num_tokens > 0
+                and inputs_embeds.is_cuda
+                and inputs_embeds.dtype == torch.bfloat16
+                and hidden_states.is_cuda
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_size == 2048
+                and hc_count == 4
+                and os.environ.get("VLLM_METAX_QWEN4_C550_OPS", "1") != "0"
             )
-            hidden_states = self.fc_hidden(hidden_states)
-            hidden_states = hidden_states.flatten(-2)
+            if use_c550_norm and not self._fc_w8a8_checked:
+                self._fc_w8a8_checked = True
+                for attr, k_attr in (
+                    ("fc_embedding", "_fc_emb_kernel"),
+                    ("fc_hidden", "_fc_hid_kernel"),
+                ):
+                    mod = getattr(self, attr, None)
+                    k = getattr(getattr(mod, "scheme", None), "kernel", None)
+                    if (
+                        mod is not None
+                        and getattr(mod, "tp_size", 1) == 1
+                        and getattr(mod, "bias", None) is None
+                        and getattr(mod, "weight", None) is not None
+                        and mod.weight.dtype == torch.int8
+                        and k is not None
+                        and hasattr(k, "can_use_prequantized_symmetric_dynamic")
+                        and hasattr(k, "apply_prequantized_weights")
+                        and k.can_use_prequantized_symmetric_dynamic(mod)
+                    ):
+                        setattr(self, k_attr, k)
+
+            if use_c550_norm:
+                from vllm_metax.ops.c550_qwen4_ops import (
+                    gemma_rmsnorm_bf16_c550,
+                    gemma_rmsnorm_int8_quant_c550,
+                )
+
+                # Embedding branch: Wave64 GemmaRMSNorm (+ fused INT8 quant) -> fc_embedding
+                if self._fc_emb_kernel is not None:
+                    emb_q, emb_s = gemma_rmsnorm_int8_quant_c550(
+                        inputs_embeds,
+                        self.pre_fc_norm_embedding.weight,
+                        float(self.pre_fc_norm_embedding.variance_epsilon),
+                    )
+                    inputs_embeds = self._fc_emb_kernel.apply_prequantized_weights(
+                        self.fc_embedding, emb_q, emb_s, inputs_embeds.dtype, None
+                    )
+                else:
+                    inputs_embeds = gemma_rmsnorm_bf16_c550(
+                        inputs_embeds,
+                        self.pre_fc_norm_embedding.weight,
+                        float(self.pre_fc_norm_embedding.variance_epsilon),
+                    )
+                    inputs_embeds = self.fc_embedding(inputs_embeds)
+
+                # Backbone hidden [T, 4*2048]: Wave64 GemmaRMSNorm (+ per-branch INT8 quant) -> fc_hidden
+                h_flat = hidden_states.reshape(num_tokens, hc_count * hidden_size)
+                if self._fc_hid_kernel is not None:
+                    hid_q, hid_s = gemma_rmsnorm_int8_quant_c550(
+                        h_flat,
+                        self.pre_fc_norm_hidden.weight,
+                        float(self.pre_fc_norm_hidden.variance_epsilon),
+                    )
+                    hidden_states = self._fc_hid_kernel.apply_prequantized_weights(
+                        self.fc_hidden, hid_q, hid_s, h_flat.dtype, None
+                    ).view(num_tokens, hc_count * hidden_size)
+                else:
+                    hidden_states = gemma_rmsnorm_bf16_c550(
+                        h_flat,
+                        self.pre_fc_norm_hidden.weight,
+                        float(self.pre_fc_norm_hidden.variance_epsilon),
+                    ).view(num_tokens, hc_count, hidden_size)
+                    hidden_states = self.fc_hidden(hidden_states).flatten(-2)
+            else:
+                inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+                inputs_embeds = self.fc_embedding(inputs_embeds)
+                hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
+                hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(
+                    num_tokens, hc_count, hidden_size
+                )
+                hidden_states = self.fc_hidden(hidden_states)
+                hidden_states = hidden_states.flatten(-2)
             prev_block_output = inputs_embeds
         else:
             assert intermediate_tensors is not None
@@ -354,6 +584,15 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             # The FC output is already complete and needs only a slice.
             prev_block_output = sp_shard(prev_block_output)
         layer = self.layers[current_step_idx]
+        eff_prune = (
+            s1_prune_indices
+            if (
+                s1_prune_indices is not None
+                and self.supports_s1_last_token_prune
+                and s1_prune_indices.shape[0] < hidden_states.shape[0]
+            )
+            else None
+        )
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
             prev_block_output=prev_block_output,
@@ -362,6 +601,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             input_ids=None,
             query_start_loc=None,
             ngram_context=None,
+            prune_indices=eff_prune,
         )
         if not get_pp_group().is_last_rank:
             # As in the target model, PP carries a materialized tensor rather
@@ -466,6 +706,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
+        s1_prune_indices: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
         return self.model(
             input_ids,
@@ -474,6 +715,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             intermediate_tensors,
             inputs_embeds,
             spec_step_idx=spec_step_idx,
+            s1_prune_indices=s1_prune_indices,
         )
 
     def compute_logits(
@@ -497,7 +739,46 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         )
         loaded = loader.load_weights(remap_weight_names(), mapper=mapper)
         _maybe_merge_moe_gates(self.model.layers)
+        if os.environ.get("VLLM_METAX_MTP_W8A8", "0") != "0":
+            self._quantize_mtp_w8a8_inplace()
         return loaded
+
+    def _quantize_mtp_w8a8_inplace(self) -> None:
+        """Convert MTP BF16 MoE and dense linears to online per-channel W8A8 INT8."""
+        q_linears = 0
+        q_moes = 0
+        for mod in (self.model.fc_embedding, self.model.fc_hidden):
+            if _quantize_bf16_linear_to_w8a8_inplace(mod):
+                q_linears += 1
+        for layer in self.model.layers:
+            attn = getattr(layer, "self_attn", None)
+            if attn is not None:
+                for attr in ("qkv_proj", "o_proj"):
+                    mod = getattr(attn, attr, None)
+                    if mod is not None and _quantize_bf16_linear_to_w8a8_inplace(mod):
+                        q_linears += 1
+            mlp = getattr(layer, "mlp", None)
+            if mlp is not None:
+                sh = getattr(mlp, "shared_expert", None)
+                if sh is not None:
+                    for attr in ("gate_up_proj", "down_proj"):
+                        mod = getattr(sh, attr, None)
+                        if mod is not None and _quantize_bf16_linear_to_w8a8_inplace(
+                            mod
+                        ):
+                            q_linears += 1
+                experts = getattr(mlp, "experts", None)
+                if experts is not None and _quantize_bf16_moe_to_w8a8_inplace(experts):
+                    q_moes += 1
+        if q_linears or q_moes:
+            gc.collect()
+            torch.cuda.empty_cache()
+            logger.info(
+                "Quantized MTP draft layers online to W8A8 INT8 "
+                "(VLLM_METAX_MTP_W8A8=1): %d MoE blocks, %d dense linears.",
+                q_moes,
+                q_linears,
+            )
 
 
 __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]

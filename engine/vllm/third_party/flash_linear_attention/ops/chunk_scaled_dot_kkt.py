@@ -8,6 +8,8 @@
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
 
+import os
+
 import torch
 
 from vllm.platforms import current_platform
@@ -111,6 +113,65 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_t[:, None])
 
 
+
+@triton.jit(do_not_specialize=["T"])
+def _chunk_scaled_dot_kkt_fwd_kernel_direct(
+    k,
+    beta,
+    g,
+    A,
+    cu_seqlens,
+    chunk_indices,
+    T,
+    H: tl.constexpr,
+    Hg: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    USE_G: tl.constexpr,
+):
+    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_b, i_h = i_bh // H, i_bh % H
+    if IS_VARLEN:
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int32)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+        T = eos - bos
+    else:
+        bos = i_b * T
+    o_t = i_t * BT + tl.arange(0, BT)
+    m_t = o_t < T
+
+    p_beta = beta + bos * H + i_h + o_t * H
+    b_beta = tl.load(p_beta, mask=m_t, other=0.0)
+
+    b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    for i_k in range(tl.cdiv(K, BK)):
+        o_k = i_k * BK + tl.arange(0, BK)
+        p_k = (
+            k
+            + (bos * Hg + i_h // (H // Hg)) * K
+            + o_t[:, None] * (Hg * K)
+            + o_k[None, :]
+        )
+        b_k = tl.load(p_k, mask=m_t[:, None] & (o_k < K)[None, :], other=0.0)
+        b_kb = b_k * b_beta[:, None]
+        b_A += tl.dot(b_kb, tl.trans(b_k).to(b_kb.dtype))
+
+    m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
+    if USE_G:
+        p_g = g + bos * H + i_h + o_t * H
+        b_g = tl.load(p_g, mask=m_t, other=0.0)
+        b_g_diff = tl.where(m_A, b_g[:, None] - b_g[None, :], 0.0)
+        b_A = tl.where(m_A, b_A * exp(b_g_diff), 0.0)
+    else:
+        b_A = tl.where(m_A, b_A, 0.0)
+    p_A = A + (bos * H + i_h) * BT + o_t[:, None] * (BT * H) + tl.arange(0, BT)[None, :]
+    tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=m_t[:, None])
+
+
 def chunk_scaled_dot_kkt_fwd(
     k: torch.Tensor,
     g: torch.Tensor | None = None,
@@ -154,6 +215,31 @@ def chunk_scaled_dot_kkt_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
+    if (
+        K == 128
+        and BT == 64
+        and not _CAST_DOT_TO_K_DTYPE
+        and os.environ.get("VLLM_METAX_GDN_C550_PREFILL_TUNE", "1") != "0"
+    ):
+        _chunk_scaled_dot_kkt_fwd_kernel_direct[(NT, B * H)](
+            k=k,
+            beta=beta,
+            g=g,
+            A=A,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            BT=BT,
+            BK=64,
+            IS_VARLEN=(cu_seqlens is not None),
+            USE_G=(g is not None),
+            num_warps=2,
+            num_stages=1,
+        )
+        return A
     chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
         k=k,
         g=g,

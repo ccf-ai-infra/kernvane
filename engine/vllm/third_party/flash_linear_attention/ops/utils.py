@@ -80,39 +80,66 @@ def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]
     return wrapper
 
 
+_FLA_SINGLE_GPU: bool | None = None
+
+
+def _fla_is_single_gpu() -> bool:
+    global _FLA_SINGLE_GPU
+    sg = _FLA_SINGLE_GPU
+    if sg is None:
+        sg = torch.cuda.is_available() and torch.cuda.device_count() == 1
+        _FLA_SINGLE_GPU = sg
+    return sg
+
+
 def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
     """
     A decorator to make sure all input tensors are contiguous and set the device based on input tensors.
     """
+    _Tensor = torch.Tensor
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        contiguous_args = (
-            i if not isinstance(i, torch.Tensor) else i.contiguous() for i in args
-        )
-        contiguous_kwargs = {
-            k: (v if not isinstance(v, torch.Tensor) else v.contiguous())
-            for k, v in kwargs.items()
-        }
-
-        tensor = None
+        first_tensor = None
+        need_contig_args = False
         for arg in args:
-            if isinstance(arg, torch.Tensor):
-                tensor = arg
-                break
-        if tensor is None:
+            if isinstance(arg, _Tensor):
+                if first_tensor is None:
+                    first_tensor = arg
+                if not arg.is_contiguous():
+                    need_contig_args = True
+        need_contig_kwargs = False
+        if kwargs:
             for value in kwargs.values():
-                if isinstance(value, torch.Tensor):
-                    tensor = value
-                    break
+                if isinstance(value, _Tensor):
+                    if first_tensor is None:
+                        first_tensor = value
+                    if not value.is_contiguous():
+                        need_contig_kwargs = True
 
-        if tensor is not None:
-            ctx = torch.accelerator.device_index(tensor.device.index)
-        else:
-            ctx = contextlib.nullcontext()
+        if need_contig_args:
+            args = tuple(
+                i.contiguous() if (isinstance(i, _Tensor) and not i.is_contiguous()) else i
+                for i in args
+            )
+        if need_contig_kwargs:
+            kwargs = {
+                k: (v.contiguous() if (isinstance(v, _Tensor) and not v.is_contiguous()) else v)
+                for k, v in kwargs.items()
+            }
 
-        with ctx:
-            return fn(*contiguous_args, **contiguous_kwargs)
+        if first_tensor is not None:
+            dev = first_tensor.device
+            dev_idx = dev.index
+            if dev.type == "cuda" and dev_idx is not None and (
+                (dev_idx == 0 and _fla_is_single_gpu())
+                or dev_idx == torch.cuda.current_device()
+            ):
+                return fn(*args, **kwargs)
+            with torch.accelerator.device_index(dev_idx):
+                return fn(*args, **kwargs)
+
+        return fn(*args, **kwargs)
 
     return wrapper
 

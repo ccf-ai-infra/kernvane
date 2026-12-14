@@ -150,6 +150,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.checkpoint_builder = MambaPrefillCheckpointBuilder(
             vllm_config, kv_cache_spec
         )
+        self._arange_buf_i64: torch.Tensor | None = None
+        self._arange_buf_i32: torch.Tensor | None = None
         from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
             _resolve_gdn_prefill_backend,
         )
@@ -354,6 +356,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     spec_sequence_masks_cpu, device=query_start_loc.device
                 )
 
+        _spec_prefix_contig = False
         if spec_sequence_masks is None:
             # V2 already excludes prefills from full decode graphs via
             # has_prefill. Classify first chunks as prefills to mask recycled
@@ -429,19 +432,32 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 num_decodes = 0
                 num_decode_tokens = 0
 
+            _spec_prefix_contig = False
             if num_prefills == 0 and num_decodes == 0:
                 spec_token_size = min(
                     num_spec_decodes * (self.num_spec + 1),
-                    query_start_loc_cpu[-1].item(),
+                    int(query_start_loc_cpu[-1].item()),
                 )
-                spec_token_indx = torch.arange(
-                    spec_token_size,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                non_spec_token_indx = torch.empty(
-                    0, dtype=torch.int32, device=query_start_loc.device
-                )
+                _dev = query_start_loc.device
+                _buf32 = self._arange_buf_i32
+                if (
+                    _buf32 is None
+                    or _buf32.device != _dev
+                    or _buf32.size(0) < spec_token_size
+                ):
+                    if _dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                        spec_token_indx = torch.arange(
+                            spec_token_size, dtype=torch.int32, device=_dev
+                        )
+                    else:
+                        _buf32 = torch.arange(
+                            max(spec_token_size, 4096), dtype=torch.int32, device=_dev
+                        )
+                        self._arange_buf_i32 = _buf32
+                        spec_token_indx = _buf32[:spec_token_size]
+                else:
+                    spec_token_indx = _buf32[:spec_token_size]
+                non_spec_token_indx = spec_token_indx[:0]
                 # Padded sequences trail the spec decodes, so slice them off
                 # rather than gather with the host mask (an H2D copy + a kernel).
                 spec_state_indices_tensor = block_table_tensor[
@@ -454,6 +470,49 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
                 non_spec_query_start_loc = None
                 non_spec_query_start_loc_cpu = None
+            elif bool(spec_sequence_masks_cpu[:num_spec_decodes].all()):
+                # Fast path: spec-decode requests occupy a contiguous prefix
+                # [0, num_spec_decodes), followed by all non-spec requests.
+                # Eliminates repeat_interleave, GPU radix argsort, boolean-mask
+                # H2D/gathers, and cumsum launches (bit-exact with fallback).
+                _spec_prefix_contig = True
+                total_tokens = int(query_start_loc_cpu[-1].item())
+                _dev = query_start_loc.device
+                _buf64 = self._arange_buf_i64
+                if (
+                    _buf64 is None
+                    or _buf64.device != _dev
+                    or _buf64.size(0) < total_tokens
+                ):
+                    if _dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                        _idx64 = torch.arange(
+                            total_tokens, dtype=torch.int64, device=_dev
+                        )
+                    else:
+                        _buf64 = torch.arange(
+                            max(total_tokens, 65536), dtype=torch.int64, device=_dev
+                        )
+                        self._arange_buf_i64 = _buf64
+                        _idx64 = _buf64[:total_tokens]
+                else:
+                    _idx64 = _buf64[:total_tokens]
+
+                spec_token_indx = _idx64[:num_spec_decode_tokens]
+                non_spec_token_indx = _idx64[num_spec_decode_tokens:total_tokens]
+
+                spec_state_indices_tensor = block_table_tensor[
+                    :num_spec_decodes, : self.num_spec + 1
+                ]
+                non_spec_state_indices_tensor = block_table_tensor[
+                    num_spec_decodes:, 0
+                ]
+                spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
+                non_spec_query_start_loc = (
+                    query_start_loc[num_spec_decodes:] - num_spec_decode_tokens
+                )
+                non_spec_query_start_loc_cpu = (
+                    query_start_loc_cpu[num_spec_decodes:] - num_spec_decode_tokens
+                )
             else:
                 spec_token_masks = torch.repeat_interleave(
                     spec_sequence_masks,
@@ -503,7 +562,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
 
             assert num_accepted_tokens is not None
-            if num_prefills == 0 and num_decodes == 0:
+            if (num_prefills == 0 and num_decodes == 0) or _spec_prefix_contig:
                 num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
             else:
                 num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
@@ -560,7 +619,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             context_lens_tensor = m.compute_num_computed_tokens()
             has_initial_state = context_lens_tensor > 0
             if spec_sequence_masks_cpu is not None:
-                has_initial_state = has_initial_state[~spec_sequence_masks_cpu]
+                if _spec_prefix_contig:
+                    has_initial_state = has_initial_state[num_spec_decodes:]
+                else:
+                    has_initial_state = has_initial_state[~spec_sequence_masks_cpu]
                 assert non_spec_query_start_loc_cpu is not None
             nums_dict, batch_ptr, token_chunk_offset_ptr = (
                 compute_causal_conv1d_metadata(
@@ -577,9 +639,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         checkpoint: MambaPrefillCheckpointMetadata | None = None
         if num_prefills > 0:
-            request_rows = list(range(m.num_reqs))
             if spec_sequence_masks_cpu is not None:
-                request_rows = (~spec_sequence_masks_cpu).nonzero().flatten().tolist()
+                if _spec_prefix_contig:
+                    request_rows = list(range(num_spec_decodes, spec_sequence_masks_cpu.size(0)))
+                else:
+                    request_rows = (~spec_sequence_masks_cpu).nonzero().flatten().tolist()
+            else:
+                request_rows = list(range(m.num_reqs))
             checkpoint = self.checkpoint_builder.build(m, request_rows)
 
         flashinfer_checkpoint_plan: GDNFlashInferCheckpointPlan | None = None

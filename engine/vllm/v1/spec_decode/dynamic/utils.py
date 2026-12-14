@@ -1,7 +1,67 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 DynamicSDSchedule = list[tuple[int, int, int]]
+
+
+def adaptive_k_enabled() -> bool:
+    return os.environ.get("VLLM_METAX_ADAPTIVE_K", "0") == "1"
+
+
+def get_adaptive_k_config(
+    max_num_spec_tokens: int,
+) -> tuple[tuple[int, ...], int, float, float, float, float, float]:
+    """Return (tiers, max_bs, gamma, decay, hyst, prior_p, prior_w) for Adaptive-K."""
+    raw_tiers = os.environ.get("VLLM_METAX_ADAPTIVE_K_TIERS", "4,5,6,7,9,11")
+    tiers_list: list[int] = []
+    for tok in raw_tiers.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        val = int(tok)
+        if 2 <= val <= max_num_spec_tokens:
+            tiers_list.append(val)
+    tiers = tuple(sorted(set(tiers_list)))
+    max_bs = int(os.environ.get("VLLM_METAX_ADAPTIVE_K_MAX_BS", "8"))
+    gamma = float(os.environ.get("VLLM_METAX_ADAPTIVE_K_GAMMA", "0.115"))
+    decay = float(os.environ.get("VLLM_METAX_ADAPTIVE_K_DECAY", "0.65"))
+    hyst = float(os.environ.get("VLLM_METAX_ADAPTIVE_K_HYST", "0.003"))
+    prior_p = float(os.environ.get("VLLM_METAX_ADAPTIVE_K_PRIOR_P", "0.80"))
+    prior_w = float(os.environ.get("VLLM_METAX_ADAPTIVE_K_PRIOR_W", "1.5"))
+    return tiers, max_bs, gamma, decay, hyst, prior_p, prior_w
+
+
+def _adaptive_k_score(k: int, p: float, gamma: float) -> float:
+    if p >= 0.9999:
+        expected_tau = float(k + 1)
+    else:
+        expected_tau = (1.0 - (p ** (k + 1))) / (1.0 - p)
+    return expected_tau / (1.0 + gamma * k)
+
+
+def select_adaptive_k(
+    p_hat: float,
+    tiers: tuple[int, ...],
+    gamma: float,
+    last_k: int | None = None,
+    hyst: float = 0.003,
+) -> int:
+    """Choose throughput-optimal k in `tiers` via SpecDec++ marginal cost-benefit."""
+    p = min(max(p_hat, 0.05), 0.9999)
+    best_k = tiers[0]
+    best_score = _adaptive_k_score(best_k, p, gamma)
+    for k in tiers[1:]:
+        sc = _adaptive_k_score(k, p, gamma)
+        if sc > best_score:
+            best_score = sc
+            best_k = k
+    if last_k is not None and last_k in tiers:
+        last_score = _adaptive_k_score(last_k, p, gamma)
+        if best_score <= (1.0 + hyst) * last_score:
+            return last_k
+    return best_k
 
 
 def validate_and_normalize_dynamic_sd_schedule(

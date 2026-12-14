@@ -2142,6 +2142,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             a=a,
             output_gate=output_gate,
             core_attn_out=core_attn_out,
+            attn_metadata=attn_metadata,
         )
 
     def _can_use_fused_gdn_mtp_decode(
@@ -2167,9 +2168,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         output_gate: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
-            layer_norm_fwd,
-        )
+        layer_norm_fwd = getattr(self, "_cached_layer_norm_fwd", None)
+        if layer_norm_fwd is None:
+            from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
+                layer_norm_fwd,
+            )
+            self._cached_layer_norm_fwd = layer_norm_fwd
 
         x_shape = x.shape
         assert output_gate.shape == x_shape
@@ -2180,9 +2184,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert x_2d.stride(-1) == 1
         assert output_gate_2d.stride(-1) == 1
         assert out_2d.stride(-1) == 1
+        w = self.norm.weight
+        if not w.is_contiguous():
+            w = w.contiguous()
         layer_norm_fwd(
             x_2d,
-            self.norm.weight.contiguous(),
+            w,
             self.norm.bias,
             self.norm.eps,
             z=output_gate_2d,
@@ -2202,15 +2209,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         a: torch.Tensor,
         output_gate: torch.Tensor,
         core_attn_out: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata | None = None,
     ) -> None:
-        forward_context = get_forward_context()
-        attn_metadata_raw = forward_context.attn_metadata
-        attn_metadata = None
-        if isinstance(attn_metadata_raw, dict):
-            attn_metadata = attn_metadata_raw.get(self.prefix)
         if attn_metadata is None:
-            self._warmup_prefill_kernels(mixed_qkv, 0)
-            return
+            forward_context = get_forward_context()
+            attn_metadata_raw = forward_context.attn_metadata
+            if isinstance(attn_metadata_raw, dict):
+                attn_metadata = attn_metadata_raw.get(self.prefix)
+            if attn_metadata is None:
+                self._warmup_prefill_kernels(mixed_qkv, 0)
+                return
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
         if (

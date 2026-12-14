@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
@@ -7,7 +8,11 @@ import torch
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.spec_decode.dynamic.utils import (
+    adaptive_k_enabled,
+    build_dynamic_sd_schedule_lookup,
+    get_adaptive_k_config,
+)
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -65,14 +70,48 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 vllm_max_batch_size=self.max_num_reqs,
                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
             )
-            self._capture_descs = {
-                mode: [
+            prune_sd_cg = os.environ.get("VLLM_METAX_PRUNE_DYNAMIC_SD_CG", "1") != "0"
+            adapt_tiers: tuple[int, ...] = ()
+            adapt_max_bs = 0
+            if adaptive_k_enabled() and self.vllm_config.num_speculative_tokens >= 2:
+                adapt_tiers, adapt_max_bs, *_ = get_adaptive_k_config(
+                    self.vllm_config.num_speculative_tokens
+                )
+            spec_ks = sorted((set(dense_schedule) | set(adapt_tiers)) - {0, 1}, reverse=True)
+            max_bs_by_k: dict[int, int] = {}
+            min_bs_by_k: dict[int, int] = {}
+            if prune_sd_cg:
+                for bs, ns in enumerate(dense_schedule[1:], 1):
+                    if bs > max_bs_by_k.get(ns, 0):
+                        max_bs_by_k[ns] = bs
+                    if ns not in min_bs_by_k:
+                        min_bs_by_k[ns] = bs
+                for ak in adapt_tiers:
+                    if adapt_max_bs > max_bs_by_k.get(ak, 0):
+                        max_bs_by_k[ak] = adapt_max_bs
+                    min_bs_by_k[ak] = 1
+            new_capture_descs = {}
+            for mode, descs in self._capture_descs.items():
+                cap_by_k: dict[int, int] | None = None
+                floor_by_k: dict[int, int] | None = None
+                if prune_sd_cg and mode == CUDAGraphMode.FULL:
+                    cap_by_k = {}
+                    floor_by_k = {}
+                    for k in spec_ks:
+                        max_bs = max_bs_by_k.get(k, self.max_num_reqs)
+                        ge_sizes = [d.num_tokens for d in descs if d.num_tokens >= max_bs]
+                        cap_by_k[k] = min(ge_sizes) if ge_sizes else max_bs
+                        # For decode s2..sk, k_next is chosen from current bs directly,
+                        # so bs_cap < min_bs_by_k[k] is strictly unreachable!
+                        floor_by_k[k] = min_bs_by_k.get(k, 1)
+                new_capture_descs[mode] = [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
                     for desc in descs
-                    for k in sorted(set(dense_schedule) - {0, 1}, reverse=True)
+                    for k in spec_ks
+                    if cap_by_k is None
+                    or (floor_by_k[k] <= desc.num_tokens <= cap_by_k[k])
                 ]
-                for mode, descs in self._capture_descs.items()
-            }
+            self._capture_descs = new_capture_descs
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,

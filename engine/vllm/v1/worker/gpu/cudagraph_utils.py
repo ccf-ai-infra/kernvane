@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import os
 import itertools
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Sequence
@@ -41,7 +42,11 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.hisparse.binding import release_hisparse_profiling_cache
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.spec_decode.dynamic.utils import (
+    adaptive_k_enabled,
+    build_dynamic_sd_schedule_lookup,
+    get_adaptive_k_config,
+)
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
@@ -60,6 +65,13 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 
 logger = init_logger(__name__)
+
+_CAPTURING_FULL_CUDAGRAPH: bool = False
+
+
+def is_capturing_full_cudagraph() -> bool:
+    """Return True while CudaGraphManager.capture() warms up or captures FULL graphs."""
+    return _CAPTURING_FULL_CUDAGRAPH
 
 
 class AttentionState(NamedTuple):
@@ -290,14 +302,59 @@ class CudaGraphManager:
                 vllm_max_batch_size=self.max_num_reqs,
                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
             )
-            decode_query_lens = sorted(
-                {
-                    num_spec + num_new_sampled_tokens_per_step
-                    for num_spec in dense_schedule[1:]
-                }
-            )
+            adapt_tiers: tuple[int, ...] = ()
+            adapt_max_bs = 0
+            if adaptive_k_enabled() and self.vllm_config.num_speculative_tokens >= 2:
+                adapt_tiers, adapt_max_bs, *_ = get_adaptive_k_config(
+                    self.vllm_config.num_speculative_tokens
+                )
+            qlen_set = {
+                num_spec + num_new_sampled_tokens_per_step
+                for num_spec in dense_schedule[1:]
+            }
+            for ak in adapt_tiers:
+                qlen_set.add(ak + num_new_sampled_tokens_per_step)
+            decode_query_lens = sorted(qlen_set)
+            max_tokens_by_qlen: dict[int, int] | None = None
+            min_reqs_by_qlen: dict[int, int] | None = None
+            if os.environ.get("VLLM_METAX_PRUNE_DYNAMIC_SD_CG", "1") != "0":
+                max_reqs_by_qlen: dict[int, int] = {}
+                min_sched_bs_by_qlen: dict[int, int] = {}
+                for bs, num_spec in enumerate(dense_schedule[1:], 1):
+                    qlen = num_spec + num_new_sampled_tokens_per_step
+                    if bs > max_reqs_by_qlen.get(qlen, 0):
+                        max_reqs_by_qlen[qlen] = bs
+                    if qlen not in min_sched_bs_by_qlen:
+                        min_sched_bs_by_qlen[qlen] = bs
+                for ak in adapt_tiers:
+                    qlen = ak + num_new_sampled_tokens_per_step
+                    if adapt_max_bs > max_reqs_by_qlen.get(qlen, 0):
+                        max_reqs_by_qlen[qlen] = adapt_max_bs
+                    min_sched_bs_by_qlen[qlen] = 1
+                max_tokens_by_qlen = {}
+                min_reqs_by_qlen = {}
+                for qlen, max_bs in max_reqs_by_qlen.items():
+                    target_toks = max_bs * qlen
+                    valid_rounded = [
+                        rt
+                        for sz in capture_sizes
+                        for rt in (round_up(sz, qlen),)
+                        if rt <= max_decode_tokens
+                        and rt <= max_cg_capture_size
+                        and (rt // qlen) <= self.max_num_reqs
+                    ]
+                    ge_rounded = [rt for rt in valid_rounded if rt >= target_toks]
+                    max_tokens_by_qlen[qlen] = (
+                        min(ge_rounded) if ge_rounded else max_decode_tokens
+                    )
+                    # Prune unreachable tiny-bs graphs on high-bs-only tiers (e.g. k=3
+                    # for bs>=17): keep bs>=8 so even sudden ramp-down pads into FULL CG.
+                    min_sched = min_sched_bs_by_qlen.get(qlen, 1)
+                    min_reqs_by_qlen[qlen] = 8 if min_sched > 8 else 1
         else:
             decode_query_lens = [self.decode_query_len]
+            max_tokens_by_qlen = None
+            min_reqs_by_qlen = None
 
         capture_varlen_decode = (
             separate_decode_routine and bool(decode_mode) and self.varlen_decode
@@ -327,6 +384,16 @@ class CudaGraphManager:
                         rounded_num_tokens > max_decode_tokens
                         or rounded_num_tokens > max_cg_capture_size
                         or rounded_num_reqs > self.max_num_reqs
+                        or (
+                            max_tokens_by_qlen is not None
+                            and rounded_num_tokens
+                            > max_tokens_by_qlen.get(decode_query_len, max_decode_tokens)
+                        )
+                        or (
+                            min_reqs_by_qlen is not None
+                            and rounded_num_reqs
+                            < min_reqs_by_qlen.get(decode_query_len, 1)
+                        )
                     ):
                         continue
 
@@ -383,15 +450,25 @@ class CudaGraphManager:
                 lora_descs = [
                     d for d in mode_descs if d.num_active_loras == num_active_loras
                 ]
-                current_range_start = 0
-                # Dynamic speculative decoding can produce multiple graphs with the same
-                # num_tokens. Group them so each graph covers the same candidate range.
-                for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
-                    matching = list(group)
-                    for i in range(current_range_start, num_tokens + 1):
-                        key = (i, num_active_loras)
-                        self._candidates.setdefault(key, []).extend(matching)
-                    current_range_start = num_tokens + 1
+                # Dynamic speculative decoding captures FULL graphs across multiple
+                # uniform_token_counts. Compute range buckets independently per
+                # uniform_token_count so a graph for one query length never eclipses
+                # the next valid FULL graph for a different query length.
+                descs_by_uniform: defaultdict[
+                    int | None, list[BatchExecutionDescriptor]
+                ] = defaultdict(list)
+                for d in lora_descs:
+                    descs_by_uniform[d.uniform_token_count].append(d)
+                for uniform_descs in descs_by_uniform.values():
+                    current_range_start = 0
+                    for num_tokens, group in groupby(
+                        uniform_descs, lambda d: d.num_tokens
+                    ):
+                        matching = list(group)
+                        for i in range(current_range_start, num_tokens + 1):
+                            key = (i, num_active_loras)
+                            self._candidates.setdefault(key, []).extend(matching)
+                        current_range_start = num_tokens + 1
 
     @property
     def dp_size(self) -> int:
@@ -459,58 +536,64 @@ class CudaGraphManager:
                     descs = descs[: self._max_full_descs_to_capture]
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
-                for desc in descs:
-                    # Prepare inputs and get forward function
-                    forward_fn = create_forward_fn(desc, warmup=True)
+                global _CAPTURING_FULL_CUDAGRAPH
+                prev_capturing_full = _CAPTURING_FULL_CUDAGRAPH
+                _CAPTURING_FULL_CUDAGRAPH = mode == CUDAGraphMode.FULL
+                try:
+                    for desc in descs:
+                        # Prepare inputs and get forward function
+                        forward_fn = create_forward_fn(desc, warmup=True)
 
-                    # Warmup
-                    forward_fn(CUDAGraphMode.NONE)
+                        # Warmup
+                        forward_fn(CUDAGraphMode.NONE)
 
-                    # Capture
-                    logger.debug(
-                        "CG Capture: mode=%s, batch_desc=%s",
-                        desc.cg_mode.name,
-                        desc,
-                    )
-                    if (
-                        desc.cg_mode == CUDAGraphMode.PIECEWISE
-                        and not self.use_breakable_cg
-                    ):
-                        forward_fn(CUDAGraphMode.PIECEWISE)
-                    else:
-                        # Capture with fresh attention state.
-                        forward_fn = create_forward_fn(desc, warmup=False)
-                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                            forward_fn(CUDAGraphMode.PIECEWISE)
-                            continue
-                        assert desc not in self.graphs, (
-                            f"Graph already captured for {desc}"
+                        # Capture
+                        logger.debug(
+                            "CG Capture: mode=%s, batch_desc=%s",
+                            desc.cg_mode.name,
+                            desc,
                         )
-                        graph = torch.cuda.CUDAGraph()
-                        # Sync offloader's copy stream before capture.
-                        # Ensure any pre-capture prefetches from offloader are complete.
-                        get_offloader().sync_prev_onload()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_before = torch.accelerator.get_memory_info()[0]
-                        with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
-                            ),
+                        if (
+                            desc.cg_mode == CUDAGraphMode.PIECEWISE
+                            and not self.use_breakable_cg
                         ):
-                            forward_fn(CUDAGraphMode.NONE)
-                            # Join offloader's copy stream after forward to avoid
-                            # unjoined stream error. The last layer's start_prefetch
-                            # forks copy_stream, but wait_prefetch only happens in
-                            # the next forward pass.
-                            get_offloader().join_after_forward()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_after = torch.accelerator.get_memory_info()[0]
-                            self._capture_mem_samples.append(free_before - free_after)
-                        self.graphs[desc] = graph
-                        compilation_counter.num_cudagraph_captured += 1
+                            forward_fn(CUDAGraphMode.PIECEWISE)
+                        else:
+                            # Capture with fresh attention state.
+                            forward_fn = create_forward_fn(desc, warmup=False)
+                            if desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                                forward_fn(CUDAGraphMode.PIECEWISE)
+                                continue
+                            assert desc not in self.graphs, (
+                                f"Graph already captured for {desc}"
+                            )
+                            graph = torch.cuda.CUDAGraph()
+                            # Sync offloader's copy stream before capture.
+                            # Ensure any pre-capture prefetches from offloader are complete.
+                            get_offloader().sync_prev_onload()
+                            if self._capture_mem_samples is not None:
+                                torch.accelerator.synchronize()
+                                free_before = torch.accelerator.get_memory_info()[0]
+                            with (
+                                capture_pool(self.pool, self.vllm_config) as pool,
+                                torch.cuda.graph(
+                                    graph, pool, stream=self._capture_stream(desc)
+                                ),
+                            ):
+                                forward_fn(CUDAGraphMode.NONE)
+                                # Join offloader's copy stream after forward to avoid
+                                # unjoined stream error. The last layer's start_prefetch
+                                # forks copy_stream, but wait_prefetch only happens in
+                                # the next forward pass.
+                                get_offloader().join_after_forward()
+                            if self._capture_mem_samples is not None:
+                                torch.accelerator.synchronize()
+                                free_after = torch.accelerator.get_memory_info()[0]
+                                self._capture_mem_samples.append(free_before - free_after)
+                            self.graphs[desc] = graph
+                            compilation_counter.num_cudagraph_captured += 1
+                finally:
+                    _CAPTURING_FULL_CUDAGRAPH = prev_capturing_full
 
         self._graphs_captured = True
 

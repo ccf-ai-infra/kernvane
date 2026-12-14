@@ -127,6 +127,7 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
         self.checkpoint_builder = MambaPrefillCheckpointBuilder(
             vllm_config, kv_cache_spec
         )
+        self._arange_buf_i64: torch.Tensor | None = None
         self.use_full_cuda_graph = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
@@ -326,6 +327,9 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
 
         assert num_accepted_tokens is not None
         non_spec_req_idx: torch.Tensor | None = None
+        _groups_contig = False
+        _n_sd = num_spec_decodes + num_decodes
+        _n_all = _n_sd + num_prefills
 
         if num_decodes == 0 and num_prefills == 0:
             # All real requests are speculative; zero-length padding is trailing.
@@ -336,6 +340,49 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
             non_spec_state_indices_tensor = None
             spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
             non_spec_query_start_loc = None
+        elif (
+            (num_spec_decodes == 0 or bool(spec_sequence_masks_cpu[:num_spec_decodes].all()))
+            and (num_decodes == 0 or bool(decode_mask_cpu[num_spec_decodes:_n_sd].all()))
+            and (num_prefills == 0 or bool(prefill_mask_cpu[_n_sd:_n_all].all()))
+        ):
+            # Fast path: [spec | decode | prefill | trailing zero-len pad] are
+            # already contiguous in request order. Eliminates 3 H2D index copies,
+            # index_fill_, repeat_interleave, GPU radix argsort, gathers & cumsums.
+            _groups_contig = True
+            total_tokens = int(query_start_loc_cpu[-1].item())
+            _dev = query_start_loc.device
+            _buf64 = self._arange_buf_i64
+            if (
+                _buf64 is None
+                or _buf64.device != _dev
+                or _buf64.size(0) < total_tokens
+            ):
+                if _dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                    _idx64 = torch.arange(
+                        total_tokens, dtype=torch.int64, device=_dev
+                    )
+                else:
+                    _buf64 = torch.arange(
+                        max(total_tokens, 65536), dtype=torch.int64, device=_dev
+                    )
+                    self._arange_buf_i64 = _buf64
+                    _idx64 = _buf64[:total_tokens]
+            else:
+                _idx64 = _buf64[:total_tokens]
+
+            spec_token_indx = _idx64[:num_spec_decode_tokens]
+            non_spec_token_indx = _idx64[num_spec_decode_tokens:total_tokens]
+
+            spec_state_indices_tensor = block_table_tensor[:num_spec_decodes, 0]
+            num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
+            non_spec_state_indices_tensor = block_table_tensor[
+                num_spec_decodes:_n_all, 0
+            ]
+            spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
+            non_spec_query_start_loc = (
+                query_start_loc[num_spec_decodes : _n_all + 1]
+                - num_spec_decode_tokens
+            )
         else:
             # Mixed batch: build a per-token group key consistent with the
             # request grouping above (spec=0 | decode=1 | prefill=2) and a
@@ -393,7 +440,12 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
 
         checkpoint = None
         if num_prefills > 0:
-            checkpoint = self.checkpoint_builder.build(m, non_spec_req_idx_cpu.tolist())
+            _ckpt_rows = (
+                list(range(num_spec_decodes, _n_all))
+                if _groups_contig
+                else non_spec_req_idx_cpu.tolist()
+            )
+            checkpoint = self.checkpoint_builder.build(m, _ckpt_rows)
 
         # Compute the conv-state slots for the non-spec decode/prefill split.
         if non_spec_state_indices_tensor is None:
@@ -409,8 +461,11 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
         state_indices_tensor_d = None
         if num_decodes > 0 or num_prefills > 0:
             num_computed_tokens = m.compute_num_computed_tokens()
-            assert non_spec_req_idx is not None
-            num_computed_tokens = num_computed_tokens[non_spec_req_idx]
+            if _groups_contig:
+                num_computed_tokens = num_computed_tokens[num_spec_decodes:_n_all]
+            else:
+                assert non_spec_req_idx is not None
+                num_computed_tokens = num_computed_tokens[non_spec_req_idx]
 
             state_indices_tensor_d = state_indices_tensor[:num_decodes]
             state_indices_tensor_p = state_indices_tensor[
