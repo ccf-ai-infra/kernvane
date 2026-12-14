@@ -10,6 +10,7 @@ Alignment without an expert map, or with ignore_invalid_experts=True, leaves
 only nonnegative expert IDs in processed blocks.
 """
 
+import os
 from typing import Any
 
 import torch
@@ -339,6 +340,65 @@ direct_register_custom_op(
 )
 
 
+def _select_prefill_w8a8_scaled_mm_key(
+    M: int,
+    N: int,
+    K: int,
+    out_dtype: torch.dtype,
+    a_dtype: torch.dtype,
+    b_dtype: torch.dtype,
+    bias: torch.Tensor | None,
+    azp_adj: torch.Tensor | None,
+    azp: torch.Tensor | None,
+) -> str:
+    """Select L1-verified strict 0-bit-diff mctlassEx ScaledGEMM key for prefill/mixed M>=700."""
+    if (
+        M < 700
+        or bias is not None
+        or azp_adj is not None
+        or azp is not None
+        or out_dtype is not torch.bfloat16
+        or a_dtype is not torch.int8
+        or b_dtype is not torch.int8
+        or os.environ.get("VLLM_METAX_PREFILL_SCALED_MM_KEYS", "1") == "0"
+    ):
+        return ""
+    if K == 2048 and (N == 12288 or N == 9216 or (N == 1024 and M >= 3800)):
+        return "KERNELKEY_GEMM_I8_TN_128X128X256"
+    return ""
+
+
+def _select_prefill_w8a8_moe_key(
+    batch_size: int,
+    N: int,
+    K: int,
+    num_experts: int,
+    topk: int,
+    mul_routed_weight: bool,
+    out_dtype: torch.dtype,
+) -> str:
+    """Select L1-verified strict 0-bit-diff mctlassEx FusedMoeGEMM key for prefill/mixed M>=400.
+
+    Matches identical kernel_m across w13 & w2 (km=64 for 400<=M<=800, km=128 for M>=3000)
+    so fast_moe_align runs once with consistent BLOCK_SIZE_M.
+    """
+    if (
+        num_experts != 256
+        or out_dtype is not torch.bfloat16
+        or os.environ.get("VLLM_METAX_PREFILL_MOE_KEYS", "1") == "0"
+    ):
+        return ""
+    if not mul_routed_weight and topk == 8 and N == 1024 and K == 2048:
+        if 400 <= batch_size <= 800:
+            return "GEMM_I8_TN_64X128X256"
+        if batch_size >= 3000:
+            return "GEMM_I8_TN_128X128X128_2STAGE"
+    elif mul_routed_weight and topk == 1 and N == 2048 and K == 512:
+        if 3200 <= batch_size <= 6400 and (batch_size & 7) == 0:
+            return "GEMM_I8_TN_64X128X128"
+    return ""
+
+
 # w8a8 scaled mm
 def mctlassEx_w8a8_scaled_mm_azp(
     out_dtype: torch.dtype,
@@ -357,9 +417,51 @@ def mctlassEx_w8a8_scaled_mm_azp(
     assert mctlass_scaled_gemm is not None, "mctlass scale op is not imported correctly"
     _, K = a.shape
     M, N = out.shape
-    mctlass_scaled_gemm(
-        [M, N, K], a, b, out, scale_a, scale_b.T, bias, azp_adj=azp_adj, azp=azp
-    )
+    kkey = ""
+    if (
+        azp_adj is None
+        and azp is None
+        and out_dtype is torch.bfloat16
+        and a.dtype is torch.int8
+        and b.dtype is torch.int8
+        and 40 <= M <= 72
+        and os.environ.get("VLLM_METAX_SCALED_GEMM_KEY_OPT", "1") != "0"
+    ):
+        if N == 12288 and K == 2048:
+            from vllm_metax.models.qwen4_exp.metax.ops.c550_ops import (
+                is_w9_full_decode_ctx,
+            )
+
+            if is_w9_full_decode_ctx():
+                kkey = "KERNELKEY_GEMM_I8_TN_64X128X256_32X64X256"
+        elif N == 2048 and K == 4096 and M <= 56:
+            from vllm_metax.models.qwen4_exp.metax.ops.c550_ops import (
+                is_w9_full_decode_ctx,
+            )
+
+            if is_w9_full_decode_ctx():
+                kkey = "KERNELKEY_GEMM_I8_TN_16X32X256"
+    if not kkey:
+        kkey = _select_prefill_w8a8_scaled_mm_key(
+            M, N, K, out_dtype, a.dtype, b.dtype, bias, azp_adj, azp
+        )
+    if kkey:
+        mctlass_scaled_gemm(
+            [M, N, K],
+            a,
+            b,
+            out,
+            scale_a,
+            scale_b.T,
+            bias,
+            azp_adj=azp_adj,
+            azp=azp,
+            kernel_key=kkey,
+        )
+    else:
+        mctlass_scaled_gemm(
+            [M, N, K], a, b, out, scale_a, scale_b.T, bias, azp_adj=azp_adj, azp=azp
+        )
     return out
 
 
@@ -529,26 +631,62 @@ def mctlassEx_fused_moe_gemm(
             )
         return c1.reshape(c.shape)
 
-    mctlass_moe_gemm(
-        a.size(0),
-        b.size(1),
-        a.size(1),
-        b.size(0),
-        EM,
-        topk,
-        a,
-        b,
-        c1,
-        a_scales,
-        b_scales,
-        bias,
-        topk_weights,
-        token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        mul_routed_weight,
-        filter_expert=filter_expert,
+    moe_kkey = (
+        _select_prefill_w8a8_moe_key(
+            a.size(0),
+            b.size(1),
+            a.size(1),
+            b.size(0),
+            topk,
+            mul_routed_weight,
+            c1.dtype,
+        )
+        if (bias is None and a.dtype is torch.int8 and b.dtype is torch.int8)
+        else ""
     )
+    if moe_kkey:
+        mctlass_moe_gemm(
+            a.size(0),
+            b.size(1),
+            a.size(1),
+            b.size(0),
+            EM,
+            topk,
+            a,
+            b,
+            c1,
+            a_scales,
+            b_scales,
+            bias,
+            topk_weights,
+            token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            filter_expert=filter_expert,
+            kernel_key=moe_kkey,
+        )
+    else:
+        mctlass_moe_gemm(
+            a.size(0),
+            b.size(1),
+            a.size(1),
+            b.size(0),
+            EM,
+            topk,
+            a,
+            b,
+            c1,
+            a_scales,
+            b_scales,
+            bias,
+            topk_weights,
+            token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            filter_expert=filter_expert,
+        )
     return c1.reshape(c.shape)
 
 
@@ -1085,6 +1223,13 @@ def cutlass_moe_mm_w8a8_get_kernel_m(
     K = qa.size(1)
     num_experts = qb.size(0)
     N = qb.size(1)
+    moe_kkey = _select_prefill_w8a8_moe_key(
+        batch_size, N, K, num_experts, topk, False, c1.dtype
+    )
+    if moe_kkey:
+        # mctlassEx get_kernel_m_basic rejects explicit kernel_key strings;
+        # parse tile M (64/128) directly from "GEMM_I8_TN_<M>X...".
+        return int(moe_kkey.split("_")[3].split("X")[0])
     return mctlass_moe_gemm.get_kernel_m(
         qa, qb, c1, num_experts, batch_size, N, K, topk
     )

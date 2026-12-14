@@ -88,5 +88,6 @@ class MacaChunkGatedDeltaRule(ChunkGatedDeltaRule):
                 chunk_indices=chunk_indices,
                 chunk_offsets=chunk_offsets,
                 use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                core_attn_out=core_attn_out,
                 aiter_prefill_metadata=aiter_prefill_metadata,
             )
