@@ -49,7 +49,9 @@ def test_should_unfuse_qkv_indexer_handles_regex_and_prefix():
 
     # Exact substring / suffix match
     assert _should_unfuse_qkv_indexer(
-        _make_mock_vllm_config(ignore=["model.layers.3.self_attn.indexer.index_qk_proj"])
+        _make_mock_vllm_config(
+            ignore=["model.layers.3.self_attn.indexer.index_qk_proj"]
+        )
     )
     # Regex matching indexer subtree (must NOT miss `re:` rules)
     assert _should_unfuse_qkv_indexer(
@@ -83,13 +85,17 @@ def test_block_size_validation_uses_hook_not_class_name():
     # Ordinary FlashAttention builder rejects non-power-of-two block sizes
     plain_fa = FlashAttentionMetadataBuilder.__new__(FlashAttentionMetadataBuilder)
     plain_fa.block_size = 1120
-    with pytest.raises(ValueError, match="Unsupported FlashAttention kernel block size"):
+    with pytest.raises(
+        ValueError, match="Unsupported FlashAttention kernel block size"
+    ):
         plain_fa._validate_block_size()
 
     # Non-QSA subclass whose class name happens to contain 'QSA' must STILL reject
     fake_fa = FakeNonQSASubclassNamedQSA.__new__(FakeNonQSASubclassNamedQSA)
     fake_fa.block_size = 1120
-    with pytest.raises(ValueError, match="Unsupported FlashAttention kernel block size"):
+    with pytest.raises(
+        ValueError, match="Unsupported FlashAttention kernel block size"
+    ):
         fake_fa._validate_block_size()
 
     qsa_builder = Qwen4ExpQSAMetadataBuilder.__new__(Qwen4ExpQSAMetadataBuilder)
@@ -191,8 +197,12 @@ def test_gpu_qsa_decode_uint8_fp8_exact_per_row_and_share(monkeypatch):
     block_topk = 16
     token_topk = block_topk * compress_ratio
 
-    q = torch.randn((num_rows, num_heads, head_dim), dtype=torch.bfloat16, device=device)
-    k_bf16 = torch.randn((num_pages, page_size, head_dim), dtype=torch.bfloat16, device=device)
+    q = torch.randn(
+        (num_rows, num_heads, head_dim), dtype=torch.bfloat16, device=device
+    )
+    k_bf16 = torch.randn(
+        (num_pages, page_size, head_dim), dtype=torch.bfloat16, device=device
+    )
     k_u8 = qsa_encode_fp8_e4m3_uint8(k_bf16)
     # Disjoint non-trivial page mapping spanning multiple pages (cross-page p0/p1)
     page_table = torch.tensor(
@@ -203,7 +213,11 @@ def test_gpu_qsa_decode_uint8_fp8_exact_per_row_and_share(monkeypatch):
     )
 
     # Exact FP32 reference using IEEE E4M3FN decoding
-    k_ref = k_u8.view(torch.float8_e4m3fn).float() if hasattr(torch, "float8_e4m3fn") else k_bf16.float()
+    k_ref = (
+        k_u8.view(torch.float8_e4m3fn).float()
+        if hasattr(torch, "float8_e4m3fn")
+        else k_bf16.float()
+    )
 
     for share_flag in ("0", "1"):
         monkeypatch.setenv("VLLM_METAX_QSA_INDEX_SHARE", share_flag)
@@ -280,13 +294,17 @@ def test_gpu_qsa_prepare_main_slot_upper_bound_canary():
     main_page = 16
     max_main_slot = main_blocks * main_page
 
-    q = torch.randn((num_tokens, num_q_heads * head_dim), dtype=torch.bfloat16, device=device)
+    q = torch.randn(
+        (num_tokens, num_q_heads * head_dim), dtype=torch.bfloat16, device=device
+    )
     k = torch.randn((num_tokens, head_dim), dtype=torch.bfloat16, device=device)
     pos = torch.arange(num_tokens, dtype=torch.int64, device=device)
     cos_sin = torch.ones((64, head_dim // 2), dtype=torch.float32, device=device)
     q_nw = torch.zeros((head_dim,), dtype=torch.bfloat16, device=device)
     k_nw = torch.zeros((head_dim,), dtype=torch.bfloat16, device=device)
-    q_out = torch.empty((num_tokens, num_q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    q_out = torch.empty(
+        (num_tokens, num_q_heads, head_dim), dtype=torch.bfloat16, device=device
+    )
     state_cache = torch.zeros((2, 8, head_dim), dtype=torch.bfloat16, device=device)
     state_slots = torch.full((num_tokens,), -1, dtype=torch.int32, device=device)
     state_bt = torch.zeros((1, 1), dtype=torch.int32, device=device)
@@ -297,7 +315,9 @@ def test_gpu_qsa_prepare_main_slot_upper_bound_canary():
     comp_cache = torch.zeros((2, 16, head_dim), dtype=torch.bfloat16, device=device)
 
     main_qkv = torch.randn(
-        (num_tokens, 2 * (main_hq + main_hk) * main_d), dtype=torch.bfloat16, device=device
+        (num_tokens, 2 * (main_hq + main_hk) * main_d),
+        dtype=torch.bfloat16,
+        device=device,
     )
     main_qn = torch.zeros((main_d,), dtype=torch.bfloat16, device=device)
     main_kn = torch.zeros((main_d,), dtype=torch.bfloat16, device=device)
@@ -381,7 +401,9 @@ def test_gpu_qsa_decode_two_queries_saturated_history_matches_independent_one_ro
     # Build orthogonal key signatures in two distinct historical regions:
     # - blocks 4..7 (page 0) align strongly with dims [0:32]  -> preferred by query 0
     # - blocks 28..31 (page 1) align strongly with dims [64:96] -> preferred by query 1
-    k_bf16 = torch.zeros((num_pages, page_size, head_dim), dtype=torch.bfloat16, device=device)
+    k_bf16 = torch.zeros(
+        (num_pages, page_size, head_dim), dtype=torch.bfloat16, device=device
+    )
     page_table = torch.tensor([[3, 1, 5, 0]], dtype=torch.int32, device=device)
     # Physical page 3 (logical cols 0..15): cols 4..7 prefer query 0
     k_bf16[3, 4:8, 0:32] = 2.0
@@ -417,11 +439,20 @@ def test_gpu_qsa_decode_two_queries_saturated_history_matches_independent_one_ro
     # Explicit anchor sharing (opt-in): row 1 reuses anchor row 0's history (drops {28..31})
     anchor_idx = torch.full((1, block_topk), -1, dtype=torch.int32, device=device)
     qsa_select_paged_decode(
-        q[0:1], k_u8, page_table, visible[0:1], token_topk, compress_ratio, 1, anchor_idx
+        q[0:1],
+        k_u8,
+        page_table,
+        visible[0:1],
+        token_topk,
+        compress_ratio,
+        1,
+        anchor_idx,
     )
     packed_width = token_topk + compress_ratio + 1
     shared_out = torch.full((2, packed_width), -1, dtype=torch.int32, device=device)
-    logical_pos = torch.tensor([48 * compress_ratio, 49 * compress_ratio], dtype=torch.int32, device=device)
+    logical_pos = torch.tensor(
+        [48 * compress_ratio, 49 * compress_ratio], dtype=torch.int32, device=device
+    )
     expand_qsa_anchor_shared_indices(
         anchor_idx, logical_pos, visible, compress_ratio, token_topk, 2, shared_out
     )
@@ -457,7 +488,9 @@ def test_gpu_qsa_decode_uint8_fp8_signed_cross_page_qlen1_and_qlen2(
     # Disjoint pages: logical page 0 -> physical 2, logical page 1 -> physical 0
     page_table = torch.tensor([[2, 0]], dtype=torch.int32, device=device)
     # Fill all keys with E4M3FN 0xb8 == -1.0 (if misread as uint8 -> +184.0, highest!)
-    k_u8 = torch.full((num_pages, page_size, head_dim), 0xB8, dtype=torch.uint8, device=device)
+    k_u8 = torch.full(
+        (num_pages, page_size, head_dim), 0xB8, dtype=torch.uint8, device=device
+    )
     # Plant E4M3FN 0x38 == +1.0 straddling the page boundary:
     # logical cols 14, 15 (physical page 2, off 14, 15) and cols 16, 17 (physical page 0, off 0, 1)
     k_u8[2, 14:16, :] = 0x38
@@ -466,7 +499,9 @@ def test_gpu_qsa_decode_uint8_fp8_signed_cross_page_qlen1_and_qlen2(
     # Positive query -> dot with +1.0 (0x38) is +128 (>0), dot with -1.0 (0xb8) is -128 -> ReLU=0.
     # If uint8 0xb8 were misread numerically as +184.0, 0xb8 rows would beat 0x38 rows by 184x!
     q = torch.ones((qlen, num_heads, head_dim), dtype=torch.bfloat16, device=device)
-    visible = torch.tensor([24 + i for i in range(qlen)], dtype=torch.int32, device=device)
+    visible = torch.tensor(
+        [24 + i for i in range(qlen)], dtype=torch.int32, device=device
+    )
     out = torch.full((qlen, block_topk), -1, dtype=torch.int32, device=device)
 
     qsa_select_paged_decode(
@@ -498,9 +533,22 @@ def test_gpu_qsa_non_unit_kv_scales_fp8_and_nvfp4_roundtrip():
     block_size = 16
     num_blocks = 2
 
-    q = torch.randn((1, num_q_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
-    k = torch.randn((num_tokens, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 2.0
-    v = torch.randn((num_tokens, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.4
+    q = (
+        torch.randn((1, num_q_heads, head_dim), dtype=torch.bfloat16, device=device)
+        * 0.5
+    )
+    k = (
+        torch.randn(
+            (num_tokens, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device
+        )
+        * 2.0
+    )
+    v = (
+        torch.randn(
+            (num_tokens, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device
+        )
+        * 0.4
+    )
     slots = torch.arange(num_tokens, dtype=torch.int32, device=device)
     block_table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
     logical_indices = torch.cat(
@@ -510,28 +558,56 @@ def test_gpu_qsa_non_unit_kv_scales_fp8_and_nvfp4_roundtrip():
         ]
     ).unsqueeze(0)
     token_to_req = torch.zeros((1,), dtype=torch.int32, device=device)
-    output_gate = torch.zeros((1, num_q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    output_gate = torch.zeros(
+        (1, num_q_heads, head_dim), dtype=torch.bfloat16, device=device
+    )
 
     # Reference BF16 attention
-    bf16_k_cache = torch.zeros((num_blocks, block_size, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    bf16_k_cache = torch.zeros(
+        (num_blocks, block_size, num_kv_heads, head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    )
     bf16_v_cache = torch.zeros_like(bf16_k_cache)
     bf16_k_cache[0] = k
     bf16_v_cache[0] = v
-    ref_out = torch.empty((1, num_q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    ref_out = torch.empty(
+        (1, num_q_heads, head_dim), dtype=torch.bfloat16, device=device
+    )
     qsa_sparse_paged_attention(
-        q, bf16_k_cache, bf16_v_cache, logical_indices, block_table, token_to_req, False, ref_out,
+        q,
+        bf16_k_cache,
+        bf16_v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        False,
+        ref_out,
         output_gate=output_gate,
     )
 
     # FP8 E4M3 uint8 path with non-unit k_scale=2.5, v_scale=0.5
     k_scale, v_scale = 2.5, 0.5
-    fp8_k = torch.zeros((num_blocks, block_size, num_kv_heads, head_dim), dtype=torch.uint8, device=device)
+    fp8_k = torch.zeros(
+        (num_blocks, block_size, num_kv_heads, head_dim),
+        dtype=torch.uint8,
+        device=device,
+    )
     fp8_v = torch.zeros_like(fp8_k)
     qsa_store_fp8_kv_cache(k, v, fp8_k, fp8_v, slots, k_scale=k_scale, v_scale=v_scale)
     fp8_out = torch.empty_like(ref_out)
     qsa_sparse_paged_attention(
-        q, fp8_k, fp8_v, logical_indices, block_table, token_to_req, False, fp8_out,
-        k_scale=k_scale, v_scale=v_scale, output_gate=output_gate,
+        q,
+        fp8_k,
+        fp8_v,
+        logical_indices,
+        block_table,
+        token_to_req,
+        False,
+        fp8_out,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        output_gate=output_gate,
     )
     cos_fp8 = torch.nn.functional.cosine_similarity(
         ref_out.float().flatten(), fp8_out.float().flatten(), dim=0
@@ -540,15 +616,87 @@ def test_gpu_qsa_non_unit_kv_scales_fp8_and_nvfp4_roundtrip():
 
     # NVFP4 packed path with non-unit k_scale=2.5, v_scale=0.5
     side_dim = nvfp4_kv_cache_full_dim(head_dim)
-    nv4_k = torch.zeros((num_blocks, block_size, num_kv_heads, side_dim), dtype=torch.uint8, device=device)
+    nv4_k = torch.zeros(
+        (num_blocks, block_size, num_kv_heads, side_dim),
+        dtype=torch.uint8,
+        device=device,
+    )
     nv4_v = torch.zeros_like(nv4_k)
-    qsa_store_nvfp4_kv_cache(k, v, nv4_k, nv4_v, slots, k_scale=k_scale, v_scale=v_scale)
+    qsa_store_nvfp4_kv_cache(
+        k, v, nv4_k, nv4_v, slots, k_scale=k_scale, v_scale=v_scale
+    )
     nv4_out = torch.empty_like(ref_out)
     qsa_sparse_paged_attention(
-        q, nv4_k, nv4_v, logical_indices, block_table, token_to_req, False, nv4_out,
-        k_scale=k_scale, v_scale=v_scale, output_gate=output_gate,
+        q,
+        nv4_k,
+        nv4_v,
+        logical_indices,
+        block_table,
+        token_to_req,
+        False,
+        nv4_out,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        output_gate=output_gate,
     )
     cos_nv4 = torch.nn.functional.cosine_similarity(
         ref_out.float().flatten(), nv4_out.float().flatten(), dim=0
     )
     assert cos_nv4.item() > 0.98, f"NVFP4 non-unit scale cos={cos_nv4.item()}"
+
+
+@pytest.mark.parametrize("optimized", ["0", "1"])
+def test_qsa_prefill_fallback_empty_table(monkeypatch, optimized):
+    """A CPU-only dispatch regression: empty tables produce no GPU work."""
+    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import (
+        qsa_select_paged_prefill,
+    )
+
+    monkeypatch.setenv("VLLM_METAX_QSA_INDEXER_COALESCED", "0")
+    monkeypatch.setenv("VLLM_METAX_QSA_OPTIMIZED", optimized)
+    out = torch.full((1, 1), 42, dtype=torch.int32)
+    qsa_select_paged_prefill(
+        torch.zeros(1, 1, 128, dtype=torch.bfloat16),
+        torch.zeros(1, 16, 1, 128, dtype=torch.bfloat16),
+        torch.empty(1, 0, dtype=torch.int32),
+        torch.tensor([5, 6], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        token_topk=4,
+        compress_ratio=4,
+        max_query_len=1,
+        block_indices=out,
+        max_seq_len=1,
+    )
+    assert out.tolist() == [[-1]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("optimized", ["0", "1"])
+def test_gpu_qsa_prefill_bf16_fallback_page_boundary(monkeypatch, optimized):
+    """A partial last compressed block must remain addressable after rounding."""
+    from vllm_metax.models.qwen4_exp.metax.ops.qsa_indexer import (
+        qsa_select_paged_prefill,
+    )
+
+    monkeypatch.setenv("VLLM_METAX_QSA_INDEXER_COALESCED", "0")
+    monkeypatch.setenv("VLLM_METAX_QSA_OPTIMIZED", optimized)
+    device = torch.device("cuda")
+    q = torch.ones(2, 1, 128, dtype=torch.bfloat16, device=device)
+    keys = torch.zeros(4, 16, 1, 128, dtype=q.dtype, device=device)
+    keys[3, 15] = 1
+    keys[1, 0] = 2
+    keys[1, 1] = 3  # Invisible even with the full-width workspace.
+    out = torch.full((2, 1), -1, dtype=torch.int32, device=device)
+    qsa_select_paged_prefill(
+        q,
+        keys,
+        torch.tensor([[3, 1]], dtype=torch.int32, device=device),
+        torch.tensor([7, 9], dtype=torch.int32, device=device),
+        torch.tensor([16, 17], dtype=torch.int32, device=device),
+        token_topk=4,
+        compress_ratio=4,
+        max_query_len=2,
+        block_indices=out,
+        max_seq_len=65,
+    )
+    assert out.tolist() == [[15], [16]]

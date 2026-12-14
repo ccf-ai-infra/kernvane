@@ -1990,10 +1990,7 @@ def qsa_select_paged_decode(
     use_triton_topk = metax_envs.VLLM_METAX_QSA_TRITON_TOPK
     skip_le_topk = (
         block_topk
-        if (
-            use_triton_topk
-            and metax_envs.VLLM_METAX_QSA_SKIP_LE_TOPK
-        )
+        if (use_triton_topk and metax_envs.VLLM_METAX_QSA_SKIP_LE_TOPK)
         else 0
     )
 

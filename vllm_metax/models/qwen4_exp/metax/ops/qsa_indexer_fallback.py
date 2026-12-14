@@ -425,7 +425,9 @@ def qsa_select_paged_prefill(
         visible_blocks,
         block_indices,
         max_columns=(
-            max(1, math.ceil(max_seq_len / compress_ratio)) if _USE_OPTIMIZED else None
+            max(1, math.ceil(max_seq_len / compress_ratio))
+            if metax_envs.VLLM_METAX_QSA_OPTIMIZED
+            else None
         ),
     )
 
