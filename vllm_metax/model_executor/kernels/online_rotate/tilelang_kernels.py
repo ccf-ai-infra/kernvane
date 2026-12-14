@@ -2,12 +2,16 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Final fused TileLang Hadamard implementation for wave64 GPUs."""
 
+import contextlib
+import fcntl
 import math
+import os
+import tempfile
+from collections.abc import Callable, Iterator
 
-import torch
 import tilelang
 import tilelang.language as T
-from collections.abc import Callable
+import torch
 
 from .autotune import get_hadamard_configs, supply_hadamard_inputs
 from .utils import (
@@ -190,6 +194,28 @@ def make_hadamard_kernel(
 
 
 _KERNEL_CACHE: dict[tuple[int, int, int, bool, str, int], Callable] = {}
+_AUTOTUNE_LOCK_PATH = os.path.join(
+    tempfile.gettempdir(), f"kernvane_hadamard_autotune_{os.getuid()}.lock"
+)
+
+
+@contextlib.contextmanager
+def _hadamard_autotune_lock() -> Iterator[None]:
+    """Serialize TileLang Hadamard autotuning across TP ranks.
+
+    TileLang's autotuner benchmarks candidate configs inside daemon sub-threads
+    whose thread-local CUDA/MACA device defaults to GPU 0. When all TP ranks
+    enter ``make_hadamard_kernel.compile`` simultaneously, 7+ worker threads
+    contend on GPU 0's MACA queue block allocator and trigger
+    ``[MXKW][E] ioctl create queue block timeout``. Serializing compilation
+    with an advisory file lock eliminates the contention (~1 s per rank).
+    """
+    with open(_AUTOTUNE_LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def hadamard(
@@ -237,14 +263,15 @@ def hadamard(
     )
     with torch.cuda.device(x.device):
         if key not in _KERNEL_CACHE:
-            _KERNEL_CACHE[key] = make_hadamard_kernel.compile(
-                hidden_size,
-                base_order,
-                inverse,
-                tilelang_dtype,
-                gemm_order=gemm_order,
-                device_id=device_id,
-            )
+            with _hadamard_autotune_lock():
+                _KERNEL_CACHE[key] = make_hadamard_kernel.compile(
+                    hidden_size,
+                    base_order,
+                    inverse,
+                    tilelang_dtype,
+                    gemm_order=gemm_order,
+                    device_id=device_id,
+                )
 
         input_2d = x.reshape(-1, hidden_size).contiguous()
         output_2d = torch.empty_like(input_2d)
