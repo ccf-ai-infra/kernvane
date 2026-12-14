@@ -2077,6 +2077,7 @@ class FlashMLASparseImpl(
                 kv_c_and_k_pe_cache,
                 topk_indices,
                 self.softmax_scale,
+                has_rope=self.qk_rope_head_dim > 0,
             )
             if fast_out is not None:
                 return fast_out

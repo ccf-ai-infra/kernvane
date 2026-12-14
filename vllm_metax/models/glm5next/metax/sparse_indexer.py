@@ -419,33 +419,69 @@ def sparse_attn_indexer_kpool(
         k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
             values_spec, scales_spec
         )
-        for chunk in prefill_metadata.chunks if not short_prefill else ():
+        chunks = prefill_metadata.chunks if not short_prefill else ()
+        select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
+        # When TP row-sharding with kpool > 1, exchange the compact
+        # [rows, select_k] pool IDs (kpool x smaller) via AllGather BEFORE
+        # expanding locally into [rows, topk_tokens + kpool - 1].
+        defer_kpool_expand = (
+            row_shard is not None
+            and index_kpool > 1
+            and positions is not None
+            and hasattr(row_shard, "exchange_rows")
+        )
+        local_pool_topk: torch.Tensor | None = (
+            torch.full(
+                (row_shard.stop - row_shard.start, select_k),
+                -1,
+                dtype=torch.int32,
+                device=q_quant.device,
+            )
+            if defer_kpool_expand and row_shard is not None
+            else None
+        )
+        for chunk_idx, chunk in enumerate(chunks):
             # Under DCP this rank only gathers the pools it owns.
             assert chunk.local_cu_seq_lens is not None
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
 
-            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
-                if use_bf16_cache:
-                    gather_paged_k_bf16(
-                        kv_cache,
-                        k_quant,
-                        chunk.block_table,
-                        chunk.cu_seq_lens,
-                    )
-                else:
-                    mx_ops.cp_gather_indexer_k_quant_cache(
-                        kv_cache,
-                        k_quant,
-                        k_scale,
-                        chunk.block_table,
-                        chunk.cu_seq_lens,
-                    )
-
             row_start, row_end = chunk.token_start, chunk.token_end
             cu_seqlen_ks, cu_seqlen_ke = chunk.cu_seqlen_ks, chunk.cu_seqlen_ke
+            narrowed = row_shard.narrow(chunk) if row_shard is not None else None
+            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
+                need_kv_gather = True
+                if row_shard is not None:
+                    need_kv_gather = narrowed is not None
+                    if not need_kv_gather:
+                        # A following chunk with skip_kv_gather=True reuses
+                        # this gather buffer, so keep gathering if any chunk in
+                        # the same gather group overlaps this rank's shard.
+                        for next_idx in range(chunk_idx + 1, len(chunks)):
+                            next_chunk = chunks[next_idx]
+                            if not next_chunk.skip_kv_gather:
+                                break
+                            if row_shard.narrow(next_chunk) is not None:
+                                need_kv_gather = True
+                                break
+                if need_kv_gather:
+                    if use_bf16_cache:
+                        gather_paged_k_bf16(
+                            kv_cache,
+                            k_quant,
+                            chunk.block_table,
+                            chunk.cu_seq_lens,
+                        )
+                    else:
+                        mx_ops.cp_gather_indexer_k_quant_cache(
+                            kv_cache,
+                            k_quant,
+                            k_scale,
+                            chunk.block_table,
+                            chunk.cu_seq_lens,
+                        )
+
             if row_shard is not None:
-                narrowed = row_shard.narrow(chunk)
                 if narrowed is None:
                     continue
                 row_start, row_end, cu_seqlen_ks, cu_seqlen_ke = narrowed
@@ -467,8 +503,12 @@ def sparse_attn_indexer_kpool(
             # kpool: logits are pool-granular (compress_ratio == index_kpool),
             # so topk selects pools. We pick topk_tokens // kpool pools then
             # expand each pool back to its kpool constituent tokens.
-            select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
-            if index_kpool > 1:
+            if defer_kpool_expand and local_pool_topk is not None and row_shard is not None:
+                pool_topk = local_pool_topk[
+                    row_start - row_shard.start : row_end - row_shard.start
+                ]
+                topk_dst = pool_topk
+            elif index_kpool > 1:
                 pool_topk = torch.empty(
                     (num_rows, select_k), dtype=torch.int32, device=q_slice.device
                 )
@@ -533,24 +573,42 @@ def sparse_attn_indexer_kpool(
                     )
                     del logits
 
-            if index_kpool > 1:
-                pool_ids = pool_topk.to(torch.int64)
+            if index_kpool > 1 and not defer_kpool_expand:
                 if positions is not None:
-                    # Fused expand-pools + append-tail into one Triton kernel
-                    # (replaces ~25 elementwise ops). seq_len is token-granular
-                    # (pos+1); the kernel derives pool_len internally.
+                    # Fused expand-pools + append-tail directly into
+                    # topk_indices_buffer from int32 pool_topk (avoids int64
+                    # cast, temporary [rows, 2051] allocation, and extra copy).
                     q_seq = positions[row_start:row_end].to(torch.int32) + 1
-                    expanded = kpool_ops.expand_pools_and_append_tail(
-                        pool_ids, q_seq, index_kpool
+                    out_cols = topk_tokens + index_kpool - 1
+                    kpool_ops.expand_pools_and_append_tail(
+                        pool_topk,
+                        q_seq,
+                        index_kpool,
+                        out=topk_indices_buffer[row_start:row_end, :out_cols],
                     )
                 else:
+                    pool_ids = pool_topk.to(torch.int64)
                     valid = pool_ids >= 0
                     expanded = kpool_ops.expand_pools_to_tokens(
                         pool_ids, valid, topk_tokens, index_kpool
                     )
-                topk_indices_buffer[row_start:row_end, : expanded.shape[-1]] = expanded
+                    topk_indices_buffer[row_start:row_end, : expanded.shape[-1]] = (
+                        expanded
+                    )
 
-        if row_shard is not None:
+        if defer_kpool_expand and local_pool_topk is not None and row_shard is not None:
+            assert positions is not None
+            full_pool_topk = row_shard.exchange_rows(local_pool_topk)
+            end = row_shard.num_decode_tokens + sum(row_shard.sizes)
+            q_seq_all = positions[row_shard.num_decode_tokens : end].to(torch.int32) + 1
+            out_cols = topk_tokens + index_kpool - 1
+            kpool_ops.expand_pools_and_append_tail(
+                full_pool_topk,
+                q_seq_all,
+                index_kpool,
+                out=topk_indices_buffer[row_shard.num_decode_tokens : end, :out_cols],
+            )
+        elif row_shard is not None:
             # The k-pool expansion appends the request's incomplete tail
             # (index_kpool - 1 entries) after the logical top-k history; those
             # columns are part of the attention index and are exchanged too.

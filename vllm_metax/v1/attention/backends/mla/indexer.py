@@ -199,10 +199,26 @@ def balanced_prefill_row_shard(
     compress_ratio: int,
     tp_size: int,
     min_rows: int,
+    *,
+    min_work_pairs: int | None = None,
+    min_rows_for_work: int = 64,
 ) -> list[int] | None:
-    """Return contiguous TP row counts balanced by indexer MQA work."""
+    """Return contiguous TP row counts balanced by indexer MQA work.
+
+    Activates when ``num_rows >= max(min_rows, tp_size)``, or when
+    ``min_work_pairs`` is set, ``num_rows >= max(min_rows_for_work, tp_size)``,
+    and the total compressed MQA pair count reaches ``min_work_pairs`` (which
+    covers both long-context cold prefill and prefix-hit suffixes without
+    sharding tiny short-context prefills).
+    """
     num_rows = int(query_lens_cpu.sum())
-    if tp_size < 2 or num_rows < max(min_rows, tp_size):
+    if tp_size < 2:
+        return None
+    row_threshold_met = num_rows >= max(min_rows, tp_size)
+    work_gate_possible = (
+        min_work_pairs is not None and num_rows >= max(min_rows_for_work, tp_size)
+    )
+    if not row_threshold_met and not work_gate_possible:
         return None
 
     query_lens = query_lens_cpu.to(torch.int64)
@@ -215,6 +231,8 @@ def balanced_prefill_row_shard(
     cost = torch.cumsum((first_key + row_in_request) // compress_ratio, 0)
     total = int(cost[-1]) if cost.numel() else 0
     if total <= 0:
+        return None
+    if not row_threshold_met and (min_work_pairs is None or total < min_work_pairs):
         return None
 
     targets = torch.arange(1, tp_size) * total // tp_size
@@ -1537,12 +1555,25 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             if tp_prefill_row_sharding_supported(
                 self.vllm_config, self.dcp_world_size, self.use_pcp, self.tp_size
             ):
+                from vllm_metax.ops.c550_prefill_ops import (
+                    DEFAULT_INDEXER_TP_SHARD_MIN_ROWS_WORK_GATED,
+                    get_indexer_tp_shard_min_work_pairs,
+                    is_auto_indexer_tp_shard_enabled,
+                )
+
+                min_work_pairs = (
+                    get_indexer_tp_shard_min_work_pairs()
+                    if is_auto_indexer_tp_shard_enabled()
+                    else None
+                )
                 row_shard_sizes = balanced_prefill_row_shard(
                     seq_lens_cpu[num_decodes:],
                     prefill_query_lens_cpu,
                     self.compress_ratio,
                     self.tp_size,
                     self.vllm_config.attention_config.indexer_tp_shard_min_rows,
+                    min_work_pairs=min_work_pairs,
+                    min_rows_for_work=DEFAULT_INDEXER_TP_SHARD_MIN_ROWS_WORK_GATED,
                 )
             prefill_metadata = DeepseekV32IndexerPrefillMetadata(
                 chunks,

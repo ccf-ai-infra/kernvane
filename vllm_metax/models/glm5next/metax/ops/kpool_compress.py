@@ -884,6 +884,7 @@ def expand_pools_and_append_tail(
     pool_ids: torch.Tensor,
     seq_lens: torch.Tensor,
     pool_size: int,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fuse ``expand_pools_to_tokens`` + ``append_tail_to_topk`` (identity path).
 
@@ -892,12 +893,18 @@ def expand_pools_and_append_tail(
     ``topk_offsets`` is passed — the only path used by the GLM-5.3-Flash indexer.
     The kernel derives ``pool_len = seq_len // pool_size`` internally, so the
     caller no longer needs to precompute it. Replaces ~25 elementwise kernels
-    with one Triton launch.
+    with one Triton launch. When ``out`` is provided, writes directly into it.
     """
     rows, n_groups = pool_ids.shape
     topk = n_groups * pool_size
     out_cols = topk + pool_size - 1
-    out = torch.empty((rows, out_cols), dtype=torch.int32, device=pool_ids.device)
+    if out is None:
+        out = torch.empty((rows, out_cols), dtype=torch.int32, device=pool_ids.device)
+    else:
+        assert out.shape == (rows, out_cols) and out.dtype == torch.int32, (
+            f"Expected out shape {(rows, out_cols)} int32, "
+            f"got {tuple(out.shape)} {out.dtype}"
+        )
     BLOCK_COLS = 128
     n_tiles = triton.cdiv(out_cols, BLOCK_COLS)
     _expand_pools_and_append_tail_kernel[(rows, n_tiles)](
