@@ -14,6 +14,23 @@ if TYPE_CHECKING:
     CMAKE_BUILD_TYPE: str | None
     VERBOSE: bool = False
     USE_PRECOMPILED_KERNEL: bool = True
+    VLLM_METAX_QSA_FUSED_QK_NORM: bool = True
+    VLLM_METAX_QSA_FUSED_PREPARE: bool = True
+    VLLM_METAX_QSA_HIST_TOPK: bool = True
+    VLLM_METAX_QSA_INDEXER_FP8: str | None
+    VLLM_METAX_QSA_INDEX_SHARE: bool = False
+    VLLM_METAX_QSA_NVFP4_FAST3OP: bool = True
+    VLLM_METAX_QSA_D64: bool = True
+    VLLM_METAX_QSA_FP8_SCALED256: bool = True
+    VLLM_METAX_QSA_SPLITK_SCRATCH: bool = True
+    VLLM_METAX_QSA_INDEXER_COALESCED: bool = True
+    VLLM_METAX_QSA_INDEXER_FAST_PAGE: bool = True
+    VLLM_METAX_QSA_SCORE_EARLY_EXIT: bool = True
+    VLLM_METAX_QSA_TRITON_TOPK: bool = True
+    VLLM_METAX_QSA_DECODE_CLAMP: bool = True
+    VLLM_METAX_QSA_SKIP_LE_TOPK: bool = True
+    VLLM_METAX_QSA_OPTIMIZED: bool = True
+    VLLM_METAX_QSA_MQ_PACK: int = 4
     VLLM_METAX_OPTIMIZED_DP_ALL2ALL: bool = True
     VLLM_METAX_ENABLE_GEMMA_RMSNORM_WAVE64: bool = False
     MACA_VLLM_ENABLE_MCTLASS_FUSED_MOE: bool = True
@@ -63,10 +80,75 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.environ.get("USE_PRECOMPILED_KERNEL", "1"))
     ),
     # ================== Runtime Env Vars ==================
+    # Enable fused QSA QK-norm + RoPE + output-gate kernel.
+    "VLLM_METAX_QSA_FUSED_QK_NORM": lambda: (
+        os.environ.get("VLLM_METAX_QSA_FUSED_QK_NORM", "1") != "0"
+    ),
+    # Enable fused single-launch QSA prepare (indexer + QK-norm/RoPE + KV write).
+    "VLLM_METAX_QSA_FUSED_PREPARE": lambda: (
+        os.environ.get("VLLM_METAX_QSA_FUSED_PREPARE", "1") != "0"
+    ),
+    # Enable Wave64-safe 2-pass histogram TopK kernel for QSA indexer.
+    "VLLM_METAX_QSA_HIST_TOPK": lambda: (
+        os.environ.get("VLLM_METAX_QSA_HIST_TOPK", "1") != "0"
+    ),
+    # Override scale-free FP8 E4M3 storage for QSA indexer KV cache ("0"/"1").
+    "VLLM_METAX_QSA_INDEXER_FP8": lambda: os.environ.get(
+        "VLLM_METAX_QSA_INDEXER_FP8", None
+    ),
+    # Enable 3-op register unpack path for NVFP4 QSA KV attention kernels.
+    "VLLM_METAX_QSA_NVFP4_FAST3OP": lambda: (
+        os.environ.get("VLLM_METAX_QSA_NVFP4_FAST3OP", "1") != "0"
+    ),
     # Opt in to the exact eager Wave64 Gemma RMSNorm kernel.
     "VLLM_METAX_ENABLE_GEMMA_RMSNORM_WAVE64": lambda: (
         os.getenv("VLLM_METAX_ENABLE_GEMMA_RMSNORM_WAVE64", "0") == "1"
     ),
+    # Opt in to anchor-shared QSA decode indexing across speculative query rows.
+    # Defaults to False so target verification always uses exact per-row selection.
+    "VLLM_METAX_QSA_INDEX_SHARE": lambda: (
+        os.getenv("VLLM_METAX_QSA_INDEX_SHARE", "0") == "1"
+    ),
+    # Use zero-spill D64/D128 sub-tiled QSA attention kernels for HEAD_DIM == 256.
+    "VLLM_METAX_QSA_D64": lambda: bool(int(os.getenv("VLLM_METAX_QSA_D64", "1"))),
+    # Use bit-exact E4M3FN -> FP16 * 2^-8 decoder in QSA attention.
+    "VLLM_METAX_QSA_FP8_SCALED256": lambda: bool(
+        int(os.getenv("VLLM_METAX_QSA_FP8_SCALED256", "1"))
+    ),
+    # Reuse per-device Split-K scratch buffer outside CUDAGraph capture.
+    "VLLM_METAX_QSA_SPLITK_SCRATCH": lambda: bool(
+        int(os.getenv("VLLM_METAX_QSA_SPLITK_SCRATCH", "1"))
+    ),
+    # Use coalesced-write QSA indexer prefill kernel.
+    "VLLM_METAX_QSA_INDEXER_COALESCED": lambda: bool(
+        int(os.getenv("VLLM_METAX_QSA_INDEXER_COALESCED", "1"))
+    ),
+    # Use fast single-page lookup when block_n <= page_size in QSA indexer.
+    "VLLM_METAX_QSA_INDEXER_FAST_PAGE": lambda: bool(
+        int(os.getenv("VLLM_METAX_QSA_INDEXER_FAST_PAGE", "1"))
+    ),
+    # Skip score tiles beyond visible_blocks in QSA indexer.
+    "VLLM_METAX_QSA_SCORE_EARLY_EXIT": lambda: bool(
+        int(os.getenv("VLLM_METAX_QSA_SCORE_EARLY_EXIT", "1"))
+    ),
+    # Use Triton TopK kernels instead of torch.topk in QSA indexer.
+    "VLLM_METAX_QSA_TRITON_TOPK": lambda: bool(
+        int(os.getenv("VLLM_METAX_QSA_TRITON_TOPK", "1"))
+    ),
+    # Clamp decode indexer logits columns to max_seq_len outside CUDAGraph capture.
+    "VLLM_METAX_QSA_DECODE_CLAMP": lambda: bool(
+        int(os.getenv("VLLM_METAX_QSA_DECODE_CLAMP", "1"))
+    ),
+    # Bypass TopK when visible blocks <= block_topk in QSA decode indexer.
+    "VLLM_METAX_QSA_SKIP_LE_TOPK": lambda: bool(
+        int(os.getenv("VLLM_METAX_QSA_SKIP_LE_TOPK", "1"))
+    ),
+    # Use optimized fallback score kernel in qsa_indexer_fallback.
+    "VLLM_METAX_QSA_OPTIMIZED": lambda: bool(
+        int(os.getenv("VLLM_METAX_QSA_OPTIMIZED", "1"))
+    ),
+    # Packed multi-query decode width for anchor-shared QSA decode attention (0 disables).
+    "VLLM_METAX_QSA_MQ_PACK": lambda: int(os.getenv("VLLM_METAX_QSA_MQ_PACK", "4")),
     # Enable mctlass fused MoE kernels.
     "MACA_VLLM_ENABLE_MCTLASS_FUSED_MOE": lambda: bool(
         int(os.getenv("MACA_VLLM_ENABLE_MCTLASS_FUSED_MOE", "1"))
