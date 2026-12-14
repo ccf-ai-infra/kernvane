@@ -342,6 +342,19 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
+    def bind_connector_metadata(
+        self, connector_metadata: KVConnectorMetadata
+    ) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if (
+            self.connector_worker is not None
+            and isinstance(connector_metadata, MooncakeStoreConnectorMetadata)
+            and connector_metadata.sharded_load_sync_req_ids
+        ):
+            self.connector_worker.sync_sharded_loads(
+                connector_metadata.sharded_load_sync_req_ids
+            )
+
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()

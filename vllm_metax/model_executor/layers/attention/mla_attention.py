@@ -982,18 +982,24 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 num_mqa_tokens = q.size(0)
                 num_mha_tokens = 0
 
+        masked_int8_shadow_fast: torch.Tensor | None = None
         if (
             not use_mha
             and quant_key is None
             and q_dcp_replicated is None
             and is_prefill_masked_int8_bitmap_enabled()  # KERNVANE_PREFILL_MASKED_INT8_BITMAP
         ):
+            from vllm_metax.diagnostics.precision_audit import is_shadow_enabled
+
             from ._kernvane_prefill_int8_masked_serving import attempt
 
             compact_out = attempt(self, q, kv_cache, attn_metadata)
             if compact_out is not None:
-                output.copy_(compact_out)
-                return output_padded
+                if is_shadow_enabled("mla.masked_int8_prefill"):
+                    masked_int8_shadow_fast = compact_out
+                else:
+                    output.copy_(compact_out)
+                    return output_padded
 
         mha_use_quant_output = (
             quant_key is not None
@@ -1220,6 +1226,18 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             else:
                 raise ValueError(f"Unsupported quant_key: {quant_key}")
             return quant_output
+
+        if masked_int8_shadow_fast is not None:
+            from vllm_metax.diagnostics.precision_audit import report_shadow_diff
+
+            shadow_rows = masked_int8_shadow_fast.shape[0]
+            report_shadow_diff(
+                "mla.masked_int8_prefill",
+                masked_int8_shadow_fast,
+                output[:shadow_rows],
+                extra={"num_tokens": shadow_rows},
+            )
+            output[:shadow_rows].copy_(masked_int8_shadow_fast)
 
         if self.use_pcp and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()

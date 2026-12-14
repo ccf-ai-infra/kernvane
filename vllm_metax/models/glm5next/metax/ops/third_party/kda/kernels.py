@@ -455,6 +455,7 @@ def chunk_kda_scaled_dot_kkt_fwd(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
+    shadow_fast_kkt: tuple[torch.Tensor, torch.Tensor] | None = None
     if (
         is_fast_kda_kkt_enabled()
         and BT == 64
@@ -463,11 +464,12 @@ def chunk_kda_scaled_dot_kkt_fwd(
         and gk is not None
         and beta is not None
     ):
+        from vllm_metax.diagnostics.precision_audit import is_shadow_enabled
         from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
             fused_kda_kkt_maca,
         )
 
-        return fused_kda_kkt_maca(
+        fast_res = fused_kda_kkt_maca(
             q=q,
             k=k,
             gk=gk,
@@ -479,6 +481,10 @@ def chunk_kda_scaled_dot_kkt_fwd(
             chunk_size=BT,
             output_dtype=output_dtype,
         )
+        if is_shadow_enabled("kda.fast_kkt"):
+            shadow_fast_kkt = fast_res
+        else:
+            return fast_res
     BC = min(16, BT)
     NC = cdiv(BT, BC)
     BK = max(next_power_of_2(K), 16)
@@ -521,6 +527,22 @@ def chunk_kda_scaled_dot_kkt_fwd(
         BC=BC,
         BK=BK,
     )
+    if shadow_fast_kkt is not None:
+        from vllm_metax.diagnostics.precision_audit import report_shadow_diff
+
+        report_shadow_diff(
+            "kda.fast_kkt",
+            shadow_fast_kkt[0],
+            A,
+            extra={"tensor": "A", "T": int(T), "H": int(H)},
+        )
+        report_shadow_diff(
+            "kda.fast_kkt",
+            shadow_fast_kkt[1],
+            Aqk,
+            extra={"tensor": "Aqk", "T": int(T), "H": int(H)},
+        )
+        return shadow_fast_kkt
     return A, Aqk
 
 

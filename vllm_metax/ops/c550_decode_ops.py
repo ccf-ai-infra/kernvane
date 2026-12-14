@@ -55,6 +55,20 @@ def is_c550_mla_int8_decode_enabled() -> bool:
     )
 
 
+def is_c550_mla_int8_nope_fast_enabled() -> bool:
+    """Return True when high-occupancy NoPE BN=16 Sparse MLA kernel is enabled."""
+    return is_c550_mla_int8_decode_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_MLA_INT8_NOPE_FAST", "1"
+    )
+
+
+def is_c550_mla_int8_q_mma_enabled() -> bool:
+    """Return True when hybrid INT8-MMA Q@K^T + BF16-MMA P@V is enabled."""
+    return is_c550_mla_int8_decode_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_MLA_INT8_Q_MMA", "1"
+    )
+
+
 def is_c550_fast_moe_align_enabled() -> bool:
     """Return True when single-CTA wave64 MoE align kernel is enabled."""
     return is_c550_fast_decode_ops_enabled() and _env_flag_enabled(
@@ -487,7 +501,10 @@ def can_use_sparse_mla_int8_decode(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
     topk_indices: torch.Tensor,
+    *,
+    has_rope: bool = True,
 ) -> bool:
+    valid_head_dim = q.size(3) == 576 or (not has_rope and q.size(3) == 512)
     return (
         q.is_cuda
         and kv_cache.is_cuda
@@ -498,7 +515,7 @@ def can_use_sparse_mla_int8_decode(
         and q.dtype == torch.bfloat16
         and topk_indices.dtype == torch.int32
         and q.size(2) in (8, 16)
-        and q.size(3) == 576
+        and valid_head_dim
         and kv_cache.size(-1) == 656
         and topk_indices.size(0) == q.size(0)
         and topk_indices.size(1) == q.size(1)
@@ -512,17 +529,50 @@ def try_sparse_mla_int8_decode(
     topk_indices: torch.Tensor,
     softmax_scale: float,
     num_splits_override: int = 0,
+    *,
+    has_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Run native H=8/16 INT8 656B KV Sparse MLA kernel if eligible, else None."""
     if not is_c550_mla_int8_decode_enabled():
         return None
-    if not can_use_sparse_mla_int8_decode(q, kv_cache, topk_indices):
+    if not can_use_sparse_mla_int8_decode(q, kv_cache, topk_indices, has_rope=has_rope):
         return None
     ext = get_decode_ops_ext()
     if ext is None:
         return None
     fn = getattr(ext, "sparse_mla_int8_decode", None)
     if fn is None:
+        return None
+    use_nope_fast = (not has_rope) and is_c550_mla_int8_nope_fast_enabled()
+    use_i8_q_mma = is_c550_mla_int8_q_mma_enabled()
+    if use_i8_q_mma:
+        try:
+            return fn(
+                q.contiguous(),
+                kv_cache.contiguous(),
+                topk_indices.contiguous(),
+                float(softmax_scale),
+                int(num_splits_override),
+                use_nope_fast,
+                True,
+            )
+        except TypeError:
+            pass
+    if use_nope_fast:
+        try:
+            return fn(
+                q.contiguous(),
+                kv_cache.contiguous(),
+                topk_indices.contiguous(),
+                float(softmax_scale),
+                int(num_splits_override),
+                True,
+            )
+        except TypeError:
+            # Older compiled extension without use_nope_fast parameter.
+            if q.size(3) != 576:
+                return None
+    elif q.size(3) != 576:
         return None
     return fn(
         q.contiguous(),

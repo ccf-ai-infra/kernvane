@@ -395,14 +395,45 @@ class PrefillRowShard:
         lo, hi = start - chunk.token_start, end - chunk.token_start
         return start, end, chunk.cu_seqlen_ks[lo:hi], chunk.cu_seqlen_ke[lo:hi]
 
+    def exchange_rows(self, local: torch.Tensor) -> torch.Tensor:
+        """Gather variable-length per-rank row slices via one padded AllGather.
+
+        A single padded ``all_gather`` maps onto NCCL/MCCL full-mesh AllGather
+        instead of ``all_gatherv``'s ``tp_size`` serialized ``Broadcast`` ring
+        calls (~15x faster on 8-GPU full-mesh topologies).
+        """
+        max_rows = max(self.sizes) if self.sizes else 0
+        if max_rows == 0:
+            return local[:0]
+        tp_size = len(self.sizes)
+        local_rows, width = local.shape[0], local.shape[1]
+        if local_rows == max_rows and local.is_contiguous():
+            send_buf = local
+        else:
+            send_buf = torch.empty(
+                (max_rows, width), dtype=local.dtype, device=local.device
+            )
+            if local_rows > 0:
+                send_buf[:local_rows].copy_(local)
+        gathered = get_tp_group().all_gather(send_buf, dim=0)
+        if all(s == max_rows for s in self.sizes):
+            return gathered
+        gathered_3d = gathered.view(tp_size, max_rows, width)
+        out = torch.empty(
+            (sum(self.sizes), width), dtype=local.dtype, device=local.device
+        )
+        offset = 0
+        for r, sz in enumerate(self.sizes):
+            if sz > 0:
+                out[offset : offset + sz].copy_(gathered_3d[r, :sz])
+                offset += sz
+        return out
+
     def exchange_topk(self, topk_buffer: torch.Tensor, width: int) -> None:
         """Gather per-rank final indices back into global row order."""
-        # The local input must outlive the async PyNCCL gather's enqueued copy.
-        local = topk_buffer[self.start : self.stop, :width].contiguous()
+        local = topk_buffer[self.start : self.stop, :width]
         end = self.num_decode_tokens + sum(self.sizes)
-        topk_buffer[self.num_decode_tokens : end, :width] = get_tp_group().all_gatherv(
-            local, dim=0, sizes=self.sizes
-        )
+        topk_buffer[self.num_decode_tokens : end, :width] = self.exchange_rows(local)
 
 
 def _reserve_row_shard_exchange_transient(
