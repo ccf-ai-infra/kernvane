@@ -50,8 +50,61 @@ default MCCL (`FC8` + `FC8_LL`), apples-to-apples identical prompts.
 - **Tensor parallelism**: `-tp 8`, `--dtype bfloat16`, `--async-scheduling`
 - **CUDAGraph**: `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`
 - **MTP speculative decoding**: `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'` (or dynamic per-batch `[[1, 4, 4], [5, 16, 3]]` supported by `TAIL_RING_SIZE=8`)
-- **Prefill chunking**: `--max-num-batched-tokens 16384` (avoids 512-token tail fragments on 8K/32K/60K prefills)
+- **Prefill chunking (`--max-num-batched-tokens`)**:
+    - **`4096` (recommended for single-node interactive / coding-agent serving)**: maximizes GPU KV cache capacity (`1,112,573` vs `596,900` tokens, `+86.4%`), cuts mixed-batch Decode ITL P99 by `3.29x` (`1,670.4 ms -> 508.0 ms`), eliminates `>= 1 s` stream stalls, and speeds up 22K-class prefills.
+    - **`8192` (balanced)**: `+63.1%` KV capacity (`973,501` tokens) and `905.4 ms` mixed-batch ITL P99 with only `-3.1%` cold 334K prefill throughput delta.
+    - **`16384` (disaggregated Prefill-only workers / offline batch)**: maximizes cold long-context throughput when no interactive Decode shares the node.
 - **MCCL**: leave default (`FC8` + `FC8_LL`); do not override `MCCL_FC_MAX_BLOCKS`
+
+### Prefill Chunk Size Tuning for Single-Node Agent Serving (`4096` vs `8192` vs `16384`)
+
+On a single-node TP8 deployment serving interactive coding agents (where active
+streaming Decode shares GPUs with incoming long tool outputs and cold prompts),
+lowering `--max-num-batched-tokens` from `16384` to `4096` delivers two major
+benefits simultaneously:
+
+1. **+86.4% larger GPU KV cache (`596,900 -> 1,112,573` tokens, `1.14x -> 2.12x`
+   512K concurrency)**: during startup memory profiling, smaller prefill chunks
+   sharply reduce peak dummy-prefill activation and indexer workspace memory,
+   returning over 515K tokens directly to HBM KV cache for higher prefix-cache
+   hit rates and fewer preemptions.
+2. **3.3x lower mixed-batch Decode tail latency (`1,670.4 -> 508.0 ms` ITL P99,
+   zero `>= 1 s` stalls)**: shorter prefill chunks bound per-step stalls for
+   concurrent streaming agents while keeping cold long-context prefill loss
+   modest (`-11.3%` at 334K) and warm prefix-hit turns nearly flat (`1.57 s ->
+   1.75 s`).
+
+Measured on 8× MetaX C550 (`Sage-S2.1-Flash-W8A8-NoLA`, TP8,
+`--enable-prefix-caching`, `--async-scheduling`, `--max-model-len 524288`,
+`--block-size 256`, `--kv-cache-dtype fp8_ds_mla`,
+`KERNVANE_SAGE21_INT8_KV_656=1`, `--gpu-memory-utilization 0.85`, MTP `k=3`,
+default-ON C550 Decode and Prefill ops). Mixed-batch storm runs 8 concurrent
+streaming Decode agents (320 tokens each) while injecting 22K and 44K cold
+prefills at `+0.4 s` and `+0.8 s`:
+
+| Metric | `16384` | `8192` | **`4096` (Recommended)** | `4096` vs `16384` |
+| :--- | :---: | :---: | :---: | :---: |
+| **GPU KV cache capacity** | `596,900 tok` (`1.14x` 512K) | `973,501 tok` (`1.86x`) | **`1,112,573 tok` (`2.12x`)** | **+86.4%** |
+| **Pure Decode `C=8` ITL P99** | `43.8 ms` (`102.6 tok/s/req`) | `30.1 ms` (`106.1 tok/s/req`) | **`31.5 ms` (`105.1 tok/s/req`)** | **-28.1%** |
+| **Storm Decode `C=8` ITL P99** | `1,670.4 ms` | `905.4 ms` | **`508.0 ms`** | **-3.29x** |
+| **Storm Decode `C=8` ITL Max** | `1,695.0 ms` | `1,424.2 ms` | **`512.6 ms`** | **-3.31x** |
+| **Storm `>= 1 s` stream stalls** | `32` | `8` | **`0`** | **Eliminated** |
+| **Storm injected `22K / 44K` TTFT** | `4.04 s / 7.01 s` | `4.10 s / 7.99 s` | **`3.42 s / 8.22 s`** | Faster at 22K |
+| **Cold prefill `22K` (22,075 tok)** | `3.02 s` (`7,296 tok/s`) | `2.97 s` (`7,424 tok/s`) | **`2.14 s` (`10,334 tok/s`)** | **+41.6%** |
+| **Cold prefill `88.6K` (88,601 tok)** | `9.72 s` (`9,119 tok/s`) | `10.20 s` (`8,685 tok/s`) | `11.20 s` (`7,911 tok/s`) | `-13.2%` (`+1.48 s`) |
+| **Cold prefill `334K` (334,502 tok)** | `41.40 s` (`8,077 tok/s`) | `42.74 s` (`7,823 tok/s`) | `46.68 s` (`7,166 tok/s`) | `-11.3%` (`+5.28 s`) |
+| **Warm `334K + 2K` HBM hit** | `1.57 s` | `1.62 s` | `1.75 s` | `+0.18 s` (flat) |
+| **Errors / GPU health** | `0` / healthy | `0` / healthy | **`0` / healthy** | Clean |
+
+Selection rule:
+
+- Use **`--max-num-batched-tokens 4096`** for single-node interactive and
+  multi-user coding-agent deployments (highest KV residency and zero `>= 1 s`
+  stalls).
+- Use **`8192`** if long cold prefills dominate and `~900 ms` mixed-batch ITL
+  P99 is acceptable.
+- Reserve **`16384`** for disaggregated Prefill-only workers or pure offline
+  long-context batching.
 
 ### Optional allocator settings for mixed TP8 traffic
 
@@ -158,7 +211,7 @@ python tools/kernvane.py serve \
   --served-model-name sage21-w8a8 --trust-remote-code \
   --tensor-parallel-size 8 --max-model-len 524288 \
   --block-size 256 --kv-cache-dtype fp8_ds_mla \
-  --gpu-memory-utilization 0.85 --max-num-batched-tokens 16384 \
+  --gpu-memory-utilization 0.85 --max-num-batched-tokens 4096 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --async-scheduling
