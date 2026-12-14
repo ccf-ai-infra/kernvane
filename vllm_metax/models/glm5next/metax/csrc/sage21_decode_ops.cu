@@ -1416,7 +1416,7 @@ __global__ void sparse_mla_int8_656_decode_kernel(
   bfloat16x4_vec q_nope[8];
   int32_t q_i8[8];
   float q_scale = 0.0f;
-  bfloat16x4_vec q_rope[4];
+  bfloat16x4_vec q_rope = {0, 0, 0, 0};
   const uint16_t* q_tok = Q + static_cast<size_t>(t) * H * q_head_stride;
   const int q_d_base = wid * 128 + grp * 4;
   if (row < H) {
@@ -1451,14 +1451,9 @@ __global__ void sparse_mla_int8_656_decode_kernel(
       }
     }
     if constexpr (HAS_ROPE) {
-      if (wid == 0) {
-#pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
-          uint2 v =
-              *reinterpret_cast<const uint2*>(q_h + 512 + grp * 4 + kt * 16);
-          memcpy(&q_rope[kt], &v, sizeof(v));
-        }
-      }
+      // 4-wave balanced RoPE: each wave wid owns 16 dims [wid*16, wid*16+16).
+      uint2 v = *reinterpret_cast<const uint2*>(q_h + 512 + wid * 16 + grp * 4);
+      memcpy(&q_rope, &v, sizeof(v));
     }
   } else {
     if constexpr (I8_QKT) {
@@ -1467,10 +1462,6 @@ __global__ void sparse_mla_int8_656_decode_kernel(
     } else {
 #pragma unroll
       for (int kt = 0; kt < 8; ++kt) q_nope[kt] = {0, 0, 0, 0};
-    }
-    if constexpr (HAS_ROPE) {
-#pragma unroll
-      for (int kt = 0; kt < 4; ++kt) q_rope[kt] = {0, 0, 0, 0};
     }
   }
 
@@ -1483,7 +1474,7 @@ __global__ void sparse_mla_int8_656_decode_kernel(
   const int32_t* idx_row = Indices + static_cast<size_t>(t) * topk;
   const int r_ld = tid >> 4;
   const int c_ld = tid & 15;
-  const int d_ld_base = c_ld * 32;
+  const int d_ld_base = c_ld * 16;
 
   auto fetch_tile = [&](int k0, int32_t& slot_o, uint4& r0_o, uint4& r1_o,
                         float& sc_o, uint4& rope_o) {
@@ -1493,9 +1484,11 @@ __global__ void sparse_mla_int8_656_decode_kernel(
     slot_o = s;
     if (s >= 0) {
       const uint8_t* kv_ptr = KV + static_cast<size_t>(s) * 656;
-      const uint4* src_i8 = reinterpret_cast<const uint4*>(kv_ptr + d_ld_base);
-      r0_o = src_i8[0];
-      r1_o = src_i8[1];
+      const uint4* src_i8 = reinterpret_cast<const uint4*>(kv_ptr);
+      // 128B-coalesced contiguous fetch: lanes 0..15 read [0..255] then
+      // [256..511].
+      r0_o = src_i8[c_ld];
+      r1_o = src_i8[c_ld + 16];
       if (c_ld < 4) {
         sc_o = *reinterpret_cast<const float*>(kv_ptr + 512 + c_ld * 4);
       }
@@ -1529,17 +1522,17 @@ __global__ void sparse_mla_int8_656_decode_kernel(
       int8_t* dst = &kv_i8_s[r_ld][d_ld_base];
       *reinterpret_cast<uint2*>(dst + 0) = make_uint2(cur_raw0.x, cur_raw0.y);
       *reinterpret_cast<uint2*>(dst + 8) = make_uint2(cur_raw0.z, cur_raw0.w);
-      *reinterpret_cast<uint2*>(dst + 16) = make_uint2(cur_raw1.x, cur_raw1.y);
-      *reinterpret_cast<uint2*>(dst + 24) = make_uint2(cur_raw1.z, cur_raw1.w);
+      *reinterpret_cast<uint2*>(dst + 256) = make_uint2(cur_raw1.x, cur_raw1.y);
+      *reinterpret_cast<uint2*>(dst + 264) = make_uint2(cur_raw1.z, cur_raw1.w);
     } else {
       uint16_t* dst = &kv_s[r_ld][d_ld_base];
       *reinterpret_cast<uint4*>(dst + 0) =
           c550_unpack_u32x2_to_bf16x8(cur_raw0.x, cur_raw0.y);
       *reinterpret_cast<uint4*>(dst + 8) =
           c550_unpack_u32x2_to_bf16x8(cur_raw0.z, cur_raw0.w);
-      *reinterpret_cast<uint4*>(dst + 16) =
+      *reinterpret_cast<uint4*>(dst + 256) =
           c550_unpack_u32x2_to_bf16x8(cur_raw1.x, cur_raw1.y);
-      *reinterpret_cast<uint4*>(dst + 24) =
+      *reinterpret_cast<uint4*>(dst + 264) =
           c550_unpack_u32x2_to_bf16x8(cur_raw1.z, cur_raw1.w);
     }
     if constexpr (HAS_ROPE) {
@@ -1596,22 +1589,17 @@ __global__ void sparse_mla_int8_656_decode_kernel(
       }
     }
     if constexpr (HAS_ROPE) {
-      if (wid == 0) {
-        float32x4 sr = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
-          uint2 krb0 =
-              *reinterpret_cast<const uint2*>(&kpe_s[row][grp * 4 + kt * 16]);
-          bfloat16x4_vec krb;
-          memcpy(&krb, &krb0, sizeof(krb));
-          sr = __builtin_mxc_mma_16x16x16bf16(krb, q_rope[kt], sr);
-        }
-        if (row < H) {
-          s0[0] += sr[0];
-          s0[1] += sr[1];
-          s0[2] += sr[2];
-          s0[3] += sr[3];
-        }
+      uint2 krb0 =
+          *reinterpret_cast<const uint2*>(&kpe_s[row][wid * 16 + grp * 4]);
+      bfloat16x4_vec krb;
+      memcpy(&krb, &krb0, sizeof(krb));
+      float32x4 sr = {0.0f, 0.0f, 0.0f, 0.0f};
+      sr = __builtin_mxc_mma_16x16x16bf16(krb, q_rope, sr);
+      if (row < H) {
+        s0[0] += sr[0];
+        s0[1] += sr[1];
+        s0[2] += sr[2];
+        s0[3] += sr[3];
       }
     }
     if (row < H) {
