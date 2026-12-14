@@ -79,6 +79,7 @@ class KernvaneTest(unittest.TestCase):
         )
         info = kernvane.plan()
         with (
+            patch.object(kernvane, "plan", return_value=info),
             patch.object(
                 kernvane,
                 "version",
@@ -353,6 +354,127 @@ class KernvaneTest(unittest.TestCase):
         with patch.object(kernvane, "version", return_value="2.10.0"):
             with self.assertRaisesRegex(ValueError, "image Python"):
                 kernvane.create_env(Path("unused-env"))
+
+    def test_infer_tp_size(self):
+        self.assertEqual(kernvane._infer_tp_size(["-tp", "8"]), 8)
+        self.assertEqual(kernvane._infer_tp_size(["--tensor-parallel-size", "4"]), 4)
+        self.assertEqual(kernvane._infer_tp_size(["--tensor-parallel-size=8"]), 8)
+        self.assertEqual(kernvane._infer_tp_size(["--max-num-seqs", "8"]), 1)
+
+    def test_serve_with_mooncake_dram_manages_master_and_config(self):
+        args = argparse.Namespace(
+            model="local-model",
+            host="127.0.0.1",
+            port=8100,
+            provider=None,
+            mooncake_dram_gb=32,
+            mooncake_master_port=50151,
+            mooncake_metrics_port=19003,
+            mooncake_buffer_size="8GB",
+            mooncake_protocol="tcp",
+            extra=["--", "-tp", "8", "--max-model-len", "524288"],
+        )
+        info = kernvane.plan()
+        spawned: list[tuple[list[str], dict[str, str]]] = []
+        captured_cfg: dict[str, object] = {}
+
+        class _FakeProc:
+            def __init__(self, cmd, env):
+                self.cmd = cmd
+                self.env = env
+                self.returncode = None
+                self.terminated = False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                self.returncode = 0
+                return 0
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = 0
+
+            def kill(self):
+                self.returncode = -9
+
+        def fake_popen(cmd, env=None, **_kwargs):
+            spawned.append((list(cmd), dict(env or {})))
+            if "api_server" in " ".join(cmd):
+                cfg_path = Path(env["MOONCAKE_CONFIG_PATH"])
+                captured_cfg.update(json.loads(cfg_path.read_text(encoding="utf-8")))
+            return _FakeProc(cmd, env)
+
+        fake_mc = kernvane._load_mooncake_helper()
+        with (
+            patch.object(kernvane, "plan", return_value=info),
+            patch.object(
+                kernvane,
+                "version",
+                side_effect=[
+                    info["engine_version"],
+                    info["backend_version_base"] + ".maca3.10.1.3.torch2.13.0",
+                ],
+            ),
+            patch.object(kernvane, "_load_mooncake_helper", return_value=fake_mc),
+            patch.object(
+                fake_mc,
+                "check_mooncake_runtime",
+                return_value={
+                    "master_bin": "/opt/conda/bin/mooncake_master",
+                    "needed_gb": 320.0,
+                    "available_gb": 800.0,
+                },
+            ),
+            patch.object(kernvane, "_wait_tcp_port"),
+            patch.object(kernvane.subprocess, "Popen", side_effect=fake_popen),
+        ):
+            kernvane.serve(args)
+
+        self.assertEqual(len(spawned), 2)
+        master_cmd, _ = spawned[0]
+        vllm_cmd, vllm_env = spawned[1]
+        self.assertEqual(master_cmd[0], "/opt/conda/bin/mooncake_master")
+        self.assertIn("-rpc_port=50151", master_cmd)
+        self.assertIn("--enable-prefix-caching", vllm_cmd)
+        kv_idx = vllm_cmd.index("--kv-transfer-config")
+        self.assertEqual(
+            json.loads(vllm_cmd[kv_idx + 1]),
+            {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+        )
+        self.assertIn("MOONCAKE_CONFIG_PATH", vllm_env)
+        self.assertEqual(captured_cfg["global_segment_size"], "32GB")
+        self.assertEqual(captured_cfg["master_server_address"], "127.0.0.1:50151")
+
+    def test_serve_rejects_conflicting_mooncake_flags(self):
+        info = kernvane.plan()
+        base_args = dict(
+            model="local-model",
+            host="127.0.0.1",
+            port=8100,
+            provider=None,
+            mooncake_dram_gb=32,
+            mooncake_master_port=50151,
+            mooncake_metrics_port=19003,
+            mooncake_buffer_size="8GB",
+            mooncake_protocol="tcp",
+        )
+        for bad_extra, msg in (
+            (["--kv-transfer-config", "{}"], "Do not pass --kv-transfer-config"),
+            (["--no-enable-prefix-caching"], "requires prefix caching"),
+        ):
+            args = argparse.Namespace(**base_args, extra=bad_extra)
+            with patch.object(
+                kernvane,
+                "version",
+                side_effect=[
+                    info["engine_version"],
+                    info["backend_version_base"] + ".maca3.10.1.3.torch2.13.0",
+                ],
+            ):
+                with self.assertRaisesRegex(ValueError, msg):
+                    kernvane.serve(args)
 
 
 if __name__ == "__main__":
