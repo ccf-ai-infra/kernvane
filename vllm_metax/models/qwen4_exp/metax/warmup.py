@@ -155,7 +155,6 @@ def _warmup_metax_extra_kernels(
     if os.environ.get("VLLM_METAX_EXTRA_WARMUP", "1") == "0":
         return
 
-    import importlib
     import logging
     from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
     from vllm.triton_utils import triton
@@ -271,10 +270,11 @@ def _warmup_metax_extra_kernels(
                             t_comp,
                             compile_key.comp_cache_stride[0],
                             compile_key.comp_cache_stride[1],
-                            T,
-                            compile_key.state_cache_shape[0],
-                            compile_key.comp_cache_shape[0],
-                            T,
+                            num_tokens=T,
+                            num_state_blocks=compile_key.state_cache_shape[0],
+                            num_compressed_blocks=compile_key.comp_cache_shape[0],
+                            num_main_blocks=main_kv.shape[0],
+                            num_k_work=t_kwork.shape[0],
                             HQ=hq,
                             D=hd,
                             TILE_T_Q=2,
@@ -397,27 +397,19 @@ def _warmup_metax_extra_kernels(
         return
     _METAX_EXTRA_WARMUP_DONE = True
 
-    # 1. Preload precompiled C550 C++ extensions so first request has zero .so load latency
-    for mod_path, fn_name in (
-        ("vllm_metax.models.qwen4_exp.metax.ops.c550_ops", "get_qwen4_c550_ops"),
-        (
-            "vllm_metax.models.qwen4_exp.metax.ops.prefill_c550_ops",
-            "get_qsa_sparse_mma_c550_ops",
-        ),
-        (
-            "vllm_metax.models.qwen4_exp.metax.ops.prefill_c550_ops",
-            "get_qsa_dense_mma_c550_ops",
-        ),
-        (
-            "vllm_metax.models.qwen4_exp.metax.ops.decode_mma_c550_ops",
-            "get_qsa_decode_mma_c550_ops",
-        ),
+    # 1. Preload each native module once. Sparse and dense QSA share one extension.
+    from vllm_metax.ops import c550_qwen4_ops
+
+    for load_ops in (
+        c550_qwen4_ops.get_qwen4_c550_ops,
+        c550_qwen4_ops.get_qsa_prefill_c550_ops,
+        c550_qwen4_ops.get_qsa_decode_mma_c550_ops,
+        c550_qwen4_ops.get_gdn_prefill_c550_ops,
     ):
         try:
-            m = importlib.import_module(mod_path)
-            getattr(m, fn_name)()
+            load_ops()
         except Exception as exc:
-            logger.warning("C550 ext preload %s.%s skipped: %s", mod_path, fn_name, exc)
+            logger.warning("C550 ext preload %s skipped: %s", load_ops.__name__, exc)
 
     # 2. GDN F2 fused prefill conv1d+post_conv (BLOCK_M in 16, 32, 64; dt_bias is bf16!)
     try:
