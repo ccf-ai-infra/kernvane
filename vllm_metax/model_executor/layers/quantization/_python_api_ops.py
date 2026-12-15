@@ -427,20 +427,17 @@ def mctlassEx_w8a8_scaled_mm_azp(
         and 40 <= M <= 72
         and os.environ.get("VLLM_METAX_SCALED_GEMM_KEY_OPT", "1") != "0"
     ):
-        if N == 12288 and K == 2048:
-            from vllm_metax.models.qwen4_exp.metax.ops.c550_ops import (
-                is_w9_full_decode_ctx,
-            )
+        is_12288x2048 = N == 12288 and K == 2048
+        is_2048x4096 = N == 2048 and K == 4096 and M <= 56
+        if is_12288x2048 or is_2048x4096:
+            from vllm_metax.ops.c550_qwen4_ops import is_w9_full_decode_ctx
 
             if is_w9_full_decode_ctx():
-                kkey = "KERNELKEY_GEMM_I8_TN_64X128X256_32X64X256"
-        elif N == 2048 and K == 4096 and M <= 56:
-            from vllm_metax.models.qwen4_exp.metax.ops.c550_ops import (
-                is_w9_full_decode_ctx,
-            )
-
-            if is_w9_full_decode_ctx():
-                kkey = "KERNELKEY_GEMM_I8_TN_16X32X256"
+                kkey = (
+                    "KERNELKEY_GEMM_I8_TN_64X128X256_32X64X256"
+                    if is_12288x2048
+                    else "KERNELKEY_GEMM_I8_TN_16X32X256"
+                )
     if not kkey:
         kkey = _select_prefill_w8a8_scaled_mm_key(
             M, N, K, out_dtype, a.dtype, b.dtype, bias, azp_adj, azp

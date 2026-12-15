@@ -53,6 +53,44 @@ def test_csrc_layout_dead_code_pruned_and_no_private_paths() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("m", "n", "k", "full_decode", "expected_key"),
+    [
+        (40, 12288, 2048, True, "KERNELKEY_GEMM_I8_TN_64X128X256_32X64X256"),
+        (56, 2048, 4096, True, "KERNELKEY_GEMM_I8_TN_16X32X256"),
+        (57, 2048, 4096, True, None),
+        (48, 12288, 2048, False, None),
+        (48, 2048, 4096, False, None),
+    ],
+)
+def test_scaled_gemm_uses_unified_decode_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    n: int,
+    k: int,
+    full_decode: bool,
+    expected_key: str | None,
+) -> None:
+    from vllm_metax.model_executor.layers.quantization import _python_api_ops as api
+
+    keys = []
+    monkeypatch.setenv("VLLM_METAX_SCALED_GEMM_KEY_OPT", "1")
+    monkeypatch.setattr(c550_qwen4_ops, "is_w9_full_decode_ctx", lambda: full_decode)
+    monkeypatch.setattr(
+        api,
+        "mctlass_scaled_gemm",
+        lambda *args, **kwargs: keys.append(kwargs.get("kernel_key")),
+    )
+    api.mctlassEx_w8a8_scaled_mm_azp(
+        torch.bfloat16,
+        torch.empty((m, k), dtype=torch.int8, device="meta"),
+        torch.empty((k, n), dtype=torch.int8, device="meta"),
+        torch.empty((m, 1), device="meta"),
+        torch.empty((n, 1), device="meta"),
+    )
+    assert keys == [expected_key]
+
+
 def test_env_kill_switches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KERNVANE_C550_FAST_DECODE_OPS", "0")
     assert c550_qwen4_ops.is_c550_qwen4_ops_enabled() is False
@@ -358,3 +396,26 @@ def test_gpu_c550_long_indexer_safety_and_parity(
         assert torch.equal(
             torch.sort(out_ref[r].cpu())[0], torch.sort(out_new[r].cpu())[0]
         ), f"End-to-end qsa_select_paged_prefill mismatch row={r}"
+
+
+@pytest.mark.parametrize("value", [None, "0", "false", "1"])
+def test_gdn_packing_requires_its_own_opt_in(monkeypatch, value):
+    from vllm_metax.patch.enhancement.performance import gdn_fp16_sr_patch as gdn
+
+    name = "VLLM_METAX_GDN_FUSE_QKVZ_BA"
+    monkeypatch.setenv("VLLM_METAX_QSA_FUSE_QKV_INDEX", "1")
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+
+    # An enabled pack must defer during graph capture, not cache a rejection.
+    # A disabled pack must never even query the stream or touch the weights.
+    def capturing():
+        assert value == "1"
+        return True
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
+    layer = torch.nn.Module()
+    assert not gdn._ensure_fused_gdn_qkvz_ba(layer)
+    assert getattr(layer, "_w9_qkvz_ba_state", 0) == (0 if value == "1" else -1)

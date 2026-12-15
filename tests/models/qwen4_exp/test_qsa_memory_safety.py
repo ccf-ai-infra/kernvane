@@ -700,3 +700,55 @@ def test_gpu_qsa_prefill_bf16_fallback_page_boundary(monkeypatch, optimized):
         max_seq_len=65,
     )
     assert out.tolist() == [[15], [16]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_qsa_prepare_warmup_uses_physical_block_counts(monkeypatch, nvfp4):
+    from vllm_metax.models.qwen4_exp.metax import warmup
+    from vllm_metax.models.qwen4_exp.metax.ops import qsa_indexer, qsa_prepare
+
+    # Different sizes expose accidentally interchanged main, state and index pages.
+    dtype = torch.uint8 if nvfp4 else torch.bfloat16
+    cache = torch.empty(
+        (37, 560, 2, 288 if nvfp4 else 512), device="meta", dtype=dtype
+    ).transpose(1, 2)
+    key = warmup.QSASparseAttentionWarmup.CompileKey(
+        cache_shape=tuple(cache.shape),
+        cache_stride=cache.stride(),
+        cache_dtype=dtype,
+        block_table_width=8,
+        num_query_heads=16,
+        selection_width=2048,
+        state_cache_shape=(13, 8, 128),
+        state_cache_stride=(1024, 128, 1),
+        comp_cache_shape=(11, 140, 128),
+        comp_cache_stride=(17920, 128, 1),
+        comp_cache_dtype=dtype,
+    )
+    monkeypatch.setenv("VLLM_METAX_EXTRA_WARMUP", "1")
+    monkeypatch.setattr(warmup, "_METAX_EXTRA_WARMUP_DONE", True)
+    monkeypatch.setattr(warmup, "_METAX_WIDTH_WARMUP_DONE", set())
+    monkeypatch.setattr(
+        qsa_indexer._qsa_mqa_paged_prefill_kernel, "warmup", lambda *a, **k: None
+    )
+    kernel = qsa_prepare._qsa_prepare_kernel
+    compile_kernel = kernel.warmup
+    completed = []
+
+    def track(*args, **kwargs):
+        compile_kernel(*args, **kwargs)
+        completed.append(
+            (
+                kwargs["TILE_H_Q"],
+                kwargs["num_main_blocks"],
+                kwargs["num_state_blocks"],
+                kwargs["num_compressed_blocks"],
+                kwargs["num_k_work"],
+            )
+        )
+
+    monkeypatch.setattr(kernel, "warmup", track)
+    warmup._warmup_metax_extra_kernels(cache, key)
+    # Warmup normally logs and skips failed compilations. Require both here.
+    assert completed == [(2, 37, 13, 11, 64), (4, 37, 13, 11, 64)]
