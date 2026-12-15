@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 _F2_PINNED_SLOTS = 8
 _F2_PINNED_RING: list[torch.Tensor | None] = [None] * _F2_PINNED_SLOTS
+_F2_PINNED_EVENTS: list[torch.cuda.Event | None] = [None] * _F2_PINNED_SLOTS
 _F2_PINNED_IDX = 0
 
 _F2_V2_RESOLVED = False
@@ -77,15 +78,30 @@ def _alloc_f2_outputs(
     )
 
 
-def _get_pinned_i32(n: int) -> torch.Tensor:
+def _get_pinned_i32(n: int, device: torch.device) -> tuple[torch.Tensor, int]:
+    """Acquire a pinned staging slice, synchronizing its prior async H2D if still active."""
     global _F2_PINNED_IDX
     slot = _F2_PINNED_IDX
     _F2_PINNED_IDX = (slot + 1) % _F2_PINNED_SLOTS
+    ev = _F2_PINNED_EVENTS[slot]
+    if ev is not None and not ev.query():
+        ev.synchronize()
+    want_pinned = device.type == "cuda"
     buf = _F2_PINNED_RING[slot]
-    if buf is None or buf.numel() < n:
-        buf = torch.empty(max(n, 2048), dtype=torch.int32, pin_memory=True)
+    if buf is None or buf.numel() < n or (want_pinned and not buf.is_pinned()):
+        buf = torch.empty(max(n, 2048), dtype=torch.int32, pin_memory=want_pinned)
         _F2_PINNED_RING[slot] = buf
-    return buf[:n]
+    return buf[:n], slot
+
+
+def _record_f2_pinned_slot_event(slot: int, device: torch.device) -> None:
+    if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+        return
+    ev = _F2_PINNED_EVENTS[slot]
+    if ev is None:
+        ev = torch.cuda.Event()
+        _F2_PINNED_EVENTS[slot] = ev
+    ev.record(torch.cuda.current_stream(device))
 
 
 def build_gdn_f2_plan(
@@ -123,11 +139,16 @@ def build_gdn_f2_plan(
         return None
 
     n_chunks_aligned = (n_chunks + 3) & ~3
-    flat_cpu = _get_pinned_i32(n_chunks_aligned * 2)
+    flat_cpu, pin_slot = _get_pinned_i32(n_chunks_aligned * 2, device)
     flat_np = flat_cpu.numpy()
     flat_np[:n_chunks] = batch_ids
     flat_np[n_chunks_aligned : n_chunks_aligned + n_chunks] = chunk_offs
-    flat_gpu = flat_cpu.to(device=device, non_blocking=True)
+    flat_gpu = (
+        flat_cpu.clone()
+        if device.type == "cpu"
+        else flat_cpu.to(device=device, non_blocking=True)
+    )
+    _record_f2_pinned_slot_event(pin_slot, device)
     return (
         n_chunks,
         block_m,

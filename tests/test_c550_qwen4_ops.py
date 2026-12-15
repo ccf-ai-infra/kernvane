@@ -196,6 +196,93 @@ def test_hybrid_plan_grouping_and_bounds(monkeypatch: pytest.MonkeyPatch) -> Non
             assert int(grp["kv_req_ids"][-1].item()) == idx
 
 
+def test_gdn_f2_pinned_ring_event_sync_and_wraparound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify build_gdn_f2_plan synchronizes active pinned slots before reuse
+    and stays isolated across >8 wrap-around calls on CPU (and CUDA if present)."""
+    from vllm_metax.models.qwen4_exp.metax.ops import gdn_prefill_fused as gpf
+
+    # 1. Event-sync contract: an active slot must synchronize before reuse/resize.
+    sync_calls: list[int] = []
+
+    class _PendingEvent:
+        def __init__(self, slot_id: int) -> None:
+            self.slot_id = slot_id
+            self.done = False
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            sync_calls.append(self.slot_id)
+            self.done = True
+
+    monkeypatch.setattr(gpf, "_F2_PINNED_IDX", 0)
+    monkeypatch.setattr(
+        gpf,
+        "_F2_PINNED_EVENTS",
+        [_PendingEvent(i) for i in range(gpf._F2_PINNED_SLOTS)],
+    )
+    monkeypatch.setattr(gpf, "_F2_PINNED_RING", [None] * gpf._F2_PINNED_SLOTS)
+
+    plans = []
+    for step in range(gpf._F2_PINNED_SLOTS + 4):
+        q_lens = [16 * (step + 1), 32]
+        plan = gpf.build_gdn_f2_plan(q_lens, torch.device("cpu"))
+        assert plan is not None
+        plans.append((step, plan))
+
+    # Every ring slot was synchronized before its first overwrite.
+    assert sync_calls == list(range(gpf._F2_PINNED_SLOTS))
+    # Earlier CPU plans must not be mutated after ring wrap-around.
+    for step, (n_chunks, block_m, batch_ptr, chunk_off) in plans:
+        assert block_m == 16
+        expected_r0 = step + 1
+        assert n_chunks == expected_r0 + 2
+        assert batch_ptr.tolist() == [0] * expected_r0 + [1, 1]
+        assert chunk_off.tolist() == list(range(expected_r0)) + [0, 1]
+
+    # 2. Real CUDA wrap-around parity & pinned-event population when GPU is available.
+    if torch.cuda.is_available():
+        monkeypatch.setattr(gpf, "_F2_PINNED_IDX", 0)
+        monkeypatch.setattr(gpf, "_F2_PINNED_EVENTS", [None] * gpf._F2_PINNED_SLOTS)
+        monkeypatch.setattr(gpf, "_F2_PINNED_RING", [None] * gpf._F2_PINNED_SLOTS)
+        cuda_plans = []
+        for step in range(gpf._F2_PINNED_SLOTS + 4):
+            plan = gpf.build_gdn_f2_plan([16 * (step + 1), 32], torch.device("cuda"))
+            assert plan is not None
+            cuda_plans.append((step, plan))
+        torch.cuda.synchronize()
+        assert all(ev is not None for ev in gpf._F2_PINNED_EVENTS)
+        assert all(buf is not None and buf.is_pinned() for buf in gpf._F2_PINNED_RING)
+        for step, (n_chunks, block_m, batch_ptr, chunk_off) in cuda_plans:
+            expected_r0 = step + 1
+            assert block_m == 16 and n_chunks == expected_r0 + 2
+            assert batch_ptr.cpu().tolist() == [0] * expected_r0 + [1, 1]
+            assert chunk_off.cpu().tolist() == list(range(expected_r0)) + [0, 1]
+
+    # 3. Recording contract: records on non-capturing CUDA stream, skips during capture.
+    recorded: list[object] = []
+
+    class _FakeEvent:
+        def record(self, stream: object) -> None:
+            recorded.append(stream)
+
+    monkeypatch.setattr(gpf, "_F2_PINNED_EVENTS", [None] * gpf._F2_PINNED_SLOTS)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: ("stream", dev))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    cuda_dev = torch.device("cuda", 0)
+    gpf._record_f2_pinned_slot_event(2, cuda_dev)
+    assert recorded == [("stream", cuda_dev)]
+    assert isinstance(gpf._F2_PINNED_EVENTS[2], _FakeEvent)
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    gpf._record_f2_pinned_slot_event(2, cuda_dev)
+    assert len(recorded) == 1
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 def test_gpu_c550_qwen4_core_kernels_parity_and_bounds() -> None:
     ext = c550_qwen4_ops.get_qwen4_c550_ops()
