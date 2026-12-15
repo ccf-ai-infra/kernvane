@@ -451,6 +451,205 @@ def _has_cli_flag(extra: list[str], *flags: str) -> bool:
     return False
 
 
+def _get_cli_flag_value(extra: list[str], *flags: str) -> str | None:
+    value: str | None = None
+    for idx, tok in enumerate(extra):
+        for flag in flags:
+            if tok == flag and idx + 1 < len(extra):
+                value = extra[idx + 1]
+            elif tok.startswith(flag + "="):
+                value = tok.split("=", 1)[1]
+    return value
+
+
+def _strip_expandable_segments(env: dict[str, str]) -> list[str]:
+    """Remove expandable_segments from PyTorch alloc env vars for Mooncake."""
+    changed: list[str] = []
+    for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        raw = env.get(var)
+        if not raw:
+            continue
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        kept = [p for p in parts if not p.lower().startswith("expandable_segments:")]
+        if len(kept) != len(parts):
+            changed.append(var)
+            if kept:
+                env[var] = ",".join(kept)
+            else:
+                env.pop(var, None)
+    return changed
+
+
+SERVE_PROFILES: dict[str, dict[str, object]] = {
+    "sage21-agent-tp8": {
+        "description": (
+            "Single-node 8x C550 interactive / coding-agent serving "
+            "(512K INT8 656B KV, 4096 chunk, dynamic MTP k=4/3, 1.49M HBM KV)."
+        ),
+        "env_defaults": {"KERNVANE_SAGE21_INT8_KV_656": "1"},
+        "mem_util": "0.90",
+        "mooncake_mem_util": "0.88",
+        "flags": [
+            (("-tp", "--tensor-parallel-size"), ["--tensor-parallel-size", "8"]),
+            (("--trust-remote-code",), ["--trust-remote-code"]),
+            (("--max-model-len",), ["--max-model-len", "524288"]),
+            (("--block-size",), ["--block-size", "256"]),
+            (("--kv-cache-dtype",), ["--kv-cache-dtype", "fp8_ds_mla"]),
+            (("--max-num-batched-tokens",), ["--max-num-batched-tokens", "4096"]),
+            (("--max-num-active-seqs",), ["--max-num-active-seqs", "16"]),
+            (
+                ("--speculative-config",),
+                [
+                    "--speculative-config",
+                    json.dumps(
+                        {
+                            "method": "mtp",
+                            "num_speculative_tokens": 4,
+                            "num_speculative_tokens_per_batch_size": [
+                                [1, 4, 4],
+                                [5, 16, 3],
+                            ],
+                        },
+                        separators=(",", ":"),
+                    ),
+                ],
+            ),
+            (
+                ("--compilation-config",),
+                [
+                    "--compilation-config",
+                    json.dumps(
+                        {"cudagraph_mode": "FULL_DECODE_ONLY"},
+                        separators=(",", ":"),
+                    ),
+                ],
+            ),
+            (
+                (
+                    "--enable-prefix-caching",
+                    "--no-enable-prefix-caching",
+                    "--disable-prefix-caching",
+                ),
+                ["--enable-prefix-caching"],
+            ),
+            (("--async-scheduling", "--no-async-scheduling"), ["--async-scheduling"]),
+            (
+                ("--disable-log-requests", "--enable-log-requests"),
+                ["--disable-log-requests"],
+            ),
+            (
+                ("--disable-uvicorn-access-log", "--enable-uvicorn-access-log"),
+                ["--disable-uvicorn-access-log"],
+            ),
+        ],
+    },
+    "sage21-prefill-tp8": {
+        "description": (
+            "Disaggregated Prefill-only or offline batch 8x C550 serving "
+            "(512K INT8 656B KV, 16384 chunk for maximum cold prefill throughput)."
+        ),
+        "env_defaults": {"KERNVANE_SAGE21_INT8_KV_656": "1"},
+        "mem_util": "0.85",
+        "mooncake_mem_util": "0.85",
+        "flags": [
+            (("-tp", "--tensor-parallel-size"), ["--tensor-parallel-size", "8"]),
+            (("--trust-remote-code",), ["--trust-remote-code"]),
+            (("--max-model-len",), ["--max-model-len", "524288"]),
+            (("--block-size",), ["--block-size", "256"]),
+            (("--kv-cache-dtype",), ["--kv-cache-dtype", "fp8_ds_mla"]),
+            (("--max-num-batched-tokens",), ["--max-num-batched-tokens", "16384"]),
+            (
+                ("--compilation-config",),
+                [
+                    "--compilation-config",
+                    json.dumps(
+                        {"cudagraph_mode": "FULL_DECODE_ONLY"},
+                        separators=(",", ":"),
+                    ),
+                ],
+            ),
+            (
+                (
+                    "--enable-prefix-caching",
+                    "--no-enable-prefix-caching",
+                    "--disable-prefix-caching",
+                ),
+                ["--enable-prefix-caching"],
+            ),
+            (("--async-scheduling", "--no-async-scheduling"), ["--async-scheduling"]),
+            (
+                ("--disable-log-requests", "--enable-log-requests"),
+                ["--disable-log-requests"],
+            ),
+            (
+                ("--disable-uvicorn-access-log", "--enable-uvicorn-access-log"),
+                ["--disable-uvicorn-access-log"],
+            ),
+        ],
+    },
+}
+
+
+def apply_serve_profile(
+    profile_name: str | None,
+    extra: list[str],
+    env: dict[str, str],
+    *,
+    mooncake_dram_gb: int | None = None,
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """Expand a named serve profile into CLI flags and env defaults.
+
+    User-supplied flags in ``extra`` and environment variables in ``env`` always
+    take precedence over profile defaults. Returns ``(flags, env, added_env)``.
+    """
+    resolved_env = dict(env)
+    added_env: dict[str, str] = {}
+    prefix_flags: list[str] = []
+
+    if profile_name is not None:
+        if profile_name not in SERVE_PROFILES:
+            known = ", ".join(sorted(SERVE_PROFILES))
+            raise ValueError(
+                f"Unknown serve profile {profile_name!r}. Known profiles: {known}"
+            )
+        spec = SERVE_PROFILES[profile_name]
+        env_defaults: dict[str, str] = spec["env_defaults"]  # type: ignore[assignment]
+        for key, val in env_defaults.items():
+            if key not in resolved_env:
+                resolved_env[key] = val
+                added_env[key] = val
+
+        flag_specs: list[tuple[tuple[str, ...], list[str]]] = spec["flags"]  # type: ignore[assignment]
+        for aliases, tokens in flag_specs:
+            if not _has_cli_flag(extra, *aliases):
+                prefix_flags.extend(tokens)
+
+        if not _has_cli_flag(extra, "--gpu-memory-utilization"):
+            util = (
+                spec["mooncake_mem_util"]
+                if mooncake_dram_gb is not None
+                else spec["mem_util"]
+            )
+            prefix_flags.extend(["--gpu-memory-utilization", str(util)])
+
+    resolved_extra = [*prefix_flags, *extra]
+
+    if profile_name is not None and profile_name.startswith("sage21-"):
+        kv_dtype = _get_cli_flag_value(resolved_extra, "--kv-cache-dtype")
+        blk = _get_cli_flag_value(resolved_extra, "--block-size")
+        if kv_dtype == "fp8_ds_mla" and blk is not None and blk != "256":
+            raise ValueError(
+                f"Profile {profile_name!r} with --kv-cache-dtype fp8_ds_mla "
+                f"requires --block-size 256 (got {blk!r}; non-256 values fail "
+                "mcDeepGemm page alignment on Sage21)."
+            )
+
+    if mooncake_dram_gb is not None:
+        _strip_expandable_segments(resolved_env)
+
+    return resolved_extra, resolved_env, added_env
+
+
 def _wait_tcp_port(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -468,33 +667,49 @@ def _wait_tcp_port(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> 
 
 def serve(args):
     info = plan(args.provider)
-    if version("vllm") != info["engine_version"] or not version(
-        "vllm-metax"
-    ).startswith(info["backend_version_base"] + "."):
+    dry_run = getattr(args, "dry_run", False)
+    if not dry_run and (
+        version("vllm") != info["engine_version"]
+        or not version("vllm-metax").startswith(info["backend_version_base"] + ".")
+    ):
         raise ValueError("Install both Kernvane wheels built from this checkout.")
-    extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
-    env = os.environ | {"USE_PRECOMPILED_KERNEL": PROVIDERS[info["provider"]]}
-    env.pop("VLLM_PLUGINS", None)
+    raw_extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
+    base_env = os.environ | {"USE_PRECOMPILED_KERNEL": PROVIDERS[info["provider"]]}
+    base_env.pop("VLLM_PLUGINS", None)
 
+    profile_name = getattr(args, "profile", None)
     mooncake_dram_gb = getattr(args, "mooncake_dram_gb", None)
+    extra, env, added_env = apply_serve_profile(
+        profile_name, raw_extra, base_env, mooncake_dram_gb=mooncake_dram_gb
+    )
+
     if mooncake_dram_gb is None:
-        os.execve(
+        vllm_cmd = [
             sys.executable,
-            [
-                sys.executable,
-                "-I",
-                "-m",
-                "vllm.entrypoints.openai.api_server",
-                "--model",
-                args.model,
-                "--host",
-                args.host,
-                "--port",
-                str(args.port),
-                *extra,
-            ],
-            env,
-        )
+            "-I",
+            "-m",
+            "vllm.entrypoints.openai.api_server",
+            "--model",
+            args.model,
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            *extra,
+        ]
+        if dry_run:
+            print(
+                json.dumps(
+                    {
+                        "profile": profile_name,
+                        "env_overrides": added_env,
+                        "vllm_cmd": vllm_cmd,
+                    },
+                    indent=2,
+                )
+            )
+            return
+        os.execve(sys.executable, vllm_cmd, env)
         return
 
     if _has_cli_flag(extra, "--kv-transfer-config"):
@@ -513,21 +728,12 @@ def serve(args):
     buffer_size = getattr(args, "mooncake_buffer_size", "8GB")
     protocol = getattr(args, "mooncake_protocol", "tcp")
 
-    runtime_info = mc.check_mooncake_runtime(
-        mooncake_dram_gb, tp_size, local_buffer_size=buffer_size
-    )
     store_cfg = mc.local_dram_store(
         master_port,
         mooncake_dram_gb,
         local_buffer_size=buffer_size,
         protocol=protocol,
     )
-    master_cmd = mc.master_command(
-        master_port,
-        metrics_port,
-        master_bin=runtime_info["master_bin"],
-    )
-
     extra_flags = list(extra)
     if not _has_cli_flag(extra_flags, "--enable-prefix-caching"):
         extra_flags.append("--enable-prefix-caching")
@@ -536,6 +742,42 @@ def serve(args):
             "--kv-transfer-config",
             json.dumps(mc.standalone_store_connector()),
         ]
+    )
+    vllm_cmd = [
+        sys.executable,
+        "-I",
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--model",
+        args.model,
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        *extra_flags,
+    ]
+    if dry_run:
+        print(
+            json.dumps(
+                {
+                    "profile": profile_name,
+                    "tp_size": tp_size,
+                    "env_overrides": added_env,
+                    "mooncake_store": store_cfg,
+                    "vllm_cmd": vllm_cmd,
+                },
+                indent=2,
+            )
+        )
+        return
+
+    runtime_info = mc.check_mooncake_runtime(
+        mooncake_dram_gb, tp_size, local_buffer_size=buffer_size
+    )
+    master_cmd = mc.master_command(
+        master_port,
+        metrics_port,
+        master_bin=runtime_info["master_bin"],
     )
 
     with tempfile.TemporaryDirectory(prefix="kernvane-mooncake-") as tmpdir:
@@ -554,19 +796,6 @@ def serve(args):
         prev_int = signal.signal(signal.SIGINT, _forward_signal)
         try:
             _wait_tcp_port(master_port, master_proc)
-            vllm_cmd = [
-                sys.executable,
-                "-I",
-                "-m",
-                "vllm.entrypoints.openai.api_server",
-                "--model",
-                args.model,
-                "--host",
-                args.host,
-                "--port",
-                str(args.port),
-                *extra_flags,
-            ]
             vllm_proc = subprocess.Popen(vllm_cmd, env=env)
             rc = vllm_proc.wait()
             if rc != 0:
@@ -620,6 +849,20 @@ def main():
     serve_parser.add_argument("--model", required=True)
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8000)
+    serve_parser.add_argument(
+        "--profile",
+        choices=tuple(sorted(SERVE_PROFILES)),
+        default=None,
+        help=(
+            "Apply a validated serving preset (explicit flags after '--' "
+            "override preset defaults)."
+        ),
+    )
+    serve_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the resolved serving command and env overrides without launching.",
+    )
     serve_parser.add_argument(
         "--mooncake-dram-gb",
         type=int,
