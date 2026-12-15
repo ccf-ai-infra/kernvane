@@ -10,6 +10,15 @@ def adaptive_k_enabled() -> bool:
     return os.environ.get("VLLM_METAX_ADAPTIVE_K", "0") == "1"
 
 
+def dynamic_sd_graph_pruning_enabled() -> bool:
+    """Prune target and draft graph grids only when explicitly requested.
+
+    The active batch may shrink between scheduling and verification. By
+    default, keep exact FULL graph candidates for every scheduled query length.
+    """
+    return os.environ.get("VLLM_METAX_PRUNE_DYNAMIC_SD_CG") == "1"
+
+
 def get_adaptive_k_config(
     max_num_spec_tokens: int,
 ) -> tuple[tuple[int, ...], int, float, float, float, float, float]:

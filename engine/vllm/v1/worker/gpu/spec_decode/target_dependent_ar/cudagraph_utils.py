@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
@@ -11,6 +10,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.spec_decode.dynamic.utils import (
     adaptive_k_enabled,
     build_dynamic_sd_schedule_lookup,
+    dynamic_sd_graph_pruning_enabled,
     get_adaptive_k_config,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -70,7 +70,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 vllm_max_batch_size=self.max_num_reqs,
                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
             )
-            prune_sd_cg = os.environ.get("VLLM_METAX_PRUNE_DYNAMIC_SD_CG", "1") != "0"
+            prune_sd_cg = dynamic_sd_graph_pruning_enabled()
             adapt_tiers: tuple[int, ...] = ()
             adapt_max_bs = 0
             if adaptive_k_enabled() and self.vllm_config.num_speculative_tokens >= 2:

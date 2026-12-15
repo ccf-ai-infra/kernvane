@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
-import os
 import itertools
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Sequence
@@ -45,6 +44,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.spec_decode.dynamic.utils import (
     adaptive_k_enabled,
     build_dynamic_sd_schedule_lookup,
+    dynamic_sd_graph_pruning_enabled,
     get_adaptive_k_config,
 )
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -317,7 +317,7 @@ class CudaGraphManager:
             decode_query_lens = sorted(qlen_set)
             max_tokens_by_qlen: dict[int, int] | None = None
             min_reqs_by_qlen: dict[int, int] | None = None
-            if os.environ.get("VLLM_METAX_PRUNE_DYNAMIC_SD_CG", "1") != "0":
+            if dynamic_sd_graph_pruning_enabled():
                 max_reqs_by_qlen: dict[int, int] = {}
                 min_sched_bs_by_qlen: dict[int, int] = {}
                 for bs, num_spec in enumerate(dense_schedule[1:], 1):
