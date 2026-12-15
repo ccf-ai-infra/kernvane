@@ -50,6 +50,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_update,
 )
 from vllm.third_party.flash_linear_attention.ops import (
+    chunk as _fla_chunk_mod,
     fused_post_conv_prep,
     fused_recurrent as _fla_fused_recurrent_mod,
     fused_sigmoid_gating as _fla_fused_sigmoid_mod,
@@ -61,10 +62,22 @@ from vllm.v1.attention.backends import gdn_attn as _gdn_attn_mod
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.worker import mamba_utils as _worker_mamba_utils_mod
 from vllm.v1.worker.gpu.model_states import mamba_hybrid as _mamba_hybrid_mod
+from vllm_metax import envs as metax_envs
 from vllm_metax.patch.bugfix.triton_support.chunk_delta_h import (
     _sr_mix_seed,
     _store_state_tile_sr,
     set_prefill_direct_state_ctx,
+)
+from vllm_metax.patch.enhancement.performance.gdn_deferred_conv import (
+    attach_mamba_ctx_to_deferred_conv,
+    clear_conv_committed_req_mask,
+    commit_deferred_gdn_conv_states,
+    debug_on_non_spec_conv1d,
+    debug_on_precopy,
+    gdn_deferred_conv_debug_enabled,
+    gdn_deferred_conv_enabled,
+    get_gdn_deferred_conv_mask,
+    run_deferred_spec_conv1d,
 )
 from vllm_metax.patch.enhancement.performance.gdn_mtp_triton import (
     attach_mamba_ctx_to_deferred_gdn,
@@ -78,8 +91,51 @@ from vllm_metax.patch.enhancement.performance.gdn_mtp_triton import (
     wy_gdn_enabled,
     wy_spec_blks0_enabled,
 )
-from vllm_metax import envs as metax_envs
 from vllm_metax.patch.utils import patch
+
+_GDN_C550_RESOLVED = False
+_GDN_RMSNORM_STRIDED_FN = None
+_GDN_SC16_FN = None
+_GDN_F2_FN = None
+_GDN_SINGLE_GPU: bool | None = None
+
+
+def _gdn_is_single_gpu() -> bool:
+    global _GDN_SINGLE_GPU
+    sg = _GDN_SINGLE_GPU
+    if sg is None:
+        sg = torch.cuda.is_available() and torch.cuda.device_count() == 1
+        _GDN_SINGLE_GPU = sg
+    return sg
+
+
+def _get_gdn_prefill_c550_fns():
+    global _GDN_C550_RESOLVED, _GDN_RMSNORM_STRIDED_FN, _GDN_SC16_FN
+    if not _GDN_C550_RESOLVED:
+        from vllm_metax.ops.c550_qwen4_ops import (
+            get_gdn_prefill_c550_ops,
+        )
+
+        ext = get_gdn_prefill_c550_ops()
+        if ext is not None:
+            _GDN_RMSNORM_STRIDED_FN = getattr(ext, "rms_norm_gated_strided_c550", None)
+            _GDN_SC16_FN = getattr(ext, "gdn_single_chunk_16_c550", None)
+        _GDN_C550_RESOLVED = True
+    return _GDN_RMSNORM_STRIDED_FN, _GDN_SC16_FN
+
+
+def _get_gdn_f2_fn():
+    global _GDN_F2_FN
+    fn = _GDN_F2_FN
+    if fn is None:
+        from vllm_metax.models.qwen4_exp.metax.ops.gdn_prefill_fused import (
+            fused_conv1d_post_conv_f2,
+        )
+
+        fn = fused_conv1d_post_conv_f2
+        _GDN_F2_FN = fn
+    return fn
+
 
 # -----------------------------------------------------------------------------
 # 1. Enable FP16 state dtype + BT=16 in qwen_gdn_linear_attn module constants
@@ -720,25 +776,45 @@ def _gdn_metadata_build_metax(
     # for 100% batch-invariant deterministic SR seeds (zero CPU-GPU syncs).
     seq_lens = common_attn_metadata.seq_lens
     spec_mask_cpu = meta.spec_sequence_masks_cpu
+    meta._spec_is_prefix = False
+    meta._num_spec_tokens = 0
     if spec_mask_cpu is not None and meta.num_spec_decodes > 0:
         if meta.num_prefills == 0 and meta.num_decodes == 0:
             meta.spec_seq_lens = seq_lens[: meta.num_spec_decodes]
             meta.spec_batch_indices = None  # identity 0..num_spec_decodes-1
         else:
-            spec_idx_cpu = (
-                spec_mask_cpu.nonzero(as_tuple=False).flatten().to(torch.int32)
+            n_spec_reqs = int(meta.num_spec_decodes)
+            spec_is_prefix = bool(
+                spec_mask_cpu.numel() >= n_spec_reqs
+                and spec_mask_cpu[:n_spec_reqs].all().item()
+                and not spec_mask_cpu[n_spec_reqs:].any().item()
             )
-            non_spec_idx_cpu = (
-                (~spec_mask_cpu).nonzero(as_tuple=False).flatten().to(torch.int32)
-            )
-            spec_idx_gpu = async_tensor_h2d(spec_idx_cpu, device=seq_lens.device)
-            meta.spec_batch_indices = spec_idx_gpu
-            meta.spec_seq_lens = seq_lens.index_select(0, spec_idx_gpu)
-            if meta.num_prefills > 0:
-                non_spec_idx_gpu = async_tensor_h2d(
-                    non_spec_idx_cpu, device=seq_lens.device
+            if spec_is_prefix:
+                meta._spec_is_prefix = True
+                meta._num_spec_tokens = int(
+                    common_attn_metadata.query_start_loc_cpu[n_spec_reqs].item()
                 )
-                meta.prefill_seq_lens = seq_lens.index_select(0, non_spec_idx_gpu)
+                meta.spec_batch_indices = None  # identity 0..n_spec_reqs-1
+                meta.spec_seq_lens = seq_lens[:n_spec_reqs]
+                if meta.num_prefills > 0:
+                    meta.prefill_seq_lens = seq_lens[
+                        n_spec_reqs : spec_mask_cpu.numel()
+                    ]
+            else:
+                spec_idx_cpu = (
+                    spec_mask_cpu.nonzero(as_tuple=False).flatten().to(torch.int32)
+                )
+                non_spec_idx_cpu = (
+                    (~spec_mask_cpu).nonzero(as_tuple=False).flatten().to(torch.int32)
+                )
+                spec_idx_gpu = async_tensor_h2d(spec_idx_cpu, device=seq_lens.device)
+                meta.spec_batch_indices = spec_idx_gpu
+                meta.spec_seq_lens = seq_lens.index_select(0, spec_idx_gpu)
+                if meta.num_prefills > 0:
+                    non_spec_idx_gpu = async_tensor_h2d(
+                        non_spec_idx_cpu, device=seq_lens.device
+                    )
+                    meta.prefill_seq_lens = seq_lens.index_select(0, non_spec_idx_gpu)
     else:
         meta.spec_seq_lens = None
         meta.spec_batch_indices = None
@@ -752,7 +828,69 @@ def _gdn_metadata_build_metax(
                 meta.prefill_seq_lens = seq_lens[: meta.num_prefills]
         elif meta.num_decodes > 0:
             meta.decode_seq_lens = seq_lens[: meta.num_decodes]
+
+    meta._gdn_f2_plan = None
+    if meta.num_prefills > 0 and meta.num_decodes == 0:
+        from vllm_metax.models.qwen4_exp.metax.ops.gdn_prefill_fused import (
+            build_gdn_f2_plan,
+        )
+
+        qs_cpu = common_attn_metadata.query_start_loc_cpu
+        if spec_mask_cpu is not None and meta.num_spec_decodes > 0:
+            total_reqs = int(spec_mask_cpu.numel())
+            if meta._spec_is_prefix:
+                n_sp = int(meta.num_spec_decodes)
+                ql_cpu = (
+                    qs_cpu[n_sp + 1 : total_reqs + 1] - qs_cpu[n_sp:total_reqs]
+                ).tolist()
+            else:
+                ql_cpu = (qs_cpu[1 : total_reqs + 1] - qs_cpu[:total_reqs])[
+                    ~spec_mask_cpu
+                ].tolist()
+        else:
+            n_pr = int(meta.num_prefills)
+            ql_cpu = (qs_cpu[1 : n_pr + 1] - qs_cpu[:n_pr]).tolist()
+        f2_plan = build_gdn_f2_plan(ql_cpu, seq_lens.device)
+        if f2_plan is not None:
+            meta._gdn_f2_plan = (
+                *f2_plan,
+                int(sum(int(x) for x in ql_cpu)),
+                len(ql_cpu),
+            )
     return meta
+
+
+_ORIG_GDN_UPDATE_BLOCK_TABLE = (
+    _gdn_attn_mod.GDNAttentionMetadataBuilder.update_block_table
+)
+
+
+@patch(
+    "vllm.v1.attention.backends.gdn_attn",
+    "GDNAttentionMetadataBuilder.update_block_table",
+)
+def _gdn_metadata_update_block_table_metax(
+    self: Any,
+    metadata: Any,
+    blk_table: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> Any:
+    new_meta = _ORIG_GDN_UPDATE_BLOCK_TABLE(self, metadata, blk_table, slot_mapping)
+    # dataclasses.replace() in update_block_table strips dynamic attributes;
+    # preserve them so ALL Mamba KV cache groups keep exact batch_indices & SR seq_lens.
+    for attr in (
+        "spec_seq_lens",
+        "spec_batch_indices",
+        "prefill_seq_lens",
+        "decode_seq_lens",
+        "_spec_is_prefix",
+        "_num_spec_tokens",
+        "_gdn_f2_plan",
+    ):
+        val = getattr(metadata, attr, None)
+        if val is not None:
+            setattr(new_meta, attr, val)
+    return new_meta
 
 
 # -----------------------------------------------------------------------------
@@ -790,6 +928,111 @@ def _effective_spec_max_qlen(layer: Any, state_indices: torch.Tensor) -> int:
     return max(int(state_indices.size(-1)), num_spec + 1)
 
 
+def _ensure_fused_gdn_qkvz_ba(layer: Any) -> bool:
+    """Lazily pack W8A8 in_proj_qkvz + online-INT8 in_proj_ba into one zero-copy buffer.
+
+    Keeps in_proj_qkvz.weight as a contiguous zero-copy slice w_full[:12288].t()
+    so prefill/PIECEWISE (tf_ctx512/tf_ctx4096) remain 0-bit-diff exact, while
+    FULL CUDAGraph decode runs a single cutlass_scaled_mm([M, 2048] @ [2048, 12352]).
+    """
+    state = getattr(layer, "_w9_qkvz_ba_state", 0)
+    if state != 0:
+        return state > 0
+    if os.getenv("VLLM_METAX_GDN_FUSE_QKVZ_BA", "0") != "1":
+        layer._w9_qkvz_ba_state = -1
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    qkvz = getattr(layer, "in_proj_qkvz", None)
+    ba = getattr(layer, "in_proj_ba", None)
+    if (
+        getattr(layer, "tp_size", 1) != 1
+        or qkvz is None
+        or ba is None
+        or getattr(qkvz, "bias", None) is not None
+        or getattr(ba, "bias", None) is not None
+    ):
+        layer._w9_qkvz_ba_state = -1
+        return False
+    wq = getattr(qkvz, "weight", None)
+    ws = getattr(qkvz, "weight_scale", None)
+    wba = getattr(ba, "weight", None)
+    kernel = getattr(getattr(qkvz, "scheme", None), "kernel", None)
+    if (
+        wq is None
+        or ws is None
+        or wba is None
+        or wq.dtype != torch.int8
+        or wba.dtype != torch.bfloat16
+        or wq.ndim != 2
+        or wba.ndim != 2
+        or wba.shape[1] != wq.shape[0]
+        or not wq.t().is_contiguous()
+        or kernel is None
+        or not hasattr(kernel, "can_use_prequantized_symmetric_dynamic")
+        or not kernel.can_use_prequantized_symmetric_dynamic(qkvz)
+    ):
+        layer._w9_qkvz_ba_state = -1
+        return False
+    k_dim, n_qkvz = wq.shape
+    n_ba = wba.shape[0]
+    if n_qkvz % 64 != 0 or n_ba % 16 != 0 or (n_qkvz + n_ba) % 16 != 0:
+        layer._w9_qkvz_ba_state = -1
+        return False
+
+    from vllm.model_executor.utils import replace_parameter
+
+    with torch.inference_mode(False), torch.no_grad():
+        wf = wba.data.float()
+        ba_s = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_(min=1e-12)
+        ba_q = (wf / ba_s).round().clamp_(-127.0, 127.0).to(torch.int8)
+        orig_s_shape = ws.data.shape
+        w_full_nk = torch.cat([wq.t().data, ba_q], dim=0).contiguous()
+        s_full = torch.cat([ws.data.reshape(n_qkvz, 1), ba_s], dim=0).contiguous()
+        replace_parameter(
+            qkvz,
+            "weight",
+            torch.nn.Parameter(w_full_nk[:n_qkvz].t(), requires_grad=False),
+        )
+        replace_parameter(
+            qkvz,
+            "weight_scale",
+            torch.nn.Parameter(s_full[:n_qkvz].view(orig_s_shape), requires_grad=False),
+        )
+        layer._w9_qkvz_ba_w_kn = w_full_nk.t()
+        layer._w9_qkvz_ba_w_s = s_full
+        layer._w9_n_qkvz = n_qkvz
+    layer._w9_qkvz_ba_state = 1
+    return True
+
+
+def _get_w14_ep_i8_out_proj_kernel(layer: Any) -> Any | None:
+    """Return W8A8 INT8 linear kernel for layer.out_proj if prequantized fast path applies."""
+    state = getattr(layer, "_w14_ep_i8_state", 0)
+    if state != 0:
+        return getattr(layer, "_w14_ep_i8_kernel", None) if state > 0 else None
+    out_proj = getattr(layer, "out_proj", None)
+    kernel = getattr(getattr(out_proj, "scheme", None), "kernel", None)
+    if (
+        getattr(layer, "tp_size", 1) == 1
+        and out_proj is not None
+        and getattr(out_proj, "tp_size", 1) == 1
+        and getattr(out_proj, "bias", None) is None
+        and (layer.num_v_heads // layer.tp_size) == 32
+        and layer.head_v_dim == 128
+        and kernel is not None
+        and hasattr(kernel, "can_use_prequantized_symmetric_dynamic")
+        and hasattr(kernel, "apply_prequantized_weights")
+        and kernel.can_use_prequantized_symmetric_dynamic(out_proj)
+    ):
+        layer._w14_ep_i8_kernel = kernel
+        layer._w14_ep_i8_state = 1
+        return kernel
+    layer._w14_ep_i8_kernel = None
+    layer._w14_ep_i8_state = -1
+    return None
+
+
 @patch(
     "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
     "QwenGatedDeltaNetAttention.forward_cuda",
@@ -802,19 +1045,99 @@ def _gdn_forward_cuda_metax(self: Any, hidden_states: torch.Tensor) -> torch.Ten
     )
     if use_fused and os.environ.get("VLLM_METAX_GDN_NO_ZEROS", "1") != "0":
         num_tokens = hidden_states.size(0)
-        mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-        ba, _ = self.in_proj_ba(hidden_states)
+        if getattr(self, "_w9_qkvz_ba_state", 0) == 0:
+            _ensure_fused_gdn_qkvz_ba(self)
+        used_fused_qkvz_ba = False
+        if (
+            hidden_states.ndim == 2
+            and 0 < num_tokens <= 128
+            and getattr(self, "_w9_qkvz_ba_state", 0) > 0
+        ):
+            from vllm_metax.ops.c550_qwen4_ops import (
+                is_w9_full_decode_ctx,
+            )
+
+            if is_w9_full_decode_ctx():
+                from vllm import _custom_ops as _vops
+                from vllm_metax.model_executor.layers.quantization import (
+                    _python_api_ops as _mctlass_ops,
+                )
+
+                x_q, x_s, _ = _vops.scaled_int8_quant(
+                    hidden_states.contiguous(), None, None, symmetric=True
+                )
+                fused_out = _mctlass_ops.cutlass_scaled_mm(
+                    x_q,
+                    self._w9_qkvz_ba_w_kn,
+                    scale_a=x_s,
+                    scale_b=self._w9_qkvz_ba_w_s,
+                    out_dtype=hidden_states.dtype,
+                    bias=None,
+                )
+                n_qkvz = self._w9_n_qkvz
+                mixed_qkvz = fused_out[:, :n_qkvz]
+                ba = fused_out[:, n_qkvz:]
+                used_fused_qkvz_ba = True
+        if not used_fused_qkvz_ba:
+            mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            ba, _ = self.in_proj_ba(hidden_states)
         core_attn_out = torch.empty(
             (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
-            mixed_qkvz,
-            ba,
-            core_attn_out,
-            layer_name=_encode_layer_name(self.prefix),
-        )
+        ep_i8_target = None
+        ep_out_kernel = None
+        if (
+            hidden_states.ndim == 2
+            and 48 <= num_tokens <= 128
+            and os.environ.get("VLLM_METAX_GDN_EPILOGUE_INT8_QUANT", "1") != "0"
+        ):
+            from vllm_metax.ops.c550_qwen4_ops import (
+                is_w9_full_decode_ctx,
+            )
+
+            if is_w9_full_decode_ctx():
+                ep_out_kernel = _get_w14_ep_i8_out_proj_kernel(self)
+                if ep_out_kernel is not None:
+                    ep_q = torch.empty(
+                        (num_tokens, 4096),
+                        dtype=torch.int8,
+                        device=hidden_states.device,
+                    )
+                    ep_s = torch.empty(
+                        (num_tokens, 1),
+                        dtype=torch.float32,
+                        device=hidden_states.device,
+                    )
+                    ep_i8_target = (ep_q, ep_s, [False])
+        if ep_i8_target is not None:
+            self._w14_ep_i8_target = ep_i8_target
+            try:
+                torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
+                    mixed_qkvz,
+                    ba,
+                    core_attn_out,
+                    layer_name=_encode_layer_name(self.prefix),
+                )
+            finally:
+                self._w14_ep_i8_target = None
+            if ep_i8_target[2][0]:
+                assert ep_out_kernel is not None
+                return ep_out_kernel.apply_prequantized_weights(
+                    self.out_proj,
+                    ep_i8_target[0],
+                    ep_i8_target[1],
+                    hidden_states.dtype,
+                    bias=None,
+                )
+        else:
+            torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
+                mixed_qkvz,
+                ba,
+                core_attn_out,
+                layer_name=_encode_layer_name(self.prefix),
+            )
         output, _ = self.out_proj(core_attn_out.flatten(-2))
         return output
     return _ORIG_GDN_FORWARD_CUDA(self, hidden_states)
@@ -842,6 +1165,107 @@ def _gdn_forward_core_fused_norm_packed_metax(
         # Warmup path: zero uninitialized core_attn_out from Patch 14 torch.empty
         core_attn_out.zero_()
     return _ORIG_GDN_FORWARD_CORE_FUSED_PACKED(self, mixed_qkvz, ba, core_attn_out)
+
+
+@patch(
+    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+    "QwenGatedDeltaNetAttention._forward_core_fused_norm",
+)
+def _gdn_forward_core_fused_norm_metax(
+    self: Any,
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    output_gate: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    attn_metadata: Any = None,
+) -> None:
+    if attn_metadata is None:
+        from vllm.forward_context import get_forward_context
+
+        attn_metadata_raw = get_forward_context().attn_metadata
+        if isinstance(attn_metadata_raw, dict):
+            attn_metadata = attn_metadata_raw.get(self.prefix)
+        if attn_metadata is None:
+            self._warmup_prefill_kernels(mixed_qkv, 0)
+            return
+
+    assert isinstance(attn_metadata, _gdn_attn_mod.GDNAttentionMetadata)
+    if (
+        self._can_use_fused_gdn_mtp_decode(attn_metadata)
+        and attn_metadata.num_prefills == 0
+    ):
+        self._forward_core_decode_spec_fused_norm(
+            mixed_qkv=mixed_qkv,
+            b=b,
+            a=a,
+            output_gate=output_gate,
+            core_attn_out=core_attn_out,
+            attn_metadata=attn_metadata,
+        )
+        return
+
+    # Skip 60x/step redundant a.contiguous() / b.contiguous() copies when inner dim is contiguous
+    # (F2 conv1d+post_conv, fused_post_conv_prep, and WY-GDN all accept arbitrary stride(0)!).
+    no_ab_contig = os.environ.get("VLLM_METAX_GDN_NO_AB_CONTIG", "1") != "0"
+    b_arg = b if (no_ab_contig and b.ndim == 2 and b.stride(1) == 1) else b.contiguous()
+    a_arg = a if (no_ab_contig and a.ndim == 2 and a.stride(1) == 1) else a.contiguous()
+
+    self._forward_core(
+        mixed_qkv=mixed_qkv,
+        b=b_arg,
+        a=a_arg,
+        core_attn_out=core_attn_out,
+    )
+    num_actual_tokens = attn_metadata.num_actual_tokens
+    if num_actual_tokens <= 0:
+        return
+    x_act = core_attn_out[:num_actual_tokens]
+    z_act = output_gate[:num_actual_tokens]
+    rmsnorm_fn = (
+        _get_gdn_prefill_c550_fns()[0]
+        if os.environ.get("VLLM_METAX_GDN_STRIDED_RMSNORM_C550", "1") != "0"
+        else None
+    )
+    if rmsnorm_fn is not None and not torch.compiler.is_compiling():
+        norm = self.norm
+        norm_w = norm.weight
+        norm_act = norm.activation
+        if (
+            x_act.ndim == 3
+            and x_act.shape[1] == 32
+            and x_act.shape[2] == 128
+            and x_act.dtype == torch.bfloat16
+            and z_act.dtype == torch.bfloat16
+            and z_act.shape == x_act.shape
+            and x_act.is_contiguous()
+            and norm.bias is None
+            and norm.norm_before_gate
+            and (norm_act == "silu" or norm_act == "swish" or norm_act == "sigmoid")
+            and (norm_w.dtype == torch.bfloat16 or norm_w.dtype == torch.float32)
+            and norm_w.numel() == 128
+            and norm_w.is_contiguous()
+            and (norm.group_size is None or norm.group_size == 128)
+        ):
+            zs0, zs1, zs2 = z_act.stride()
+            if (
+                zs2 == 1
+                and zs1 == 128
+                and (zs0 & 7) == 0
+                and ((z_act.data_ptr() | x_act.data_ptr() | norm_w.data_ptr()) & 15)
+                == 0
+            ):
+                rmsnorm_fn(
+                    x_act,
+                    z_act,
+                    norm_w,
+                    x_act,
+                    float(norm.eps),
+                    norm_act == "sigmoid",
+                )
+                return
+
+    self._rms_norm_gated_cuda(x_act, z_act, x_act)
 
 
 @patch(
@@ -874,19 +1298,31 @@ def _gdn_forward_core_decode_spec_fused_norm_metax(
     conv_weights = self.conv1d.weight.view(
         self.conv1d.weight.size(0), self.conv1d.weight.size(2)
     )
-    max_qlen = _effective_spec_max_qlen(self, state_indices)
-    mixed_qkv = causal_conv1d_update(
-        mixed_qkv[:num_actual_tokens],
-        conv_state,
-        conv_weights,
-        self.conv1d.bias,
-        self.activation,
-        conv_state_indices=state_indices[:num_requests, 0],
-        num_accepted_tokens=num_accepted_tokens[:num_requests],
-        query_start_loc=cu_seqlens[: num_requests + 1],
-        max_query_len=max_qlen,
-        validate_data=False,
-    )
+    if gdn_deferred_conv_enabled() and conv_state.shape[2] == 3:
+        mixed_qkv = run_deferred_spec_conv1d(
+            mixed_qkv[:num_actual_tokens],
+            conv_state,
+            conv_weights,
+            self.conv1d.bias,
+            self.activation,
+            conv_state_indices=state_indices[:num_requests, 0],
+            query_start_loc=cu_seqlens[: num_requests + 1],
+            batch_indices=getattr(attn_metadata, "spec_batch_indices", None),
+        )
+    else:
+        max_qlen = _effective_spec_max_qlen(self, state_indices)
+        mixed_qkv = causal_conv1d_update(
+            mixed_qkv[:num_actual_tokens],
+            conv_state,
+            conv_weights,
+            self.conv1d.bias,
+            self.activation,
+            conv_state_indices=state_indices[:num_requests, 0],
+            num_accepted_tokens=num_accepted_tokens[:num_requests],
+            query_start_loc=cu_seqlens[: num_requests + 1],
+            max_query_len=max_qlen,
+            validate_data=False,
+        )
     self._forward_core_decode_spec_post_conv_fused_norm(
         mixed_qkv=mixed_qkv,
         b=b[:num_actual_tokens],
@@ -922,6 +1358,9 @@ def _gdn_forward_core_decode_spec_post_conv_fused_norm_metax(
     num_requests = attn_metadata.num_spec_decodes
     impl = _qwen_gdn_mod.fused_mtp_decode_impl()
     if impl is fused_gdn_decode_post_conv_mtp_metax:
+        _ep_tgt = getattr(self, "_w14_ep_i8_target", None)
+        if _ep_tgt is not None and core_attn_out.shape[0] != _ep_tgt[0].shape[0]:
+            _ep_tgt = None
         fused_gdn_decode_post_conv_mtp_metax(
             mixed_qkv=mixed_qkv,
             a=a,
@@ -943,6 +1382,7 @@ def _gdn_forward_core_decode_spec_post_conv_fused_norm_metax(
             seq_lens=getattr(attn_metadata, "spec_seq_lens", None),
             max_query_len=_effective_spec_max_qlen(self, state_indices),
             apply_epilogue=True,
+            epilogue_int8_out=_ep_tgt,
         )
     else:
         impl(
@@ -985,6 +1425,22 @@ def _gdn_forward_core_decode_non_spec_metax(
         )
     finally:
         _pop_decode_sr_ctx()
+    if gdn_deferred_conv_debug_enabled():
+        conv_state = (
+            self.kv_cache[0]
+            if is_conv_state_dim_first()
+            else self.kv_cache[0].transpose(-1, -2)
+        )
+        debug_on_non_spec_conv1d(
+            conv_state,
+            self.conv1d.weight.view(
+                self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+            ),
+            attn_metadata.non_spec_state_indices_tensor[
+                : attn_metadata.num_actual_tokens
+            ],
+            "packed_decode1",
+        )
     num_actual = attn_metadata.num_actual_tokens
     if num_actual < core_attn_out.shape[0]:
         core_attn_out[num_actual:].zero_()
@@ -1059,12 +1515,24 @@ def _gdn_forward_core_metax(
     b = b[:num_actual_tokens]
     a = a[:num_actual_tokens]
 
+    spec_is_prefix = bool(
+        spec_sequence_masks is not None
+        and getattr(attn_metadata, "_spec_is_prefix", False)
+    )
+    num_spec_toks = (
+        int(getattr(attn_metadata, "_num_spec_tokens", 0)) if spec_is_prefix else 0
+    )
     if spec_sequence_masks is not None:
         if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
             mixed_qkv_spec = mixed_qkv
             a_spec = a
             b_spec = b
             mixed_qkv_non_spec = None
+        elif spec_is_prefix:
+            mixed_qkv_spec = mixed_qkv[:num_spec_toks]
+            a_spec = a[:num_spec_toks]
+            b_spec = b[:num_spec_toks]
+            mixed_qkv_non_spec = mixed_qkv[num_spec_toks:]
         else:
             mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
             a_spec = a.index_select(0, spec_token_indx)
@@ -1077,36 +1545,119 @@ def _gdn_forward_core_metax(
     # 1.1 Spec-decode conv1d_update (uses _effective_spec_max_qlen for spec_blks=0 safety)
     if spec_sequence_masks is not None:
         assert spec_state_indices_tensor is not None
-        mixed_qkv_spec = causal_conv1d_update(
-            mixed_qkv_spec,
-            conv_state,
-            conv_weights,
-            self.conv1d.bias,
-            self.activation,
-            conv_state_indices=spec_state_indices_tensor[:, 0][
-                : attn_metadata.num_spec_decodes
-            ],
-            num_accepted_tokens=num_accepted_tokens,
-            query_start_loc=spec_query_start_loc,
-            max_query_len=_effective_spec_max_qlen(self, spec_state_indices_tensor),
-            validate_data=False,
-        )
+        if gdn_deferred_conv_enabled() and conv_state.shape[2] == 3:
+            mixed_qkv_spec = run_deferred_spec_conv1d(
+                mixed_qkv_spec,
+                conv_state,
+                conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                conv_state_indices=spec_state_indices_tensor[
+                    : attn_metadata.num_spec_decodes, 0
+                ],
+                query_start_loc=spec_query_start_loc[
+                    : attn_metadata.num_spec_decodes + 1
+                ],
+                batch_indices=getattr(attn_metadata, "spec_batch_indices", None),
+            )
+        else:
+            mixed_qkv_spec = causal_conv1d_update(
+                mixed_qkv_spec,
+                conv_state,
+                conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                conv_state_indices=spec_state_indices_tensor[:, 0][
+                    : attn_metadata.num_spec_decodes
+                ],
+                num_accepted_tokens=num_accepted_tokens,
+                query_start_loc=spec_query_start_loc,
+                max_query_len=_effective_spec_max_qlen(self, spec_state_indices_tensor),
+                validate_data=False,
+            )
 
-    # 1.2 Non-spec conv1d
+    split_non_spec = (
+        spec_sequence_masks is None
+        and attn_metadata.num_prefills > 0
+        and attn_metadata.num_decodes > 0
+    )
+
+    # 1.2 Non-spec conv1d (or fused 0-bit-diff conv1d + post_conv_prep F2!)
+    _fused_f2_result = None
+    _f2_plan_full = getattr(attn_metadata, "_gdn_f2_plan", None)
+    if (
+        attn_metadata.num_prefills > 0
+        and not split_non_spec
+        and _f2_plan_full is not None
+        and mixed_qkv_non_spec is not None
+        and mixed_qkv_non_spec.shape[0]
+        >= int(os.environ.get("VLLM_METAX_GDN_F2_MIN_LEN", "1"))
+        and mixed_qkv_non_spec.shape[0] == _f2_plan_full[4]
+        and non_spec_query_start_loc is not None
+        and non_spec_query_start_loc.numel() == _f2_plan_full[5] + 1
+        and mixed_qkv_non_spec.shape[1] == 8192
+        and mixed_qkv_non_spec.stride(1) == 1
+        and mixed_qkv_non_spec.dtype == conv_state.dtype
+        and self.conv1d.bias is None
+        and conv_weights.shape == (8192, 4)
+        and self.activation in ("silu", "swish")
+        and (self.num_k_heads // self.tp_size) == 16
+        and (self.num_v_heads // self.tp_size) == 32
+        and self.head_k_dim == 128
+        and self.head_v_dim == 128
+        and self.A_log.is_contiguous()
+        and self.dt_bias.is_contiguous()
+        and has_initial_state is not None
+        and non_spec_state_indices_tensor is not None
+        and non_spec_query_start_loc is not None
+    ):
+        fused_conv1d_post_conv_f2 = _get_gdn_f2_fn()
+
+        if spec_sequence_masks is not None:
+            if spec_is_prefix:
+                _a_f2 = a[num_spec_toks:]
+                _b_f2 = b[num_spec_toks:]
+            else:
+                _a_f2 = a.index_select(0, non_spec_token_indx)
+                _b_f2 = b.index_select(0, non_spec_token_indx)
+        else:
+            _a_f2 = a
+            _b_f2 = b
+        if _a_f2.stride(1) == 1 and _b_f2.stride(1) == 1:
+            _fused_f2_result = fused_conv1d_post_conv_f2(
+                mixed_qkv=mixed_qkv_non_spec,
+                weight=conv_weights,
+                conv_states=conv_state,
+                cache_indices=non_spec_state_indices_tensor,
+                has_initial_state=has_initial_state,
+                query_start_loc=non_spec_query_start_loc,
+                a=_a_f2,
+                b=_b_f2,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                f2_plan=_f2_plan_full[:4],
+                apply_l2norm=True,
+            )
+
     if attn_metadata.num_prefills > 0:
-        assert mixed_qkv_non_spec is not None
-        mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
-        mixed_qkv_non_spec = causal_conv1d_fn(
-            mixed_qkv_non_spec_T,
-            conv_weights,
-            self.conv1d.bias,
-            activation=self.activation,
-            conv_states=conv_state,
-            has_initial_state=has_initial_state,
-            cache_indices=non_spec_state_indices_tensor,
-            query_start_loc=non_spec_query_start_loc,
-            metadata=attn_metadata,
-        ).transpose(0, 1)
+        if _fused_f2_result is None:
+            assert mixed_qkv_non_spec is not None
+            mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
+            mixed_qkv_non_spec = causal_conv1d_fn(
+                mixed_qkv_non_spec_T,
+                conv_weights,
+                self.conv1d.bias,
+                activation=self.activation,
+                conv_states=conv_state,
+                has_initial_state=has_initial_state,
+                cache_indices=non_spec_state_indices_tensor,
+                query_start_loc=non_spec_query_start_loc,
+                metadata=attn_metadata,
+            ).transpose(0, 1)
+        if gdn_deferred_conv_debug_enabled():
+            debug_on_non_spec_conv1d(
+                conv_state, conv_weights, non_spec_state_indices_tensor, "prefill"
+            )
     elif attn_metadata.num_decodes > 0:
         assert mixed_qkv_non_spec is not None
         mixed_qkv_non_spec = causal_conv1d_update(
@@ -1118,19 +1669,22 @@ def _gdn_forward_core_metax(
             conv_state_indices=non_spec_state_indices_tensor[:num_actual_tokens],
             validate_data=True,
         )
+        if gdn_deferred_conv_debug_enabled():
+            debug_on_non_spec_conv1d(
+                conv_state,
+                conv_weights,
+                non_spec_state_indices_tensor[:num_actual_tokens],
+                "decode1",
+            )
     else:
         mixed_qkv_non_spec = None
 
-    split_non_spec = (
-        spec_sequence_masks is None
-        and attn_metadata.num_prefills > 0
-        and attn_metadata.num_decodes > 0
-    )
     num_decode_tokens = attn_metadata.num_decode_tokens
     layer_id = _get_layer_id(self)
 
     # 2.1 Spec-decode recurrent attention: route through WY-GDN verify so mixed
     # prefill+spec batches ALSO use deferred commit & remain 100% safe under spec_blks=0!
+    spec_wrote_inplace = False
     if spec_sequence_masks is not None:
         assert spec_state_indices_tensor is not None
         assert spec_query_start_loc is not None
@@ -1138,6 +1692,23 @@ def _gdn_forward_core_metax(
         assert mixed_qkv_spec is not None
         num_spec_reqs = attn_metadata.num_spec_decodes
         if wy_gdn_enabled():
+            _spec_inplace_ok = (
+                (attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0)
+                or spec_is_prefix
+            ) and core_attn_out[: mixed_qkv_spec.shape[0]].is_contiguous()
+            _spec_out_buf = (
+                core_attn_out[: mixed_qkv_spec.shape[0]]
+                if _spec_inplace_ok
+                else torch.empty(
+                    (
+                        mixed_qkv_spec.shape[0],
+                        self.num_v_heads // self.tp_size,
+                        self.head_v_dim,
+                    ),
+                    dtype=core_attn_out.dtype,
+                    device=core_attn_out.device,
+                )
+            )
             core_attn_out_spec = fused_gdn_decode_post_conv_mtp_metax(
                 mixed_qkv=mixed_qkv_spec,
                 a=a_spec,
@@ -1148,15 +1719,7 @@ def _gdn_forward_core_metax(
                 cu_seqlens=spec_query_start_loc[: num_spec_reqs + 1],
                 num_accepted_tokens=num_accepted_tokens[:num_spec_reqs],
                 state=ssm_state,
-                out=torch.empty(
-                    (
-                        mixed_qkv_spec.shape[0],
-                        self.num_v_heads // self.tp_size,
-                        self.head_v_dim,
-                    ),
-                    dtype=core_attn_out.dtype,
-                    device=core_attn_out.device,
-                ),
+                out=_spec_out_buf,
                 scale=self.head_k_dim**-0.5,
                 layer_id=layer_id,
                 batch_indices=getattr(attn_metadata, "spec_batch_indices", None),
@@ -1164,6 +1727,9 @@ def _gdn_forward_core_metax(
                 max_query_len=_effective_spec_max_qlen(self, spec_state_indices_tensor),
                 apply_epilogue=False,
             ).unsqueeze(0)
+            spec_wrote_inplace = _spec_inplace_ok and (
+                core_attn_out_spec.data_ptr() == _spec_out_buf.data_ptr()
+            )
         else:
             query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
             _set_decode_sr_ctx(getattr(attn_metadata, "spec_seq_lens", None), layer_id)
@@ -1222,42 +1788,56 @@ def _gdn_forward_core_metax(
         core_attn_out_decode = None
 
     # 2.3 Prefill chunk (fused direct-gather + direct-scatter + deterministic SR) or non-spec decode
+    prefill_wrote_inplace = False
     if attn_metadata.num_prefills > 0:
-        assert mixed_qkv_non_spec is not None
-        if spec_sequence_masks is not None:
-            a_non_spec = a.index_select(0, non_spec_token_indx)
-            b_non_spec = b.index_select(0, non_spec_token_indx)
+        if _fused_f2_result is not None:
+            (
+                query_non_spec,
+                key_non_spec,
+                value_non_spec,
+                g_non_spec,
+                beta_non_spec,
+            ) = _fused_f2_result
         else:
-            a_non_spec = a
-            b_non_spec = b
+            assert mixed_qkv_non_spec is not None
+            if spec_sequence_masks is not None:
+                if spec_is_prefix:
+                    a_non_spec = a[num_spec_toks:]
+                    b_non_spec = b[num_spec_toks:]
+                else:
+                    a_non_spec = a.index_select(0, non_spec_token_indx)
+                    b_non_spec = b.index_select(0, non_spec_token_indx)
+            else:
+                a_non_spec = a
+                b_non_spec = b
 
-        if split_non_spec:
-            conv_output_prefill = mixed_qkv_non_spec[num_decode_tokens:]
-            a_prefill = a_non_spec[num_decode_tokens:]
-            b_prefill = b_non_spec[num_decode_tokens:]
-        else:
-            conv_output_prefill = mixed_qkv_non_spec
-            a_prefill = a_non_spec
-            b_prefill = b_non_spec
+            if split_non_spec:
+                conv_output_prefill = mixed_qkv_non_spec[num_decode_tokens:]
+                a_prefill = a_non_spec[num_decode_tokens:]
+                b_prefill = b_non_spec[num_decode_tokens:]
+            else:
+                conv_output_prefill = mixed_qkv_non_spec
+                a_prefill = a_non_spec
+                b_prefill = b_non_spec
 
-        (
-            query_non_spec,
-            key_non_spec,
-            value_non_spec,
-            g_non_spec,
-            beta_non_spec,
-        ) = fused_post_conv_prep(
-            conv_output=conv_output_prefill,
-            a=a_prefill,
-            b=b_prefill,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            num_k_heads=self.num_k_heads // self.tp_size,
-            head_k_dim=self.head_k_dim,
-            head_v_dim=self.head_v_dim,
-            apply_l2norm=True,
-            output_g_exp=False,
-        )
+            (
+                query_non_spec,
+                key_non_spec,
+                value_non_spec,
+                g_non_spec,
+                beta_non_spec,
+            ) = fused_post_conv_prep(
+                conv_output=conv_output_prefill,
+                a=a_prefill,
+                b=b_prefill,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                num_k_heads=self.num_k_heads // self.tp_size,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                apply_l2norm=True,
+                output_g_exp=False,
+            )
         query_non_spec = query_non_spec.unsqueeze(0)
         key_non_spec = key_non_spec.unsqueeze(0)
         value_non_spec = value_non_spec.unsqueeze(0)
@@ -1274,7 +1854,106 @@ def _gdn_forward_core_metax(
             and os.getenv("MACA_VLLM_USE_EXTERNAL_FLA", "0") != "1"
             and self.gdn_prefill_backend == "triton"
         )
+        _prefill_out_buf = None
+        if not split_non_spec:
+            if spec_sequence_masks is None:
+                _cand = core_attn_out[:num_actual_tokens]
+            elif spec_is_prefix:
+                _cand = core_attn_out[num_spec_toks:num_actual_tokens]
+            else:
+                _cand = None
+            if (
+                _cand is not None
+                and _cand.is_contiguous()
+                and _cand.dtype == query_non_spec.dtype
+                and _cand.numel() == value_non_spec.numel()
+            ):
+                _prefill_out_buf = _cand.view(-1)
+
+        _used_chunk16_c550 = False
+        _pf_qsl = attn_metadata.prefill_query_start_loc
         if use_direct_scatter:
+            _sc16_mode = os.environ.get("VLLM_METAX_GDN_SINGLE_CHUNK16_C550", "1")
+            _is_mixed_batch = (
+                spec_sequence_masks is not None or attn_metadata.num_decodes > 0
+            )
+            _pf_toks = query_non_spec.shape[1]
+            if (
+                _sc16_mode != "0"
+                and (_sc16_mode == "2" or _is_mixed_batch)
+                and 1 <= _pf_toks <= 16
+                and not torch.compiler.is_compiling()
+            ):
+                _sc16_fn = _get_gdn_prefill_c550_fns()[1]
+                if (
+                    _sc16_fn is not None
+                    and query_non_spec.dtype == torch.bfloat16
+                    and key_non_spec.dtype == torch.bfloat16
+                    and value_non_spec.dtype == torch.bfloat16
+                    and g_non_spec.dtype == torch.float32
+                    and beta_non_spec.dtype == torch.float32
+                    and ssm_state.dtype == torch.float16
+                    and query_non_spec.shape[2] == 16
+                    and query_non_spec.shape[3] == 128
+                    and value_non_spec.shape[2] == 32
+                    and value_non_spec.shape[3] == 128
+                    and ssm_state.ndim == 4
+                    and ssm_state.shape[1] == 32
+                    and ssm_state.shape[2] == 128
+                    and ssm_state.shape[3] == 128
+                    and _pf_qsl is not None
+                    and _pf_qsl.dtype == torch.int32
+                    and prefill_state_indices.ndim == 1
+                    and prefill_state_indices.dtype == torch.int32
+                    and prefill_has_initial_state.ndim == 1
+                    and prefill_has_initial_state.dtype == torch.bool
+                    and query_non_spec.is_contiguous()
+                    and key_non_spec.is_contiguous()
+                    and value_non_spec.is_contiguous()
+                    and g_non_spec.is_contiguous()
+                    and beta_non_spec.is_contiguous()
+                    and _pf_qsl.is_contiguous()
+                ):
+                    ss0, ss1, ss2, ss3 = ssm_state.stride()
+                    if (
+                        ss3 == 1
+                        and ss2 == 128
+                        and ss1 == 16384
+                        and ((ss0 & 7) | (ssm_state.data_ptr() & 15)) == 0
+                    ):
+                        _out_16 = (
+                            _prefill_out_buf.view_as(value_non_spec)
+                            if _prefill_out_buf is not None
+                            else torch.empty_like(value_non_spec)
+                        )
+                        _use_sr = os.environ.get("VLLM_METAX_GDN_FP16_SR", "1") != "0"
+                        _pf_seq_lens = getattr(attn_metadata, "prefill_seq_lens", None)
+                        if (
+                            _pf_seq_lens is not None
+                            and _pf_seq_lens.dtype != torch.int32
+                        ):
+                            _pf_seq_lens = _pf_seq_lens.to(torch.int32)
+                        _sc16_fn(
+                            query_non_spec,
+                            key_non_spec,
+                            value_non_spec,
+                            g_non_spec,
+                            beta_non_spec,
+                            ssm_state,
+                            prefill_state_indices,
+                            prefill_has_initial_state,
+                            _pf_qsl,
+                            _pf_seq_lens,
+                            _out_16,
+                            float(self.head_k_dim**-0.5),
+                            int(layer_id),
+                            _use_sr,
+                        )
+                        core_attn_out_non_spec = _out_16
+                        last_recurrent_state = None
+                        _used_chunk16_c550 = True
+
+        if use_direct_scatter and not _used_chunk16_c550:
             # Zero extra gather/scatter buffers: chunk_delta_h reads & writes
             # ssm_state[prefill_state_indices] directly with deterministic SR!
             set_prefill_direct_state_ctx(
@@ -1285,29 +1964,77 @@ def _gdn_forward_core_metax(
                 layer_id=layer_id,
             )
             try:
-                core_attn_out_non_spec, last_recurrent_state = (
-                    self.chunk_gated_delta_rule(
-                        q=query_non_spec,
-                        k=key_non_spec,
-                        v=value_non_spec,
-                        g=g_non_spec,
-                        beta=beta_non_spec,
-                        initial_state=None,
-                        output_final_state=True,
-                        cu_seqlens=attn_metadata.prefill_query_start_loc,
-                        chunk_indices=attn_metadata.chunk_indices,
-                        chunk_offsets=attn_metadata.chunk_offsets,
-                        use_qk_l2norm_in_kernel=False,
-                        aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
+                _q_dev = query_non_spec.device
+                if (
+                    os.environ.get("VLLM_METAX_GDN_DIRECT_FLA_FWD", "1") != "0"
+                    and attn_metadata.aiter_prefill_metadata is None
+                    and not torch.is_grad_enabled()
+                    and not torch.compiler.is_compiling()
+                    and query_non_spec.shape[0] == 1
+                    and query_non_spec.dtype
+                    == key_non_spec.dtype
+                    == value_non_spec.dtype
+                    and query_non_spec.dtype != torch.float32
+                    and _q_dev.type == "cuda"
+                    and (
+                        _gdn_is_single_gpu()
+                        or (
+                            _q_dev.index is not None
+                            and _q_dev.index == torch.cuda.current_device()
+                        )
                     )
-                )
+                    and query_non_spec.is_contiguous()
+                    and key_non_spec.is_contiguous()
+                    and value_non_spec.is_contiguous()
+                    and g_non_spec.is_contiguous()
+                    and beta_non_spec.is_contiguous()
+                ):
+                    _, _o_fwd, _, last_recurrent_state, _, _, _ = (
+                        _fla_chunk_mod.chunk_gated_delta_rule_fwd(
+                            q=query_non_spec,
+                            k=key_non_spec,
+                            v=value_non_spec,
+                            g=g_non_spec,
+                            beta=beta_non_spec,
+                            scale=float(key_non_spec.shape[-1] ** -0.5),
+                            initial_state=None,
+                            output_final_state=True,
+                            cu_seqlens=_pf_qsl,
+                            chunk_indices=attn_metadata.chunk_indices,
+                            chunk_offsets=attn_metadata.chunk_offsets,
+                            core_attn_out=_prefill_out_buf,
+                        )
+                    )
+                    core_attn_out_non_spec = (
+                        _o_fwd
+                        if _o_fwd.dtype == query_non_spec.dtype
+                        else _o_fwd.to(query_non_spec.dtype)
+                    )
+                else:
+                    core_attn_out_non_spec, last_recurrent_state = (
+                        self.chunk_gated_delta_rule(
+                            q=query_non_spec,
+                            k=key_non_spec,
+                            v=value_non_spec,
+                            g=g_non_spec,
+                            beta=beta_non_spec,
+                            initial_state=None,
+                            output_final_state=True,
+                            cu_seqlens=_pf_qsl,
+                            chunk_indices=attn_metadata.chunk_indices,
+                            chunk_offsets=attn_metadata.chunk_offsets,
+                            use_qk_l2norm_in_kernel=False,
+                            core_attn_out=_prefill_out_buf,
+                            aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
+                        )
+                    )
             finally:
                 set_prefill_direct_state_ctx(None, None, None, None, 0)
             if last_recurrent_state is not None:
                 ssm_state[prefill_state_indices] = last_recurrent_state.to(
                     ssm_state.dtype
                 )
-        else:
+        elif not _used_chunk16_c550:
             initial_state = ssm_state[prefill_state_indices]
             initial_state[~prefill_has_initial_state, ...] = 0
             if initial_state.dtype == torch.float16:
@@ -1324,9 +2051,16 @@ def _gdn_forward_core_metax(
                 chunk_indices=attn_metadata.chunk_indices,
                 chunk_offsets=attn_metadata.chunk_offsets,
                 use_qk_l2norm_in_kernel=False,
+                core_attn_out=_prefill_out_buf,
                 aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
             )
             ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
+
+        if (
+            _prefill_out_buf is not None
+            and core_attn_out_non_spec.data_ptr() == _prefill_out_buf.data_ptr()
+        ):
+            prefill_wrote_inplace = True
 
         if split_non_spec:
             core_attn_out_non_spec = torch.cat(
@@ -1363,14 +2097,28 @@ def _gdn_forward_core_metax(
 
     # 3. Merge outputs & cleanly zero padded tail rows (Patch 14 torch.empty safety)
     if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
-        core_attn_out.index_copy_(0, spec_token_indx, core_attn_out_spec.squeeze(0))
-        core_attn_out.index_copy_(
-            0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
-        )
+        if not spec_wrote_inplace:
+            if spec_is_prefix:
+                core_attn_out[:num_spec_toks] = core_attn_out_spec.squeeze(0)
+            else:
+                core_attn_out.index_copy_(
+                    0, spec_token_indx, core_attn_out_spec.squeeze(0)
+                )
+        if not prefill_wrote_inplace:
+            if spec_is_prefix:
+                core_attn_out[num_spec_toks:num_actual_tokens] = (
+                    core_attn_out_non_spec.squeeze(0)
+                )
+            else:
+                core_attn_out.index_copy_(
+                    0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
+                )
     elif spec_sequence_masks is not None:
-        core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
+        if not spec_wrote_inplace:
+            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
     elif core_attn_out_non_spec is not None:
-        core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+        if not prefill_wrote_inplace:
+            core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
 
     if num_actual_tokens < core_attn_out.shape[0]:
         core_attn_out[num_actual_tokens:].zero_()
@@ -1411,6 +2159,16 @@ def _mamba_hybrid_init_kv_metax(
         getattr(self, "_mamba_ctx", None),
         static_forward_context=self.vllm_config.compilation_config.static_forward_context,
         max_num_reqs=self.max_num_reqs,
+        kv_cache_config=kv_cache_config,
+        block_tables=block_tables,
+    )
+    attach_mamba_ctx_to_deferred_conv(
+        getattr(self, "_mamba_ctx", None),
+        static_forward_context=self.vllm_config.compilation_config.static_forward_context,
+        max_num_reqs=self.max_num_reqs,
+        num_spec_tokens=self.vllm_config.num_speculative_tokens,
+        kv_cache_config=kv_cache_config,
+        block_tables=block_tables,
     )
 
 
@@ -1458,6 +2216,12 @@ def _mamba_hybrid_postprocess_metax(
         idx_mapping,
         num_computed_tokens_gpu=num_computed_tokens,
     )
+    commit_deferred_gdn_conv_states(
+        num_reqs,
+        self.num_accepted_tokens_gpu,
+        idx_mapping,
+        num_computed_tokens_gpu=num_computed_tokens,
+    )
 
     if (
         self._align_mode
@@ -1472,6 +2236,7 @@ def _mamba_hybrid_postprocess_metax(
             idx_mapping,
         )
     clear_wy_committed_req_mask()
+    clear_conv_committed_req_mask()
 
 
 # Patch precopy & postprocess align kernels for WY_SPEC_BLKS0 (num_speculative_blocks=0)
@@ -1594,12 +2359,14 @@ def _precopy_mamba_align_metax_kernel(
     state_dim_row_count_ptr,
     state_dim_row_stride_ptr,
     idx_mapping_ptr,
+    gdn_conv_mask_ptr,
     num_reqs,
     COPY_BLOCK_SIZE: tl.constexpr,
     CONV_STATE_DIM_FIRST: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr = True,
     TEMPORAL_TILES: tl.constexpr = 1,
     TEMPORAL_ZERO_BIAS: tl.constexpr = True,
+    HAS_GDN_CONV_MASK: tl.constexpr = False,
 ):
     batch_idx = tl.program_id(0)
     state_idx = tl.program_id(1)
@@ -1619,6 +2386,10 @@ def _precopy_mamba_align_metax_kernel(
         return
 
     token_bias = tl.load(token_bias_ptr + req_idx)
+    if HAS_GDN_CONV_MASK:
+        token_bias = tl.where(
+            tl.load(gdn_conv_mask_ptr + state_idx) != 0, 0, token_bias
+        )
     _copy_mamba_state_block_metax(
         state_idx,
         req_idx,
@@ -1661,6 +2432,7 @@ def _postprocess_mamba_align_metax_kernel(
     num_accepted_tokens_out_ptr,
     idx_mapping_ptr,
     wy_committed_req_mask_ptr,
+    gdn_conv_mask_ptr,
     num_reqs,
     block_size: tl.constexpr,
     COPY_BLOCK_SIZE: tl.constexpr,
@@ -1668,6 +2440,7 @@ def _postprocess_mamba_align_metax_kernel(
     TEMPORAL_TILES: tl.constexpr,
     TEMPORAL_ZERO_BIAS: tl.constexpr,
     HAS_WY_MASK: tl.constexpr,
+    HAS_GDN_CONV_MASK: tl.constexpr = False,
 ):
     batch_idx = tl.program_id(0)
     state_idx = tl.program_id(1)
@@ -1699,7 +2472,10 @@ def _postprocess_mamba_align_metax_kernel(
     # bt[dest_block_idx] under WY_SPEC_BLKS0, skip temporal copy for this request!
     if HAS_WY_MASK:
         conv_width = tl.load(state_conv_widths_ptr + state_idx)
-        if conv_width == 0:  # noqa: SIM102
+        skip_wy = conv_width == 0
+        if HAS_GDN_CONV_MASK:
+            skip_wy = skip_wy | (tl.load(gdn_conv_mask_ptr + state_idx) != 0)
+        if skip_wy:  # noqa: SIM102
             if tl.load(wy_committed_req_mask_ptr + req_idx) != 0:
                 return
 
@@ -1761,6 +2537,7 @@ def _run_fused_precopy_metax(
     if num_reqs == 0 or not self.is_initialized:
         return
     temporal_tiles = getattr(_worker_mamba_utils_mod, "_TEMPORAL_TILES", 1)
+    gdn_conv_mask = get_gdn_deferred_conv_mask(self)
     grid = (num_reqs, self.num_states, temporal_tiles)
     _precopy_mamba_align_metax_kernel[grid](
         state_idx_gpu,
@@ -1777,13 +2554,19 @@ def _run_fused_precopy_metax(
         self.state_dim_row_count,
         self.state_dim_row_stride,
         idx_mapping,
+        gdn_conv_mask,
         num_reqs,
         COPY_BLOCK_SIZE=1024,
         CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
         HAS_IDX_MAPPING=(idx_mapping is not None),
         TEMPORAL_TILES=temporal_tiles,
         TEMPORAL_ZERO_BIAS=True,
+        HAS_GDN_CONV_MASK=(gdn_conv_mask is not None),
     )
+    if gdn_deferred_conv_debug_enabled():
+        debug_on_precopy(
+            self, num_reqs, state_idx_gpu, src_col_gpu, token_bias_gpu, idx_mapping
+        )
 
 
 @patch(
@@ -1813,6 +2596,7 @@ def _run_fused_postprocess_align_metax(
     num_accepted_tokens_snapshot.copy_(num_accepted_tokens_gpu)
     temporal_tiles = getattr(_worker_mamba_utils_mod, "_TEMPORAL_TILES", 1)
     wy_mask = get_wy_committed_req_mask()
+    gdn_conv_mask = get_gdn_deferred_conv_mask(self)
     grid = (num_reqs, self.num_states, temporal_tiles)
     _postprocess_mamba_align_metax_kernel[grid](
         num_accepted_tokens_snapshot,
@@ -1831,6 +2615,7 @@ def _run_fused_postprocess_align_metax(
         num_accepted_tokens_gpu,
         idx_mapping,
         wy_mask,
+        gdn_conv_mask,
         num_reqs,
         block_size=self.block_size,
         COPY_BLOCK_SIZE=1024,
@@ -1838,4 +2623,5 @@ def _run_fused_postprocess_align_metax(
         TEMPORAL_TILES=temporal_tiles,
         TEMPORAL_ZERO_BIAS=True,
         HAS_WY_MASK=(wy_mask is not None),
+        HAS_GDN_CONV_MASK=(gdn_conv_mask is not None),
     )

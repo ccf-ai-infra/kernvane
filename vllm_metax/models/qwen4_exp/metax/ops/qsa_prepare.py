@@ -3,6 +3,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused QSA pre-indexer kernel for Qwen4Exp."""
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -10,6 +12,23 @@ from vllm_metax.models.qwen4_exp.metax.ops.qsa import (
     _fp32_to_e4m3_uint8,
     _quantize_nvfp4_row,
 )
+
+_QSA_PREPARE_C550_RESOLVED = False
+_QSA_PREPARE_C550_FN = None
+
+
+def _get_qsa_prepare_c550_fn():
+    global _QSA_PREPARE_C550_RESOLVED, _QSA_PREPARE_C550_FN
+    if not _QSA_PREPARE_C550_RESOLVED:
+        from vllm_metax.ops.c550_qwen4_ops import (
+            get_qsa_sparse_mma_c550_ops,
+        )
+
+        ext = get_qsa_sparse_mma_c550_ops()
+        if ext is not None:
+            _QSA_PREPARE_C550_FN = getattr(ext, "qsa_prepare_c550", None)
+        _QSA_PREPARE_C550_RESOLVED = True
+    return _QSA_PREPARE_C550_FN
 
 
 @triton.jit
@@ -640,11 +659,158 @@ def qsa_prepare(
     if main_is_nvfp4:
         assert main_head_dim % 16 == 0 and (head_dim // 4) % 16 == 0
 
+    num_k_work = k_work_metadata.shape[0]
+    qsa_prep_fn = (
+        _get_qsa_prepare_c550_fn()
+        if (
+            num_tokens > 128
+            and os.environ.get("VLLM_METAX_QSA_PREPARE_C550", "1") != "0"
+        )
+        else None
+    )
+    if (
+        qsa_prep_fn is not None
+        and main_is_nvfp4
+        and num_main_q_heads == 16
+        and num_main_kv_heads == 2
+        and main_head_dim == 256
+        and num_q_heads == 4
+        and head_dim == 128
+        and compress_ratio == 4
+        and not torch.compiler.is_compiling()
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and main_qkv.dtype == torch.bfloat16
+        and cos_sin_cache.dtype == torch.bfloat16
+        and q_norm_weight.dtype == torch.bfloat16
+        and k_norm_weight.dtype == torch.bfloat16
+        and main_q_norm_weight.dtype == torch.bfloat16
+        and main_k_norm_weight.dtype == torch.bfloat16
+        and state_cache.dtype == torch.bfloat16
+        and (
+            (q_out.dtype == torch.float16 and compressed_cache.dtype == torch.uint8)
+            or (
+                q_out.dtype == torch.bfloat16
+                and compressed_cache.dtype == torch.bfloat16
+                and not is_2d_positions
+                and (is_k_mrope == cache_has_rope_pos)
+            )
+        )
+        and (positions.dtype == torch.int64 or positions.dtype == torch.int32)
+        and (state_slots.dtype == torch.int64 or state_slots.dtype == torch.int32)
+        and (
+            logical_positions.dtype == torch.int64
+            or logical_positions.dtype == torch.int32
+        )
+        and (
+            compressed_slots.dtype == torch.int64
+            or compressed_slots.dtype == torch.int32
+        )
+        and (
+            main_slot_mapping.dtype == torch.int64
+            or main_slot_mapping.dtype == torch.int32
+        )
+        and state_block_table.dtype == torch.int32
+        and query_start_loc.dtype == torch.int32
+        and k_work_metadata.dtype == torch.int32
+        and k_work_metadata.is_contiguous()
+        and query_start_loc.is_contiguous()
+        and state_slots.is_contiguous()
+        and logical_positions.is_contiguous()
+        and compressed_slots.is_contiguous()
+        and main_slot_mapping.is_contiguous()
+        and q_norm_weight.is_contiguous()
+        and k_norm_weight.is_contiguous()
+        and main_q_norm_weight.is_contiguous()
+        and main_k_norm_weight.is_contiguous()
+    ):
+        qo_s = q_out.stride()
+        sc_s = state_cache.stride()
+        cc_s = compressed_cache.stride()
+        mk_s = main_kv_cache.stride()
+        if (
+            mk_s[-1] == 1
+            and state_block_table.stride(-1) == 1
+            and (
+                (
+                    (
+                        q.data_ptr()
+                        | q_out.data_ptr()
+                        | cos_sin_cache.data_ptr()
+                        | q_norm_weight.data_ptr()
+                    )
+                    & 15
+                )
+                | (
+                    (
+                        k.data_ptr()
+                        | main_qkv.data_ptr()
+                        | state_cache.data_ptr()
+                        | k_norm_weight.data_ptr()
+                        | main_q_norm_weight.data_ptr()
+                        | main_k_norm_weight.data_ptr()
+                        | q.stride(0)
+                        | qo_s[0]
+                        | qo_s[1]
+                    )
+                    & 7
+                )
+                | (
+                    (
+                        compressed_cache.data_ptr()
+                        | k.stride(0)
+                        | main_qkv.stride(0)
+                        | sc_s[0]
+                        | sc_s[1]
+                        | cc_s[0]
+                        | cc_s[1]
+                    )
+                    & 3
+                )
+                | ((main_kv_cache.data_ptr() | mk_s[0] | mk_s[1] | mk_s[2]) & 1)
+            )
+            == 0
+        ):
+            qsa_prep_fn(
+                q,
+                k,
+                positions,
+                cos_sin_cache,
+                q_norm_weight,
+                k_norm_weight,
+                float(eps),
+                q_out,
+                state_cache,
+                state_slots,
+                state_block_table,
+                query_start_loc,
+                logical_positions,
+                compressed_cache,
+                compressed_slots,
+                k_work_metadata,
+                main_qkv,
+                main_q_norm_weight,
+                main_k_norm_weight,
+                float(main_eps),
+                main_q_out,
+                main_gate_out,
+                main_kv_cache,
+                main_slot_mapping,
+                float(main_k_scale),
+                float(main_v_scale),
+                bool(is_2d_positions),
+                bool(is_k_mrope),
+                bool(cache_has_rope_pos),
+                int(section[1]),
+                int(section[2]),
+                bool(num_tokens >= 4096),
+            )
+            return main_q_out, main_gate_out
+
     if num_tokens <= 4096:
         TILE_T_Q, TILE_H_Q = 2, 2
     else:
         TILE_T_Q, TILE_H_Q = 2, 4
-    num_k_work = k_work_metadata.shape[0]
     num_q_work = triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
     num_main_work = num_tokens * (num_main_q_heads + num_main_kv_heads)
     _qsa_prepare_kernel[(num_k_work + num_q_work + num_main_work,)](

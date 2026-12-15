@@ -28,6 +28,20 @@ def _is_maca() -> bool:
 
 _QSA_MTP_EXTRA_SLOTS = 24
 _SPLITK_SCRATCH: dict[torch.device, torch.Tensor] = {}
+_QSA_MMA_W11_RESOLVED = False
+_QSA_MMA_W11_FN = None
+
+
+def _get_qsa_mma_w11_fn():
+    global _QSA_MMA_W11_RESOLVED, _QSA_MMA_W11_FN
+    if not _QSA_MMA_W11_RESOLVED:
+        from vllm_metax.ops.c550_qwen4_ops import get_qsa_decode_mma_c550_ops
+
+        mma_ext = get_qsa_decode_mma_c550_ops()
+        if mma_ext is not None:
+            _QSA_MMA_W11_FN = getattr(mma_ext, "qsa_decode_nvfp4_mma_w11", None)
+        _QSA_MMA_W11_RESOLVED = True
+    return _QSA_MMA_W11_FN
 
 
 def _env_int(name: str, default: int | None = None) -> int | None:
@@ -439,7 +453,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["num_rows", "num_requests"])
+@triton.jit(do_not_specialize=["num_rows", "num_requests", "token_to_req_ptr"])
 def _qsa_sparse_paged_gqa_d64_splitk_kernel(
     q_ptr,
     k_cache_ptr,
@@ -1063,45 +1077,98 @@ def _qsa_sparse_paged_gqa_mq_d64_splitk_kernel(
     USE_FP8_SCALED256: tl.constexpr = False,
     IS_NVFP4: tl.constexpr = False,
     USE_NVFP4_FAST3OP: tl.constexpr = True,
+    EARLY_EXIT_EMPTY: tl.constexpr = False,
 ) -> None:
     """Multi-query shared-KV 4x64 sub-tiled sparse paged GQA kernel on C500.
 
-    Packs Q_PACK consecutive queries from the same request (e.g. Q_PACK=4,
-    GROUP_SIZE=8 -> BLOCK_M=32) to load K/V once from the anchor-shared superset
-    indices of last_row and apply per-query causal length masking via vc_per_m.
-    Supports BF16 & FP8 KV and dynamic PAGE_SIZE / TOPK.
+    Packs Q_PACK consecutive queries from the same request (e.g. Q_PACK=4 ->
+    BLOCK_M=32, or Q_PACK=5 -> BLOCK_M=64 with m_valid masking) to load K/V
+    once from the anchor-shared superset indices of last_row and apply
+    per-query causal length masking via vc_per_m.
     """
     QTR: tl.constexpr = 64
-    BLOCK_M: tl.constexpr = Q_PACK * GROUP_SIZE
+    PACK_M: tl.constexpr = Q_PACK * GROUP_SIZE
+    BLOCK_M: tl.constexpr = triton.next_power_of_2(PACK_M)
+    HAS_M_PAD: tl.constexpr = BLOCK_M != PACK_M
     group_id = tl.program_id(0)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     row_base = group_id * Q_PACK
     last_row = row_base + Q_PACK - 1
 
+    m_offsets = tl.arange(0, BLOCK_M)
+    m_valid = m_offsets < PACK_M
+    q_local = (
+        tl.minimum(m_offsets // GROUP_SIZE, Q_PACK - 1)
+        if HAS_M_PAD
+        else (m_offsets // GROUP_SIZE)
+    )
+    h_local = m_offsets % GROUP_SIZE
+    q_rows = row_base + q_local
+    first_head = kv_head * GROUP_SIZE
+
+    if HAS_M_PAD:
+        vc_per_m = tl.where(
+            m_valid,
+            tl.maximum(
+                tl.load(
+                    indices_ptr + q_rows * stride_indices_row + TOPK,
+                    mask=m_valid,
+                    other=0,
+                ),
+                0,
+            ),
+            0,
+        )
+    else:
+        vc_per_m = tl.maximum(
+            tl.load(indices_ptr + q_rows * stride_indices_row + TOPK), 0
+        )
+    max_vc = tl.max(vc_per_m, axis=0)
+    tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(max_vc, TOPK), BLOCK_N))
+
+    if EARLY_EXIT_EMPTY and NUM_SPLITS > 1:
+        if split_id >= tile_end:
+            partial_rows = (split_id * num_rows + q_rows).to(tl.int64)
+            if HAS_M_PAD:
+                tl.store(
+                    partial_lse_ptr
+                    + partial_rows * NUM_QUERY_HEADS
+                    + first_head
+                    + h_local,
+                    tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32),
+                    mask=m_valid,
+                )
+            else:
+                tl.store(
+                    partial_lse_ptr
+                    + partial_rows * NUM_QUERY_HEADS
+                    + first_head
+                    + h_local,
+                    tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32),
+                )
+            return
+
     request = tl.load(token_to_req_ptr + row_base)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
-    m_offsets = tl.arange(0, BLOCK_M)
-    q_local = m_offsets // GROUP_SIZE
-    h_local = m_offsets % GROUP_SIZE
-    q_rows = row_base + q_local
-
-    vc_per_m = tl.maximum(tl.load(indices_ptr + q_rows * stride_indices_row + TOPK), 0)
-    max_vc = tl.max(vc_per_m, axis=0)
-
     d_off = tl.arange(0, QTR)
     col_offsets = tl.arange(0, BLOCK_N)
-    first_head = kv_head * GROUP_SIZE
     q_base = (
         q_ptr
         + q_rows[:, None] * stride_q_row
         + (first_head + h_local[:, None]) * stride_q_head
     )
-    q0 = tl.load(q_base + d_off[None, :])
-    q1 = tl.load(q_base + (64 + d_off[None, :]))
-    q2 = tl.load(q_base + (128 + d_off[None, :]))
-    q3 = tl.load(q_base + (192 + d_off[None, :]))
+    if HAS_M_PAD:
+        q0 = tl.load(q_base + d_off[None, :], mask=m_valid[:, None], other=0.0)
+        q1 = tl.load(q_base + (64 + d_off[None, :]), mask=m_valid[:, None], other=0.0)
+        q2 = tl.load(q_base + (128 + d_off[None, :]), mask=m_valid[:, None], other=0.0)
+        q3 = tl.load(q_base + (192 + d_off[None, :]), mask=m_valid[:, None], other=0.0)
+    else:
+        q0 = tl.load(q_base + d_off[None, :])
+        q1 = tl.load(q_base + (64 + d_off[None, :]))
+        q2 = tl.load(q_base + (128 + d_off[None, :]))
+        q3 = tl.load(q_base + (192 + d_off[None, :]))
     if (IS_FP8_UINT8 and USE_FP8_SCALED256) or IS_NVFP4:
         q0 = q0.to(tl.float16)
         q1 = q1.to(tl.float16)
@@ -1115,7 +1182,6 @@ def _qsa_sparse_paged_gqa_mq_d64_splitk_kernel(
     acc2 = tl.zeros((BLOCK_M, QTR), dtype=tl.float32)
     acc3 = tl.zeros((BLOCK_M, QTR), dtype=tl.float32)
     score_scale = softmax_scale * 1.4426950408889634
-    tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(max_vc, TOPK), BLOCK_N))
 
     k_head_base = k_cache_ptr + kv_head * stride_k_head
     v_head_base = v_cache_ptr + kv_head * stride_v_head
@@ -1510,7 +1576,7 @@ def _qsa_sparse_paged_gqa_mq_d64_splitk_kernel(
         normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
         max_value = next_max
 
-    has_values = normalizer > 0
+    has_values = (normalizer > 0) & m_valid if HAS_M_PAD else (normalizer > 0)
     inv_normalizer = output_scale / tl.maximum(normalizer, 1.0e-20)
     if NUM_SPLITS == 1:
         out_base = (
@@ -1526,23 +1592,63 @@ def _qsa_sparse_paged_gqa_mq_d64_splitk_kernel(
         no0 = tl.where(has_values[:, None], acc0 * inv_normalizer[:, None], 0.0).to(
             output_ptr.dtype.element_ty
         )
-        g0 = tl.load(g_base + d_off[None, :]).to(tl.float32)
-        tl.store(out_base + d_off[None, :], no0.to(tl.float32) * tl.sigmoid(g0))
         no1 = tl.where(has_values[:, None], acc1 * inv_normalizer[:, None], 0.0).to(
             output_ptr.dtype.element_ty
         )
-        g1 = tl.load(g_base + (64 + d_off[None, :])).to(tl.float32)
-        tl.store(out_base + (64 + d_off[None, :]), no1.to(tl.float32) * tl.sigmoid(g1))
         no2 = tl.where(has_values[:, None], acc2 * inv_normalizer[:, None], 0.0).to(
             output_ptr.dtype.element_ty
         )
-        g2 = tl.load(g_base + (128 + d_off[None, :])).to(tl.float32)
-        tl.store(out_base + (128 + d_off[None, :]), no2.to(tl.float32) * tl.sigmoid(g2))
         no3 = tl.where(has_values[:, None], acc3 * inv_normalizer[:, None], 0.0).to(
             output_ptr.dtype.element_ty
         )
-        g3 = tl.load(g_base + (192 + d_off[None, :])).to(tl.float32)
-        tl.store(out_base + (192 + d_off[None, :]), no3.to(tl.float32) * tl.sigmoid(g3))
+        if HAS_M_PAD:
+            g0 = tl.load(g_base + d_off[None, :], mask=m_valid[:, None], other=0.0).to(
+                tl.float32
+            )
+            tl.store(
+                out_base + d_off[None, :],
+                no0.to(tl.float32) * tl.sigmoid(g0),
+                mask=m_valid[:, None],
+            )
+            g1 = tl.load(
+                g_base + (64 + d_off[None, :]), mask=m_valid[:, None], other=0.0
+            ).to(tl.float32)
+            tl.store(
+                out_base + (64 + d_off[None, :]),
+                no1.to(tl.float32) * tl.sigmoid(g1),
+                mask=m_valid[:, None],
+            )
+            g2 = tl.load(
+                g_base + (128 + d_off[None, :]), mask=m_valid[:, None], other=0.0
+            ).to(tl.float32)
+            tl.store(
+                out_base + (128 + d_off[None, :]),
+                no2.to(tl.float32) * tl.sigmoid(g2),
+                mask=m_valid[:, None],
+            )
+            g3 = tl.load(
+                g_base + (192 + d_off[None, :]), mask=m_valid[:, None], other=0.0
+            ).to(tl.float32)
+            tl.store(
+                out_base + (192 + d_off[None, :]),
+                no3.to(tl.float32) * tl.sigmoid(g3),
+                mask=m_valid[:, None],
+            )
+        else:
+            g0 = tl.load(g_base + d_off[None, :]).to(tl.float32)
+            tl.store(out_base + d_off[None, :], no0.to(tl.float32) * tl.sigmoid(g0))
+            g1 = tl.load(g_base + (64 + d_off[None, :])).to(tl.float32)
+            tl.store(
+                out_base + (64 + d_off[None, :]), no1.to(tl.float32) * tl.sigmoid(g1)
+            )
+            g2 = tl.load(g_base + (128 + d_off[None, :])).to(tl.float32)
+            tl.store(
+                out_base + (128 + d_off[None, :]), no2.to(tl.float32) * tl.sigmoid(g2)
+            )
+            g3 = tl.load(g_base + (192 + d_off[None, :])).to(tl.float32)
+            tl.store(
+                out_base + (192 + d_off[None, :]), no3.to(tl.float32) * tl.sigmoid(g3)
+            )
     else:
         partial_lse = tl.where(
             has_values,
@@ -1555,26 +1661,53 @@ def _qsa_sparse_paged_gqa_mq_d64_splitk_kernel(
             + (partial_rows[:, None] * NUM_QUERY_HEADS + first_head + h_local[:, None])
             * HEAD_DIM
         )
-        tl.store(
-            p_base + d_off[None, :],
-            tl.where(has_values[:, None], acc0 * inv_normalizer[:, None], 0.0),
-        )
-        tl.store(
-            p_base + (64 + d_off[None, :]),
-            tl.where(has_values[:, None], acc1 * inv_normalizer[:, None], 0.0),
-        )
-        tl.store(
-            p_base + (128 + d_off[None, :]),
-            tl.where(has_values[:, None], acc2 * inv_normalizer[:, None], 0.0),
-        )
-        tl.store(
-            p_base + (192 + d_off[None, :]),
-            tl.where(has_values[:, None], acc3 * inv_normalizer[:, None], 0.0),
-        )
-        tl.store(
-            partial_lse_ptr + partial_rows * NUM_QUERY_HEADS + first_head + h_local,
-            partial_lse,
-        )
+        if HAS_M_PAD:
+            tl.store(
+                p_base + d_off[None, :],
+                tl.where(has_values[:, None], acc0 * inv_normalizer[:, None], 0.0),
+                mask=m_valid[:, None],
+            )
+            tl.store(
+                p_base + (64 + d_off[None, :]),
+                tl.where(has_values[:, None], acc1 * inv_normalizer[:, None], 0.0),
+                mask=m_valid[:, None],
+            )
+            tl.store(
+                p_base + (128 + d_off[None, :]),
+                tl.where(has_values[:, None], acc2 * inv_normalizer[:, None], 0.0),
+                mask=m_valid[:, None],
+            )
+            tl.store(
+                p_base + (192 + d_off[None, :]),
+                tl.where(has_values[:, None], acc3 * inv_normalizer[:, None], 0.0),
+                mask=m_valid[:, None],
+            )
+            tl.store(
+                partial_lse_ptr + partial_rows * NUM_QUERY_HEADS + first_head + h_local,
+                partial_lse,
+                mask=m_valid,
+            )
+        else:
+            tl.store(
+                p_base + d_off[None, :],
+                tl.where(has_values[:, None], acc0 * inv_normalizer[:, None], 0.0),
+            )
+            tl.store(
+                p_base + (64 + d_off[None, :]),
+                tl.where(has_values[:, None], acc1 * inv_normalizer[:, None], 0.0),
+            )
+            tl.store(
+                p_base + (128 + d_off[None, :]),
+                tl.where(has_values[:, None], acc2 * inv_normalizer[:, None], 0.0),
+            )
+            tl.store(
+                p_base + (192 + d_off[None, :]),
+                tl.where(has_values[:, None], acc3 * inv_normalizer[:, None], 0.0),
+            )
+            tl.store(
+                partial_lse_ptr + partial_rows * NUM_QUERY_HEADS + first_head + h_local,
+                partial_lse,
+            )
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_requests"])
@@ -1869,11 +2002,12 @@ def _qsa_merge_splitk_kernel(
     weights = tl.math.exp2(shifted)
     denominator = tl.sum(weights, axis=0)
     split_rows = split_offsets.to(tl.int64) * num_rows + row
+    active_split = split_mask & has_values & (lse > -float("inf"))
     partial_output = tl.load(
         partial_output_ptr
         + (split_rows[:, None] * NUM_QUERY_HEADS + head) * HEAD_DIM
         + dim_offsets[None, :],
-        mask=split_mask[:, None],
+        mask=active_split[:, None],
         other=0.0,
     )
     merged = tl.sum(partial_output * weights[:, None], axis=0)
@@ -2401,11 +2535,19 @@ def _select_mq_config(
     assert block_n is not None
     num_tiles = max(1, triton.cdiv(num_columns, block_n))
     base_groups = (num_rows // q_pack) * num_kv_heads
-    if q_pack == 4:
+    if q_pack >= 5:
+        default_warps = 4
+        if base_groups <= 4:
+            target_splits = 32
+        elif base_groups <= 32:
+            target_splits = 16
+        else:
+            target_splits = 8
+    elif q_pack == 4:
         default_warps = 2
         if base_groups <= 4:
             target_splits = 64
-        elif base_groups <= 8:
+        elif base_groups <= 32:
             target_splits = 32
         elif base_groups <= 48:
             target_splits = 16
@@ -2585,10 +2727,114 @@ def qsa_sparse_paged_attention(
         and shared_decode_query_len >= 2
         and q.shape[0] % shared_decode_query_len == 0
     ):
-        for cand in (4, 2):
+        for cand in (8, 7, 6, 5, 4, 2):
+            if cand in (5, 6, 7, 8) and not is_nvfp4:
+                continue
             if cand <= req_mq_pack and shared_decode_query_len % cand == 0:
                 q_pack = cand
                 break
+
+    use_nvfp4_fast3op = is_nvfp4 and _use_nvfp4_fast3op()
+    # Wave 11/13: Native MetaX C550 MMA NVFP4 QSA Decode (V2/V3/V4_W4P256, cos=1.000000;
+    # Q7 k=6 V4=91.0us 4.58x, Q8 k=7 V4=95.0us 4.52x, Q6..Q4 V2/V3/V4). Keep Triton for c<4.
+    eff_mma_qpack = 0
+    if (
+        not use_prefill_config
+        and use_nvfp4_fast3op
+        and head_dim == 256
+        and group_size == 8
+    ):
+        if q_pack in (4, 5, 6, 7, 8):
+            eff_mma_qpack = q_pack
+        elif (
+            q_pack == 0
+            and shared_decode_query_len <= 1
+            and 4 <= q.shape[0] <= 32
+            and os.environ.get("VLLM_METAX_QSA_DECODE_MMA_Q1", "1") != "0"
+        ):
+            eff_mma_qpack = 1
+
+    if eff_mma_qpack > 0:
+        num_groups = q.shape[0] // eff_mma_qpack
+        mma_fn = _get_qsa_mma_w11_fn() if num_groups >= 4 else None
+        if mma_fn is not None:
+            qs = q.stride()
+            os_ = out.stride()
+            gs = output_gate_view.stride()
+            ks = k_cache.stride()
+            vs = v_cache.stride()
+            if (
+                ((qs[0] | qs[1] | os_[0] | os_[1] | gs[0] | gs[1]) & 3)
+                | ((ks[0] | ks[1] | ks[2] | vs[0] | vs[1] | vs[2]) & 15)
+            ) == 0:
+                mma_num_tiles = max(1, (selection_width + 31) // 32)
+                mma_mode_override = _env_int("VLLM_METAX_QSA_DECODE_MMA_MODE")
+                if mma_mode_override is not None:
+                    mma_mode = mma_mode_override
+                elif eff_mma_qpack in (7, 8) or (
+                    eff_mma_qpack in (4, 5, 6) and num_groups <= 16
+                ):
+                    mma_mode = (
+                        3  # V4_W4P256_lb4 (Q4..Q8 @c<=16: -30..-93us/it vs V2/V3!)
+                    )
+                else:
+                    mma_mode = 0  # V2_Q64 (Q1 MTP 72.4us, c=32 Q4 215.8us)
+
+                mma_splits_override = _env_int("VLLM_METAX_QSA_DECODE_MMA_SPLITS")
+                if mma_splits_override is not None:
+                    mma_splits = mma_splits_override
+                elif eff_mma_qpack == 1:
+                    mma_splits = 26 if num_groups <= 16 else 8
+                else:
+                    # Wave 16 L1 (C550 104 CUs): g<=8 uses sp=13 (208 CTAs=2w);
+                    # g=9..16 (k=9 2xQ5, k=11 2xQ6, k=15 2xQ8) uses sp=6 (192 CTAs=2w:
+                    # -145..-172us/it @512, -86..-110us/it @4K vs sp=13!).
+                    mma_splits = (
+                        13 if num_groups <= 8 else (6 if num_groups <= 16 else 4)
+                    )
+                mma_splits = max(1, min(mma_splits, mma_num_tiles, 64))
+
+                if mma_splits == 1:
+                    mma_po = out
+                    mma_pl = out
+                else:
+                    po_shape = (mma_splits, *q.shape)
+                    pl_shape = (mma_splits, q.shape[0], q.shape[1])
+                    if (
+                        not _use_splitk_scratch()
+                        or torch.cuda.is_current_stream_capturing()
+                        or torch.compiler.is_compiling()
+                    ):
+                        mma_po = torch.empty(
+                            po_shape, dtype=torch.float32, device=q.device
+                        )
+                        mma_pl = torch.empty(
+                            pl_shape, dtype=torch.float32, device=q.device
+                        )
+                    else:
+                        po_numel = mma_splits * q.numel()
+                        pl_numel = mma_splits * q.shape[0] * q.shape[1]
+                        mma_po, mma_pl = _get_splitk_scratch(
+                            q.device, po_shape, pl_shape, po_numel, pl_numel
+                        )
+                mma_fn(
+                    q,
+                    k_cache,
+                    v_cache,
+                    logical_indices,
+                    block_table,
+                    token_to_req,
+                    mma_po,
+                    mma_pl,
+                    out,
+                    output_gate_view,
+                    softmax_scale * 256.0,
+                    output_scale * 256.0,
+                    eff_mma_qpack,
+                    mma_splits,
+                    mma_mode,
+                )
+                return out
 
     if q_pack > 0:
         block_n, partial_warps, num_tiles, num_splits, num_stages = _select_mq_config(
@@ -2635,7 +2881,6 @@ def qsa_sparse_paged_attention(
                 q.device, po_shape, pl_shape, po_numel, pl_numel
             )
 
-    use_nvfp4_fast3op = is_nvfp4 and _use_nvfp4_fast3op()
     if q_pack > 0:
         use_fp8_s256 = is_fp8_uint8 and _use_fp8_scaled256()
         use_s256 = use_fp8_s256 or use_nvfp4_fast3op
@@ -2687,6 +2932,7 @@ def qsa_sparse_paged_attention(
             USE_FP8_SCALED256=use_fp8_s256,
             IS_NVFP4=is_nvfp4,
             USE_NVFP4_FAST3OP=use_nvfp4_fast3op,
+            EARLY_EXIT_EMPTY=(q_pack >= 5),
             num_warps=partial_warps,
             num_stages=num_stages,
         )
@@ -2824,6 +3070,10 @@ def warmup_qsa_sparse_paged_attention(
     block_m = max(16, triton.next_power_of_2(group_size))
     use_d64_path = _use_qsa_d64(head_dim) or is_nvfp4
     use_nvfp4_fast3op = is_nvfp4 and _use_nvfp4_fast3op()
+    if _is_maca() and use_nvfp4_fast3op and head_dim == 256 and group_size == 8:
+        from vllm_metax.ops.c550_qwen4_ops import get_qsa_decode_mma_c550_ops
+
+        get_qsa_decode_mma_c550_ops()
 
     # Every config the dispatch can pick for this group size.
     profiles = {
@@ -2987,10 +3237,10 @@ def warmup_qsa_sparse_paged_attention(
 
     req_mq_pack = metax_envs.VLLM_METAX_QSA_MQ_PACK or 0
     if use_d64_path and group_size == 8 and req_mq_pack >= 2:
-        mq_packs = [c for c in (4, 2) if c <= req_mq_pack]
+        mq_packs = [c for c in (6, 5, 4, 2) if c <= max(req_mq_pack, 6)]
         mq_profiles: set[tuple[int, int, int, int, int, int]] = set()
         for qp in mq_packs:
-            for sample_rows in (qp, qp * 2, qp * 4, qp * 8, qp * 32, qp * 64):
+            for sample_rows in (qp, qp * 2, qp * 4, qp * 8, qp * 24, qp * 32, qp * 64):
                 mq_profiles.add(
                     (
                         qp,
@@ -3059,9 +3309,10 @@ def warmup_qsa_sparse_paged_attention(
                 USE_FP8_SCALED256=use_fp8_s256,
                 IS_NVFP4=is_nvfp4,
                 USE_NVFP4_FAST3OP=use_nvfp4_fast3op,
+                EARLY_EXIT_EMPTY=(qp >= 5),
                 num_warps=warps,
                 num_stages=num_stages,
-                grid=(num_rows // qp, num_kv_heads, num_splits),
+                grid=(max(1, num_rows // qp), num_kv_heads, num_splits),
             )
             if num_splits > 1 and num_splits not in warmed_merge_splits:
                 _qsa_merge_splitk_kernel.warmup(
@@ -3357,3 +3608,161 @@ __all__ = [
     "qsa_store_nvfp4_kv_cache",
     "warmup_qsa_sparse_paged_attention",
 ]
+
+
+@triton.jit
+def _qsa_index_qk_splitk_gemm_kernel(
+    a_ptr,
+    b_ptr,
+    p_ptr,
+    M,
+    N,
+    K,
+    stride_a_m,
+    stride_b_n,
+    stride_p_s,
+    stride_p_m,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_s = tl.program_id(2)
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    k_per_split = K // SPLIT_K
+    k_start = pid_s * k_per_split
+    k_end = k_start + k_per_split
+    offs_k = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BK):
+        a = tl.load(
+            a_ptr + offs_m[:, None] * stride_a_m + (k0 + offs_k[None, :]),
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        b = tl.load(
+            b_ptr + offs_n[:, None] * stride_b_n + (k0 + offs_k[None, :]),
+            mask=mask_n[:, None],
+            other=0.0,
+        )
+        acc = tl.dot(a, tl.trans(b), acc=acc, out_dtype=tl.float32)
+    tl.store(
+        p_ptr + pid_s * stride_p_s + offs_m[:, None] * stride_p_m + offs_n[None, :],
+        acc,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+@triton.jit
+def _qsa_index_qk_splitk_reduce_kernel(
+    p_ptr,
+    out_ptr,
+    M,
+    N,
+    stride_p_s,
+    stride_p_m,
+    stride_o_m,
+    SK: tl.constexpr,
+    BN: tl.constexpr,
+):
+    m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_n = offs_n < N
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for s in tl.static_range(0, SK):
+        acc += tl.load(
+            p_ptr + s * stride_p_s + m * stride_p_m + offs_n,
+            mask=mask_n,
+            other=0.0,
+        )
+    tl.store(
+        out_ptr + m * stride_o_m + offs_n,
+        acc.to(tl.bfloat16),
+        mask=mask_n,
+    )
+
+
+def _qsa_index_qk_proj_decode_splitk_impl(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    from vllm_metax.ops.c550_qwen4_ops import is_w9_full_decode_ctx
+
+    m = x.shape[0]
+    n, k = weight.shape
+    is_full_decode = is_w9_full_decode_ctx()
+    if (
+        is_full_decode
+        and os.environ.get("VLLM_METAX_QSA_INDEX_QK_SPLITK", "1") != "0"
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and 0 < m <= 64
+        and k == 2048
+        and n == 640
+        and x.stride(-1) == 1
+        and weight.stride(-1) == 1
+    ):
+        bm = 16 if m <= 16 else (32 if m <= 32 else 64)
+        bn, bk, sk = 64, 128, 8
+        part = torch.empty((sk, m, n), dtype=torch.float32, device=x.device)
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+        _qsa_index_qk_splitk_gemm_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn), sk)](
+            x,
+            weight,
+            part,
+            m,
+            n,
+            k,
+            x.stride(0),
+            weight.stride(0),
+            part.stride(0),
+            part.stride(1),
+            BM=bm,
+            BN=bn,
+            BK=bk,
+            SPLIT_K=sk,
+            num_warps=4,
+            num_stages=1,
+        )
+        _qsa_index_qk_splitk_reduce_kernel[(m, triton.cdiv(n, 128))](
+            part,
+            out,
+            m,
+            n,
+            part.stride(0),
+            part.stride(1),
+            out.stride(0),
+            SK=sk,
+            BN=128,
+            num_warps=2,
+            num_stages=1,
+        )
+        return out
+    return torch.nn.functional.linear(x, weight)
+
+
+def _qsa_index_qk_proj_decode_splitk_fake(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+from vllm.utils.torch_utils import direct_register_custom_op as _qsa_direct_reg
+
+_qsa_direct_reg(
+    op_name="mx_qwen4_qsa_index_qk_splitk",
+    op_func=_qsa_index_qk_proj_decode_splitk_impl,
+    fake_impl=_qsa_index_qk_proj_decode_splitk_fake,
+)
+
+
+def qsa_index_qk_proj_decode_splitk(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    return torch.ops.vllm.mx_qwen4_qsa_index_qk_splitk(x, weight)

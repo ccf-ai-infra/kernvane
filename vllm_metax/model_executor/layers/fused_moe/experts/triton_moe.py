@@ -704,6 +704,39 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                         float(clamp_lim) if clamp_lim is not None else 0.0,
                     )
 
+            if (
+                fused_int8_act is None
+                and activation == MoEActivation.SILU
+                and self.activation_config.clamp_limit is None
+                and self.quant_config.use_int8_w8a8
+                and self.quant_dtype in (torch.int8, "int8")
+                and self.block_shape is None
+                and self.per_act_token_quant
+                and not self.quantization_emulation
+                and a2_scale is None
+                and lora_context is None
+                and N == 1024
+                and intermediate_cache1.dtype == torch.bfloat16
+                and intermediate_cache1.is_cuda
+                and intermediate_cache1.is_contiguous()
+                and intermediate_cache1.numel() <= 1024 * 1024
+            ):
+                from vllm_metax.ops.c550_qwen4_ops import (
+                    get_qwen4_c550_ops,
+                )
+
+                _ext = get_qwen4_c550_ops()
+                if _ext is not None:
+                    _ic1 = intermediate_cache1.view(-1, 1024)
+                    _q2 = torch.empty(
+                        (_ic1.shape[0], 512), dtype=torch.int8, device=_ic1.device
+                    )
+                    _s2 = torch.empty(
+                        (_ic1.shape[0], 1), dtype=torch.float32, device=_ic1.device
+                    )
+                    _ext.silu_mul_bf16_int8_quant_512(_ic1, _q2, _s2)
+                    fused_int8_act = (_q2, _s2)
+
             if fused_int8_act is not None:
                 qintermediate_cache2, a2q_scale = fused_int8_act
             else:
