@@ -396,3 +396,26 @@ def test_gpu_c550_long_indexer_safety_and_parity(
         assert torch.equal(
             torch.sort(out_ref[r].cpu())[0], torch.sort(out_new[r].cpu())[0]
         ), f"End-to-end qsa_select_paged_prefill mismatch row={r}"
+
+
+@pytest.mark.parametrize("value", [None, "0", "false", "1"])
+def test_gdn_packing_requires_its_own_opt_in(monkeypatch, value):
+    from vllm_metax.patch.enhancement.performance import gdn_fp16_sr_patch as gdn
+
+    name = "VLLM_METAX_GDN_FUSE_QKVZ_BA"
+    monkeypatch.setenv("VLLM_METAX_QSA_FUSE_QKV_INDEX", "1")
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+
+    # An enabled pack must defer during graph capture, not cache a rejection.
+    # A disabled pack must never even query the stream or touch the weights.
+    def capturing():
+        assert value == "1"
+        return True
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
+    layer = torch.nn.Module()
+    assert not gdn._ensure_fused_gdn_qkvz_ba(layer)
+    assert getattr(layer, "_w9_qkvz_ba_state", 0) == (0 if value == "1" else -1)

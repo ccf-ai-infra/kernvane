@@ -938,7 +938,7 @@ def _ensure_fused_gdn_qkvz_ba(layer: Any) -> bool:
     state = getattr(layer, "_w9_qkvz_ba_state", 0)
     if state != 0:
         return state > 0
-    if os.environ.get("VLLM_METAX_GDN_FUSE_QKVZ_BA", "1") == "0":
+    if os.getenv("VLLM_METAX_GDN_FUSE_QKVZ_BA", "0") != "1":
         layer._w9_qkvz_ba_state = -1
         return False
     if torch.cuda.is_current_stream_capturing():
