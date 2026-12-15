@@ -479,6 +479,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 assert input_ids is not None
                 inputs_embeds = self.embed_input_ids(input_ids)
             num_tokens = hidden_states.shape[0]
+            from vllm_metax.ops.c550_qwen4_ops import is_c550_qwen4_ops_enabled
+
             use_c550_norm = (
                 num_tokens > 0
                 and inputs_embeds.is_cuda
@@ -487,7 +489,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 and hidden_states.dtype == torch.bfloat16
                 and hidden_size == 2048
                 and hc_count == 4
-                and os.environ.get("VLLM_METAX_QWEN4_C550_OPS", "1") != "0"
+                and is_c550_qwen4_ops_enabled()
             )
             if use_c550_norm and not self._fc_w8a8_checked:
                 self._fc_w8a8_checked = True

@@ -53,6 +53,8 @@ def test_pr4_optin_flags_registered_and_default_false(monkeypatch, flag):
         ("VLLM_METAX_GDN_MERGE16_C550", True),
         ("VLLM_METAX_HC_COMBINE_NORM_QUANT_V2", True),
         ("VLLM_METAX_HC_COMBINE_NORM_QUANT_V2_NT", 512),
+        ("VLLM_METAX_QSA_INDEX_QK_SPLITK", True),
+        ("VLLM_METAX_QWEN4_C550_OPS", True),
     ],
 )
 def test_pr4_tuning_and_toggle_envs_registered_with_defaults(

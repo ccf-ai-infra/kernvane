@@ -282,6 +282,31 @@ def test_gdn_f2_pinned_ring_event_sync_and_wraparound(
     gpf._record_f2_pinned_slot_event(2, cuda_dev)
     assert len(recorded) == 1
 
+    # 4. Capture contract: _get_pinned_i32 bypasses ring reuse & event sync during capture.
+    cap_sync_calls: list[int] = []
+
+    class _NoSyncEvent:
+        def query(self) -> bool:
+            cap_sync_calls.append(1)
+            return False
+
+        def synchronize(self) -> None:
+            cap_sync_calls.append(2)
+
+    monkeypatch.setattr(gpf, "_F2_PINNED_IDX", 0)
+    monkeypatch.setattr(
+        gpf,
+        "_F2_PINNED_EVENTS",
+        [_NoSyncEvent() for _ in range(gpf._F2_PINNED_SLOTS)],
+    )
+    cap_buf, cap_slot = gpf._get_pinned_i32(16, cuda_dev)
+    assert cap_slot == -1
+    assert cap_buf.numel() == 16
+    assert cap_sync_calls == []
+    assert gpf._F2_PINNED_IDX == 0
+    gpf._record_f2_pinned_slot_event(cap_slot, cuda_dev)
+    assert len(recorded) == 1
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 def test_gpu_c550_qwen4_core_kernels_parity_and_bounds() -> None:

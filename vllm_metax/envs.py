@@ -80,6 +80,8 @@ if TYPE_CHECKING:
     VLLM_METAX_GDN_MERGE16_C550: bool = True
     VLLM_METAX_HC_COMBINE_NORM_QUANT_V2: bool = True
     VLLM_METAX_HC_COMBINE_NORM_QUANT_V2_NT: int = 512
+    VLLM_METAX_QSA_INDEX_QK_SPLITK: bool = True
+    VLLM_METAX_QWEN4_C550_OPS: bool = True
     VLLM_METAX_GDN_FUSE_QKVZ_BA: bool = False
     VLLM_METAX_QSA_FUSE_QKV_INDEX: bool = False
     VLLM_METAX_MOE_FUSE_SHARED_GATE: bool = False
@@ -381,6 +383,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Maximum token threshold for v2 fused HyperConnection combine+norm+quant.
     "VLLM_METAX_HC_COMBINE_NORM_QUANT_V2_NT": lambda: int(
         os.getenv("VLLM_METAX_HC_COMBINE_NORM_QUANT_V2_NT", "512")
+    ),
+    # Enable split-K QSA indexer QK scoring path for long decode contexts.
+    "VLLM_METAX_QSA_INDEX_QK_SPLITK": lambda: (
+        os.getenv("VLLM_METAX_QSA_INDEX_QK_SPLITK", "1") != "0"
+    ),
+    # Legacy alias for KERNVANE_C550_QWEN4_OPS native decode kernels.
+    "VLLM_METAX_QWEN4_C550_OPS": lambda: (
+        os.getenv("VLLM_METAX_QWEN4_C550_OPS", "1") != "0"
     ),
     # Opt in to FULL-CG decode linear fusion of GDN in_proj_qkvz + in_proj_ba.
     "VLLM_METAX_GDN_FUSE_QKVZ_BA": lambda: (
