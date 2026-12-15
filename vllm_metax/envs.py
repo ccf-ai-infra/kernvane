@@ -61,6 +61,30 @@ if TYPE_CHECKING:
     VLLM_METAX_FUSED_MOE_FINALIZE: bool = False
     VLLM_METAX_TARGET_LM_HEAD_INT8: bool = False
     VLLM_METAX_MTP_W8A8: bool = False
+    VLLM_METAX_ADAPTIVE_K: bool = False
+    VLLM_METAX_ADAPTIVE_K_TIERS: str = "4,5,6,7,9,11"
+    VLLM_METAX_ADAPTIVE_K_MAX_BS: int = 8
+    VLLM_METAX_ADAPTIVE_K_GAMMA: float = 0.115
+    VLLM_METAX_ADAPTIVE_K_DECAY: float = 0.65
+    VLLM_METAX_ADAPTIVE_K_HYST: float = 0.003
+    VLLM_METAX_ADAPTIVE_K_PRIOR_P: float = 0.80
+    VLLM_METAX_ADAPTIVE_K_PRIOR_W: float = 1.5
+    VLLM_METAX_PRUNE_DYNAMIC_SD_CG: bool = False
+    VLLM_METAX_MTP_SKIP_DEAD_KV: bool = False
+    VLLM_METAX_MTP_S1_PRUNE: bool = True
+    VLLM_METAX_MTP_S1_PRUNE_PW_BYPASS: bool = True
+    VLLM_METAX_FUSED_INT8_LM_HEAD_ARGMAX: bool = True
+    VLLM_METAX_FAST_DRAFT_ARGMAX: bool = True
+    VLLM_METAX_FAST_KV_COPY: bool = True
+    VLLM_METAX_GDN_WY_FUSED_C550: bool = True
+    VLLM_METAX_GDN_MERGE16_C550: bool = True
+    VLLM_METAX_HC_COMBINE_NORM_QUANT_V2: bool = True
+    VLLM_METAX_HC_COMBINE_NORM_QUANT_V2_NT: int = 512
+    VLLM_METAX_GDN_FUSE_QKVZ_BA: bool = False
+    VLLM_METAX_QSA_FUSE_QKV_INDEX: bool = False
+    VLLM_METAX_MOE_FUSE_SHARED_GATE: bool = False
+    VLLM_METAX_HC_UP_W8A8: bool = False
+    VLLM_METAX_HC_DOWN_OPT: bool = False
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Installation Time Env Vars ==================
@@ -284,6 +308,96 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt in to online symmetric W8A8 quantization for MTP draft linears and MoE.
     "VLLM_METAX_MTP_W8A8": lambda: (os.getenv("VLLM_METAX_MTP_W8A8", "0") == "1"),
+    # Opt in to dynamic Adaptive-K speculative decoding horizon (k <= 11).
+    "VLLM_METAX_ADAPTIVE_K": lambda: (os.getenv("VLLM_METAX_ADAPTIVE_K", "0") == "1"),
+    # Comma-separated candidate speculative decoding tiers for Adaptive-K.
+    "VLLM_METAX_ADAPTIVE_K_TIERS": lambda: os.getenv(
+        "VLLM_METAX_ADAPTIVE_K_TIERS", "4,5,6,7,9,11"
+    ),
+    # Maximum batch size eligible for dynamic Adaptive-K horizon adjustment.
+    "VLLM_METAX_ADAPTIVE_K_MAX_BS": lambda: int(
+        os.getenv("VLLM_METAX_ADAPTIVE_K_MAX_BS", "8")
+    ),
+    # Draft-to-verify cost ratio (gamma) used by the Adaptive-K controller.
+    "VLLM_METAX_ADAPTIVE_K_GAMMA": lambda: float(
+        os.getenv("VLLM_METAX_ADAPTIVE_K_GAMMA", "0.115")
+    ),
+    # EMA decay factor for per-request acceptance probability in Adaptive-K.
+    "VLLM_METAX_ADAPTIVE_K_DECAY": lambda: float(
+        os.getenv("VLLM_METAX_ADAPTIVE_K_DECAY", "0.65")
+    ),
+    # Hysteresis margin for switching speculative decoding tiers in Adaptive-K.
+    "VLLM_METAX_ADAPTIVE_K_HYST": lambda: float(
+        os.getenv("VLLM_METAX_ADAPTIVE_K_HYST", "0.003")
+    ),
+    # Prior acceptance probability for new requests in Adaptive-K.
+    "VLLM_METAX_ADAPTIVE_K_PRIOR_P": lambda: float(
+        os.getenv("VLLM_METAX_ADAPTIVE_K_PRIOR_P", "0.80")
+    ),
+    # Prior pseudo-count weight for new requests in Adaptive-K.
+    "VLLM_METAX_ADAPTIVE_K_PRIOR_W": lambda: float(
+        os.getenv("VLLM_METAX_ADAPTIVE_K_PRIOR_W", "1.5")
+    ),
+    # Opt in to pruning non-active dynamic speculative decoding CUDA graph sizes.
+    "VLLM_METAX_PRUNE_DYNAMIC_SD_CG": lambda: (
+        os.getenv("VLLM_METAX_PRUNE_DYNAMIC_SD_CG", "0") == "1"
+    ),
+    # Opt in to skipping dead KV positions in MTP draft steps s2..sk.
+    "VLLM_METAX_MTP_SKIP_DEAD_KV": lambda: (
+        os.getenv("VLLM_METAX_MTP_SKIP_DEAD_KV", "0") == "1"
+    ),
+    # Prune rejected/padding tokens after step-1 QSA indexer update in MTP drafting.
+    "VLLM_METAX_MTP_S1_PRUNE": lambda: (
+        os.getenv("VLLM_METAX_MTP_S1_PRUNE", "1") != "0"
+    ),
+    # Allow piecewise graph bypass when MTP step-1 pruning shrinks active rows.
+    "VLLM_METAX_MTP_S1_PRUNE_PW_BYPASS": lambda: (
+        os.getenv("VLLM_METAX_MTP_S1_PRUNE_PW_BYPASS", "1") != "0"
+    ),
+    # Enable fused INT8 lm_head + argmax path in speculative draft sampling.
+    "VLLM_METAX_FUSED_INT8_LM_HEAD_ARGMAX": lambda: (
+        os.getenv("VLLM_METAX_FUSED_INT8_LM_HEAD_ARGMAX", "1") != "0"
+    ),
+    # Enable fast C550 argmax path for greedy draft token selection.
+    "VLLM_METAX_FAST_DRAFT_ARGMAX": lambda: (
+        os.getenv("VLLM_METAX_FAST_DRAFT_ARGMAX", "1") != "0"
+    ),
+    # Enable fast vectorized KV cache copy helper in worker utilities.
+    "VLLM_METAX_FAST_KV_COPY": lambda: (
+        os.getenv("VLLM_METAX_FAST_KV_COPY", "1") != "0"
+    ),
+    # Enable fused C550 4-in-1 WY prefill kernel in Flash Linear Attention.
+    "VLLM_METAX_GDN_WY_FUSED_C550": lambda: (
+        os.getenv("VLLM_METAX_GDN_WY_FUSED_C550", "1") != "0"
+    ),
+    # Enable C550 16x16->64x64 triangular solve merge kernel in FLA.
+    "VLLM_METAX_GDN_MERGE16_C550": lambda: (
+        os.getenv("VLLM_METAX_GDN_MERGE16_C550", "1") != "0"
+    ),
+    # Enable v2 fused HyperConnection combine+norm+INT8-quant C550 kernel.
+    "VLLM_METAX_HC_COMBINE_NORM_QUANT_V2": lambda: (
+        os.getenv("VLLM_METAX_HC_COMBINE_NORM_QUANT_V2", "1") != "0"
+    ),
+    # Maximum token threshold for v2 fused HyperConnection combine+norm+quant.
+    "VLLM_METAX_HC_COMBINE_NORM_QUANT_V2_NT": lambda: int(
+        os.getenv("VLLM_METAX_HC_COMBINE_NORM_QUANT_V2_NT", "512")
+    ),
+    # Opt in to FULL-CG decode linear fusion of GDN in_proj_qkvz + in_proj_ba.
+    "VLLM_METAX_GDN_FUSE_QKVZ_BA": lambda: (
+        os.getenv("VLLM_METAX_GDN_FUSE_QKVZ_BA", "0") == "1"
+    ),
+    # Opt in to FULL-CG decode linear fusion of QSA QKV + indexer projection.
+    "VLLM_METAX_QSA_FUSE_QKV_INDEX": lambda: (
+        os.getenv("VLLM_METAX_QSA_FUSE_QKV_INDEX", "0") == "1"
+    ),
+    # Opt in to FULL-CG decode linear fusion of MoE shared gate + router.
+    "VLLM_METAX_MOE_FUSE_SHARED_GATE": lambda: (
+        os.getenv("VLLM_METAX_MOE_FUSE_SHARED_GATE", "0") == "1"
+    ),
+    # Opt in to FULL-CG W8A8 HyperConnection up-projection fusion.
+    "VLLM_METAX_HC_UP_W8A8": lambda: (os.getenv("VLLM_METAX_HC_UP_W8A8", "0") == "1"),
+    # Opt in to FULL-CG HyperConnection down-projection fusion.
+    "VLLM_METAX_HC_DOWN_OPT": lambda: (os.getenv("VLLM_METAX_HC_DOWN_OPT", "0") == "1"),
     # =================== Debug Env Vars ==================
     # if set, use vllm's fused_moe implementation instead of maca's one for debugging and comparison
     "USE_VLLM_TRITON_EXPERT": lambda: bool(

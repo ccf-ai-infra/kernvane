@@ -594,12 +594,15 @@ class QSAForwardMetadata(AttentionMetadata):
     max_seq_len: int
     storage_block_size: int
     compress_ratio: int
+    common_slot_mapping: torch.Tensor | None = None
+    num_mapped_tokens: int = 0
 
 
 class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
     """Build QSA metadata from vLLM's cache-group-specific common metadata."""
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update: bool = True
 
     def __init__(
         self,
@@ -721,6 +724,62 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             max_seq_len=common_attn_metadata.max_seq_len,
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
+            common_slot_mapping=common_attn_metadata.slot_mapping,
+            num_mapped_tokens=int(common_attn_metadata.query_start_loc_cpu[-1]),
+        )
+
+    def update_draft_decode_metadata(self, metadata: QSAForwardMetadata) -> None:
+        if not HAS_TRITON:
+            return
+        num_tokens = metadata.num_actual_tokens
+        num_reqs = metadata.query_start_loc.shape[0] - 1
+        if num_reqs <= 0:
+            return
+        num_mapped_tokens = metadata.num_mapped_tokens or num_tokens
+        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+        k_work = metadata.k_work_metadata if build_k_work and metadata.k_work_metadata.shape[0] > 0 else None
+        if k_work is not None:
+            request_capacity = max(self.request_capacity, num_reqs)
+            request_scan_size = 1 << int(math.ceil(math.log2(request_capacity)))
+            max_num_work = k_work.shape[0]
+        else:
+            request_scan_size = 1
+            max_num_work = 0
+        if num_tokens == 0 and k_work is None:
+            return
+        block_table = metadata.block_table
+        common_sm = metadata.common_slot_mapping if metadata.common_slot_mapping is not None else metadata.slot_mapping
+        num_search_steps = int(math.ceil(math.log2(num_reqs)))
+        work_search_steps = int(math.ceil(math.log2(num_reqs)))
+        num_token_blocks = cdiv(num_tokens, 128)
+        num_work_blocks = cdiv(max_num_work, 256) if k_work is not None else 0
+        _build_qsa_metadata_kernel[(max(num_token_blocks, num_work_blocks, 1),)](
+            metadata.query_start_loc,
+            metadata.seq_lens,
+            common_sm,
+            block_table,
+            metadata.token_to_req,
+            metadata.logical_positions,
+            metadata.visible_blocks,
+            metadata.slot_mapping,
+            k_work,
+            block_table.stride(0),
+            block_table.stride(1),
+            num_reqs,
+            num_mapped_tokens,
+            num_tokens,
+            max_num_work,
+            num_search_steps,
+            work_search_steps,
+            self.storage_block_size,
+            self.compress_ratio,
+            self.kv_cache_spec.block_size if self.is_circular_buffer else 0,
+            block_table.shape[1],
+            launch_pdl=_metadata_launch_pdl(),
+            TOKEN_BLOCK_SIZE=128,
+            REQUEST_SCAN_SIZE=request_scan_size,
+            WORK_BLOCK_SIZE=256,
+            num_warps=4,
         )
 
 

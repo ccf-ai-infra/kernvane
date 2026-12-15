@@ -74,7 +74,12 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.spec_decode.dynamic.utils import (
+    adaptive_k_enabled,
+    build_dynamic_sd_schedule_lookup,
+    get_adaptive_k_config,
+    select_adaptive_k,
+)
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.utils import strip_speculative_padding
@@ -320,6 +325,15 @@ class Scheduler(SchedulerInterface):
             self.num_lookahead_tokens > 0 and vllm_config.use_v2_model_runner
         )
         self.dynamic_sd_lookup: list[int] | None = None
+        self._adapt_k_tiers: tuple[int, ...] = ()
+        self._adapt_k_max_bs: int = 8
+        self._adapt_k_gamma: float = 0.115
+        self._adapt_k_decay: float = 0.65
+        self._adapt_k_hyst: float = 0.003
+        self._adapt_k_prior_p: float = 0.80
+        self._adapt_k_prior_w: float = 1.5
+        self._adapt_req_stats: dict[str, tuple[float, float]] = {}
+        self._adapt_last_k: int | None = None
         if speculative_config is not None:
             if speculative_config.num_speculative_tokens_per_batch_size:
                 self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
@@ -327,6 +341,16 @@ class Scheduler(SchedulerInterface):
                     vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                     vllm_num_speculative_tokens=self.num_spec_tokens,
                 )
+                if adaptive_k_enabled() and self.num_spec_tokens >= 2:
+                    (
+                        self._adapt_k_tiers,
+                        self._adapt_k_max_bs,
+                        self._adapt_k_gamma,
+                        self._adapt_k_decay,
+                        self._adapt_k_hyst,
+                        self._adapt_k_prior_p,
+                        self._adapt_k_prior_w,
+                    ) = get_adaptive_k_config(self.num_spec_tokens)
             self.use_eagle = speculative_config.use_eagle()
             self.use_eagle_block_drop = speculative_config.use_eagle_block_drop()
             if (
@@ -1709,9 +1733,47 @@ class Scheduler(SchedulerInterface):
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
-            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                len(num_scheduled_tokens)
-            ]
+            num_sched_reqs = len(num_scheduled_tokens)
+            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[num_sched_reqs]
+            if (
+                self._adapt_k_tiers
+                and num_sched_reqs <= self._adapt_k_max_bs
+            ):
+                if len(self._adapt_req_stats) > len(self.requests) + 16:
+                    for stale_id in [
+                        rid for rid in self._adapt_req_stats if rid not in self.requests
+                    ]:
+                        self._adapt_req_stats.pop(stale_id, None)
+                sum_s = 0.0
+                sum_t = 0.0
+                for rid in num_scheduled_tokens:
+                    st = self._adapt_req_stats.get(rid)
+                    if st is not None:
+                        sum_s += st[0]
+                        sum_t += st[1]
+                if sum_t > 0.0:
+                    w0 = self._adapt_k_prior_w
+                    p_hat = (self._adapt_k_prior_p * w0 + sum_s) / (w0 + sum_t)
+                    chosen_k = select_adaptive_k(
+                        p_hat,
+                        self._adapt_k_tiers,
+                        self._adapt_k_gamma,
+                        last_k=self._adapt_last_k,
+                        hyst=self._adapt_k_hyst,
+                    )
+                else:
+                    # Fresh batch with no acceptance history yet: start from prior_p.
+                    chosen_k = select_adaptive_k(
+                        self._adapt_k_prior_p,
+                        self._adapt_k_tiers,
+                        self._adapt_k_gamma,
+                        last_k=None,
+                        hyst=0.0,
+                    )
+                self._adapt_last_k = chosen_k
+                num_spec_tokens_to_schedule = chosen_k
+            else:
+                self._adapt_last_k = None
 
         scheduled_encoder_input_stats = None
         if (
@@ -2362,6 +2424,21 @@ class Scheduler(SchedulerInterface):
                         request.num_computed_tokens -= num_rejected
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
+                    if self._adapt_k_tiers and num_draft_tokens > 0:
+                        # Exact right-censored truncated-geometric MLE trials:
+                        # a < d -> a successes + 1 failure (trials = a + 1)
+                        # a == d -> d successes + 0 failures (trials = d)
+                        trials = (
+                            num_accepted + 1
+                            if num_accepted < num_draft_tokens
+                            else num_draft_tokens
+                        )
+                        prev_s, prev_t = self._adapt_req_stats.get(req_id, (0.0, 0.0))
+                        dec = self._adapt_k_decay
+                        self._adapt_req_stats[req_id] = (
+                            dec * prev_s + float(num_accepted),
+                            dec * prev_t + float(trials),
+                        )
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
@@ -3035,6 +3112,8 @@ class Scheduler(SchedulerInterface):
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
+        if self._adapt_req_stats:
+            self._adapt_req_stats.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)

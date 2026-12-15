@@ -149,6 +149,75 @@ def _fused_post_conv_kernel(
         tl.store(beta_ptr + gb_offsets, beta_vals, mask=mask_t)
 
 
+
+@triton.jit
+def _fused_post_conv_1tok_kernel(
+    mixed_qkv_ptr,
+    a_ptr,
+    b_ptr,
+    A_log_ptr,
+    dt_bias_ptr,
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    g_ptr,
+    beta_ptr,
+    stride_x_tok,
+    stride_a_tok,
+    stride_b_tok,
+    stride_q_tok,
+    stride_k_tok,
+    stride_v_tok,
+    L,
+    APPLY_L2NORM: tl.constexpr,
+    L2NORM_EPS: tl.constexpr,
+    OUTPUT_G_EXP: tl.constexpr,
+    SOFTPLUS_THRESHOLD: tl.constexpr,
+):
+    """Bit-exact 1-CTA-per-token contiguous post-conv kernel for H=16, HV=32, K=128, V=128."""
+    t = tl.program_id(0).to(tl.int64)
+    if t >= L:
+        return
+    h16 = tl.arange(0, 16)[:, None]
+    d128 = tl.arange(0, 128)[None, :]
+    x_base = mixed_qkv_ptr + t * stride_x_tok
+    off16 = h16 * 128 + d128
+
+    q_f32 = tl.load(x_base + off16).to(tl.float32)
+    if APPLY_L2NORM:
+        q_sq_sum = tl.sum(q_f32 * q_f32, axis=1)
+        q_inv = 1.0 / tl.sqrt(q_sq_sum + L2NORM_EPS)
+        q_f32 = q_f32 * q_inv[:, None]
+    tl.store(q_ptr + t * stride_q_tok + off16, q_f32.to(q_ptr.dtype.element_ty))
+
+    k_f32 = tl.load(x_base + 2048 + off16).to(tl.float32)
+    if APPLY_L2NORM:
+        k_sq_sum = tl.sum(k_f32 * k_f32, axis=1)
+        k_inv = 1.0 / tl.sqrt(k_sq_sum + L2NORM_EPS)
+        k_f32 = k_f32 * k_inv[:, None]
+    tl.store(k_ptr + t * stride_k_tok + off16, k_f32.to(k_ptr.dtype.element_ty))
+
+    v0 = tl.load(x_base + 4096 + off16)
+    tl.store(v_ptr + t * stride_v_tok + off16, v0)
+    v1 = tl.load(x_base + 6144 + off16)
+    tl.store(v_ptr + t * stride_v_tok + 2048 + off16, v1)
+
+    hv = tl.arange(0, 32)
+    A_log_val = tl.load(A_log_ptr + hv).to(tl.float32)
+    dt_bias_val = tl.load(dt_bias_ptr + hv).to(tl.float32)
+    a_vals = tl.load(a_ptr + t * stride_a_tok + hv).to(tl.float32)
+    b_vals = tl.load(b_ptr + t * stride_b_tok + hv).to(tl.float32)
+    x = a_vals + dt_bias_val
+    sp = tl.where(x > 0, x + tl.log(1.0 + tl.exp(-x)), tl.log(1.0 + tl.exp(x)))
+    sp = tl.where(x <= SOFTPLUS_THRESHOLD, sp, x)
+    g_vals = -tl.exp(A_log_val) * sp
+    if OUTPUT_G_EXP:
+        g_vals = tl.exp(g_vals)
+    beta_vals = tl.sigmoid(b_vals)
+    tl.store(g_ptr + t * 32 + hv, g_vals)
+    tl.store(beta_ptr + t * 32 + hv, beta_vals)
+
+
 def fused_post_conv_prep(
     conv_output: torch.Tensor,  # [L, qkv_dim] conv'd mixed_qkv
     a: torch.Tensor,  # [L, HV]
@@ -203,6 +272,46 @@ def fused_post_conv_prep(
     beta = torch.empty(L, HV, dtype=torch.float32, device=device)
 
     if L == 0:
+        return q, k, v, g, beta
+
+    if (
+        L >= 256
+        and H == 16
+        and HV == 32
+        and K == 128
+        and V == 128
+        and conv_output.is_cuda
+        and conv_output.stride(1) == 1
+        and a.stride(1) == 1
+        and b.stride(1) == 1
+        and A_log.is_contiguous()
+        and dt_bias.is_contiguous()
+    ):
+        _fused_post_conv_1tok_kernel[(L,)](
+            mixed_qkv_ptr=conv_output,
+            a_ptr=a,
+            b_ptr=b,
+            A_log_ptr=A_log,
+            dt_bias_ptr=dt_bias,
+            q_ptr=q,
+            k_ptr=k,
+            v_ptr=v,
+            g_ptr=g,
+            beta_ptr=beta,
+            stride_x_tok=conv_output.stride(0),
+            stride_a_tok=a.stride(0),
+            stride_b_tok=b.stride(0),
+            stride_q_tok=q.stride(0),
+            stride_k_tok=k.stride(0),
+            stride_v_tok=v.stride(0),
+            L=L,
+            APPLY_L2NORM=apply_l2norm,
+            L2NORM_EPS=1e-6,
+            OUTPUT_G_EXP=output_g_exp,
+            SOFTPLUS_THRESHOLD=20.0,
+            num_warps=2,
+            num_stages=1,
+        )
         return q, k, v, g, beta
 
     # ---- Kernel config ----

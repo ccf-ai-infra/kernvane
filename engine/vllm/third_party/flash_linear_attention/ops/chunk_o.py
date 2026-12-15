@@ -10,6 +10,8 @@
 # ruff: noqa: E501
 
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -135,6 +137,85 @@ def chunk_fwd_kernel_o(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
+
+@triton.jit(do_not_specialize=["T"])
+def _chunk_fwd_kernel_o_direct(
+    q,
+    k,
+    v,
+    h,
+    g,
+    o,
+    cu_seqlens,
+    chunk_indices,
+    scale,
+    T,
+    H: tl.constexpr,
+    Hg: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    USE_G: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+):
+    i_v, i_t, i_bh = (
+        tl.program_id(0),
+        tl.program_id(1).to(tl.int64),
+        tl.program_id(2).to(tl.int64),
+    )
+    i_b, i_h = i_bh // H, i_bh % H
+    if IS_VARLEN:
+        i_tg = i_t
+        i_n, i_t = (
+            tl.load(chunk_indices + i_t * 2).to(tl.int32),
+            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+        )
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
+        T = eos - bos
+    else:
+        NT = tl.cdiv(T, BT)
+        i_tg = i_b * NT + i_t
+        bos, eos = i_b * T, i_b * T + T
+    q += (bos * Hg + i_h // (H // Hg)) * K
+    k += (bos * Hg + i_h // (H // Hg)) * K
+    v += (bos * H + i_h) * V
+    o += (bos * H + i_h) * V
+    h += (i_tg * H + i_h).to(tl.int64) * V * K
+    b_o = tl.zeros([BT, BV], dtype=tl.float32)
+    b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    o_t = i_t * BT + tl.arange(0, BT)
+    m_t = o_t < T
+    o_v = i_v * BV + tl.arange(0, BV)
+    for i_k in range(tl.cdiv(K, BK)):
+        o_k = i_k * BK + tl.arange(0, BK)
+        m_k = o_k < K
+        p_q = q + o_t[:, None] * (Hg * K) + o_k[None, :]
+        p_k = k + o_k[:, None] + o_t[None, :] * (Hg * K)
+        p_h = h + o_v[:, None] * K + o_k[None, :]
+        b_q = tl.load(p_q, mask=m_t[:, None] & m_k[None, :], other=0.0)
+        b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
+        b_h = tl.load(p_h, mask=(o_v[:, None] < V) & m_k[None, :], other=0.0)
+        b_o += tl.dot(b_q, tl.trans(b_h))
+        b_A += tl.dot(b_q, b_k)
+    if USE_G:
+        g += bos * H + i_h
+        p_g = g + o_t * H
+        b_g = tl.load(p_g, mask=m_t, other=0.0)
+        b_o = b_o * exp(b_g)[:, None]
+        b_A = b_A * exp(b_g[:, None] - b_g[None, :])
+    m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
+    b_A = tl.where(m_A, b_A, 0)
+    p_v = v + o_t[:, None] * (H * V) + o_v[None, :]
+    p_o = o + o_t[:, None] * (H * V) + o_v[None, :]
+    b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
+    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
+
 def chunk_fwd_o(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -163,6 +244,41 @@ def chunk_fwd_o(
         o = core_attn_out[: v.numel()].view(*v.shape)
     else:
         o = torch.empty_like(v)
+
+    if (
+        K == 128
+        and V == 128
+        and BT == 64
+        and cu_seqlens is not None
+        and os.environ.get("VLLM_METAX_GDN_C550_PREFILL_TUNE", "1") != "0"
+    ):
+        # Wave 17 strict bd=0: BK=64, BV=64, nw=4, ns=1 wins across all shapes
+        # (-1.00ms/30L @8x512, -0.05ms/30L @1x496) and removes the 2nd compile key.
+        _bk, _bv, _nw, _ns = 64, 64, 4, 1
+        _chunk_fwd_kernel_o_direct[(triton.cdiv(V, _bv), NT, B * H)](
+            q,
+            k,
+            v,
+            h,
+            g,
+            o,
+            cu_seqlens,
+            chunk_indices,
+            scale,
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            V=V,
+            BT=BT,
+            BK=_bk,
+            BV=_bv,
+            USE_G=g is not None,
+            IS_VARLEN=True,
+            num_warps=_nw,
+            num_stages=_ns,
+        )
+        return o
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)

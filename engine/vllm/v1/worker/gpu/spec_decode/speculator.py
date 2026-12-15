@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
@@ -456,6 +457,97 @@ class DraftModelSpeculator(BaseSpeculator):
         if draft_logits is None and self.use_local_argmax_reduction:
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
+        if (
+            draft_logits is None
+            and self.acceptance_estimator is None
+            and os.environ.get("VLLM_METAX_FUSED_INT8_LM_HEAD_ARGMAX", "1") != "0"
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 1 <= hidden_states.shape[0] <= 8
+            and hidden_states.shape[1] >= 256
+            and (hidden_states.shape[1] & 255) == 0
+        ):
+            _lm_head = getattr(self.model, "lm_head", None)
+            _lp = getattr(self.model, "logits_processor", None)
+            if (
+                _lm_head is not None
+                and getattr(_lm_head, "tp_size", 1) == 1
+                and getattr(_lm_head, "bias", None) is None
+                and getattr(_lm_head, "quant_method", None) is not None
+                and (
+                    _lp is None
+                    or (
+                        not getattr(_lp, "logits_as_input", False)
+                        and getattr(_lp, "scale", 1.0) == 1.0
+                        and getattr(_lp, "soft_cap", None) is None
+                    )
+                )
+            ):
+                _w_kn = getattr(_lm_head, "weight", None)
+                _w_s = getattr(_lm_head, "weight_scale", None)
+                if (
+                    _w_kn is not None
+                    and _w_s is not None
+                    and _w_kn.dtype == torch.int8
+                    and _w_s.dtype == torch.float32
+                    and _w_kn.ndim == 2
+                    and _w_kn.shape[0] == hidden_states.shape[1]
+                    and _w_kn.t().is_contiguous()
+                    and _w_s.is_contiguous()
+                    and _w_s.numel() == _w_kn.shape[1]
+                ):
+                    _n_eff = int(
+                        getattr(
+                            _lp,
+                            "org_vocab_size",
+                            getattr(_lm_head, "org_vocab_size", _w_kn.shape[1]),
+                        )
+                    )
+                    if 1 <= _n_eff <= _w_kn.shape[1]:
+                        from vllm import _custom_ops as _vops
+                        from vllm_metax.ops.c550_qwen4_ops import (
+                            get_qwen4_c550_ops,
+                        )
+
+                        _c550_ext = get_qwen4_c550_ops()
+                        if _c550_ext is not None and hasattr(
+                            _c550_ext, "int8_lm_head_argmax_16x128_c550"
+                        ):
+                            _m = hidden_states.shape[0]
+                            _nb = (_n_eff + 127) // 128
+                            _x_q, _x_s, _ = _vops.scaled_int8_quant(
+                                hidden_states.contiguous(),
+                                None,
+                                None,
+                                symmetric=True,
+                            )
+                            _tv = torch.empty(
+                                (_m, _nb),
+                                dtype=torch.float32,
+                                device=hidden_states.device,
+                            )
+                            _ti = torch.empty(
+                                (_m, _nb),
+                                dtype=torch.int32,
+                                device=hidden_states.device,
+                            )
+                            sampled = torch.empty(
+                                (_m,),
+                                dtype=torch.int64,
+                                device=hidden_states.device,
+                            )
+                            _c550_ext.int8_lm_head_argmax_16x128_c550(
+                                _x_q,
+                                _x_s.view(-1),
+                                _w_kn.t()[:_n_eff],
+                                _w_s.view(-1)[:_n_eff],
+                                _tv,
+                                _ti,
+                                sampled,
+                            )
+                            return sampled
+
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
         if draft_logits is not None:
             sampler = (
@@ -476,7 +568,35 @@ class DraftModelSpeculator(BaseSpeculator):
                 use_fp64=self.use_fp64_gumbel,
             )
         else:
-            sampled = logits.argmax(dim=-1)
+            if (
+                os.environ.get("VLLM_METAX_FAST_DRAFT_ARGMAX", "1") != "0"
+                and logits.is_cuda
+                and logits.dtype == torch.bfloat16
+                and logits.ndim == 2
+                and logits.shape[0] <= 64
+                and logits.shape[1] >= 4096
+                and logits.stride(1) == 1
+                and logits.stride(0) % 8 == 0
+                and (logits.data_ptr() & 15) == 0
+            ):
+                from vllm_metax.ops.c550_qwen4_ops import (
+                    get_qwen4_c550_ops,
+                )
+
+                _c550_ext = get_qwen4_c550_ops()
+                if _c550_ext is not None and hasattr(
+                    _c550_ext, "argmax_bf16_vocab_c550"
+                ):
+                    _m, _v = logits.shape
+                    _nb = (_v + 4095) // 4096
+                    _tv = torch.empty((_m, _nb), dtype=torch.float32, device=logits.device)
+                    _ti = torch.empty((_m, _nb), dtype=torch.int32, device=logits.device)
+                    sampled = torch.empty((_m,), dtype=torch.int64, device=logits.device)
+                    _c550_ext.argmax_bf16_vocab_c550(logits, _tv, _ti, sampled)
+                else:
+                    sampled = logits.argmax(dim=-1)
+            else:
+                sampled = logits.argmax(dim=-1)
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
         return sampled
 

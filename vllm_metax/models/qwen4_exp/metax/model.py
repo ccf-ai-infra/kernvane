@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
+import os
 from collections.abc import Iterable
 from itertools import islice
 
@@ -208,6 +209,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         self._fused_shared_w8a8_checked = False
         self._can_fuse_shared_w8a8 = False
         self._shared_down_kernel = None
+        self._shared_gate_up_kernel = None
+        self._w9_sh_gate_state = 0
+        self._w9_sh_gate_w_kn: torch.Tensor | None = None
+        self._w9_sh_gate_w_s: torch.Tensor | None = None
 
     def _is_gate_lora_active(self) -> bool:
         return (
@@ -340,7 +345,93 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         ):
             self._shared_down_kernel = kernel
             self._can_fuse_shared_w8a8 = True
+            gu = getattr(self.shared_expert, "gate_up_proj", None)
+            gu_k = (
+                getattr(getattr(gu, "scheme", None), "kernel", None)
+                if gu is not None
+                else None
+            )
+            if (
+                gu is not None
+                and getattr(gu, "weight", None) is not None
+                and gu.weight.dtype == torch.int8
+                and getattr(gu, "bias", None) is None
+                and gu_k is not None
+                and hasattr(gu_k, "can_use_prequantized_symmetric_dynamic")
+                and hasattr(gu_k, "apply_prequantized_weights")
+                and gu_k.can_use_prequantized_symmetric_dynamic(gu)
+            ):
+                self._shared_gate_up_kernel = gu_k
+        if self._w9_sh_gate_state == 0:
+            self._ensure_fused_shared_gate_w8a8()
         return self._can_fuse_shared_w8a8
+
+    def _ensure_fused_shared_gate_w8a8(self) -> bool:
+        """Lazily pack shared_expert.gate_up_proj [1024, 2048] + INT8 merged_gate [257+63, 2048].
+
+        Keeps gate_up_proj.weight as zero-copy contiguous w_full[:1024].t() so prefill /
+        PIECEWISE (tf_ctx512/tf_ctx4096) remain 0-bit-diff exact, while FULL CUDAGraph
+        decode runs a single cutlass_scaled_mm([M, 2048] @ [2048, 1344]).
+        """
+        if self._w9_sh_gate_state != 0:
+            return self._w9_sh_gate_state > 0
+        if os.environ.get("VLLM_METAX_MOE_FUSE_SHARED_GATE", "0") == "0":
+            self._w9_sh_gate_state = -1
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        gu = getattr(self.shared_expert, "gate_up_proj", None)
+        mgw = getattr(self, "_merged_gate_w", None)
+        if (
+            not self._use_merged_gate
+            or self._shared_gate_up_kernel is None
+            or self._shared_down_kernel is None
+            or gu is None
+            or mgw is None
+            or self.n_routed_experts != 256
+            or mgw.shape != (272, 2048)
+            or mgw.dtype != torch.bfloat16
+            or self._gate_out_dtype not in (None, torch.float32, torch.bfloat16)
+        ):
+            self._w9_sh_gate_state = -1
+            return False
+        wq = getattr(gu, "weight", None)
+        ws = getattr(gu, "weight_scale", None)
+        if (
+            wq is None
+            or ws is None
+            or wq.dtype != torch.int8
+            or wq.shape != (2048, 1024)
+            or not wq.t().is_contiguous()
+        ):
+            self._w9_sh_gate_state = -1
+            return False
+
+        from vllm.model_executor.utils import replace_parameter
+
+        with torch.inference_mode(False), torch.no_grad():
+            gw_f = mgw.data[:257].float()
+            gt_s = (gw_f.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_(min=1e-12)
+            gt_q = (gw_f / gt_s).round().clamp_(-127.0, 127.0).to(torch.int8)
+            pad_q = torch.zeros((63, 2048), dtype=torch.int8, device=wq.device)
+            pad_s = torch.ones((63, 1), dtype=torch.float32, device=wq.device)
+            orig_s_shape = ws.data.shape
+            w_full_nk = torch.cat([wq.t().data, gt_q, pad_q], dim=0).contiguous()
+            s_full = torch.cat(
+                [ws.data.reshape(1024, 1), gt_s, pad_s], dim=0
+            ).contiguous()
+            replace_parameter(
+                gu, "weight", nn.Parameter(w_full_nk[:1024].t(), requires_grad=False)
+            )
+            replace_parameter(
+                gu,
+                "weight_scale",
+                nn.Parameter(s_full[:1024].view(orig_s_shape), requires_grad=False),
+            )
+            self._w9_sh_gate_w_kn = w_full_nk.t()
+            self._w9_sh_gate_w_s = s_full
+        self._w9_sh_gate_state = 1
+        return True
 
     def forward(
         self,
@@ -368,36 +459,121 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         hidden_dim = hidden_states.shape[-1]
         x = hidden_states.view(-1, hidden_dim)
 
-        merged = torch.nn.functional.linear(x, self._merged_gate_w)
-        router_slice = merged[:, : self.n_routed_experts]
-        if (
-            self._gate_out_dtype is not None
-            and router_slice.dtype != self._gate_out_dtype
-        ):
-            router_logits = router_slice.to(self._gate_out_dtype).contiguous()
-        else:
-            router_logits = router_slice.contiguous()
-        shared_gate = merged[:, self.n_routed_experts : self.n_routed_experts + 1]
-
         from vllm_metax import envs as metax_envs
 
         use_fused_shared = metax_envs.VLLM_METAX_FUSED_SHARED_EXPERT
-        if (
+        can_fused_shared = (
             use_fused_shared
             and x.is_cuda
             and hidden_dim == 2048
             and self._check_fused_shared_w8a8()
-        ):
-            from .ops.moe_fuse import silu_mul_int8_quant_512
+        )
+        if can_fused_shared and self._w9_sh_gate_state == 0:
+            self._ensure_fused_shared_gate_w8a8()
 
-            gate_up, _ = self.shared_expert.gate_up_proj(x)
-            act_q, act_s = silu_mul_int8_quant_512(gate_up)
-            assert self._shared_down_kernel is not None
-            sh_out = self._shared_down_kernel.apply_prequantized_weights(
-                self.shared_expert.down_proj, act_q, act_s, x.dtype, None
-            )
-        else:
-            sh_out = self.shared_expert(x)
+        prequant_a1_set = False
+        used_w9_fused_gate_sh = False
+        if (
+            can_fused_shared
+            and self._w9_sh_gate_state > 0
+            and 0 < x.shape[0] <= 128
+            and x.dtype == torch.bfloat16
+        ):
+            from vllm_metax.ops.c550_qwen4_ops import is_w9_full_decode_ctx
+
+            if is_w9_full_decode_ctx():
+                import vllm._custom_ops as _vops
+                from vllm_metax.model_executor.layers.quantization import (
+                    _python_api_ops as _mctlass_ops,
+                )
+                from .ops.moe_fuse import (
+                    clear_pending_moe_prequant_a1,
+                    set_pending_moe_prequant_a1,
+                    silu_mul_int8_quant_512_extract_router,
+                )
+
+                x_c = x.contiguous()
+                x_q, x_s, _ = _vops.scaled_int8_quant(x_c, None, None, symmetric=True)
+                assert self._w9_sh_gate_w_kn is not None
+                assert self._w9_sh_gate_w_s is not None
+                fused_out = _mctlass_ops.cutlass_scaled_mm(
+                    x_q,
+                    self._w9_sh_gate_w_kn,
+                    scale_a=x_s,
+                    scale_b=self._w9_sh_gate_w_s,
+                    out_dtype=x.dtype,
+                    bias=None,
+                )
+                set_pending_moe_prequant_a1(x, x_q, x_s)
+                prequant_a1_set = True
+                act_q, act_s, router_logits = silu_mul_int8_quant_512_extract_router(
+                    fused_out, self._gate_out_dtype
+                )
+                shared_gate = fused_out[:, 1280:1281]
+                assert self._shared_down_kernel is not None
+                sh_out = self._shared_down_kernel.apply_prequantized_weights(
+                    self.shared_expert.down_proj, act_q, act_s, x.dtype, None
+                )
+                used_w9_fused_gate_sh = True
+
+        if not used_w9_fused_gate_sh:
+            if (
+                x.is_cuda
+                and x.shape[0] <= 64
+                and hidden_dim == 2048
+                and self.n_routed_experts == 256
+                and self._merged_gate_w.shape == (272, 2048)
+                and x.dtype == torch.bfloat16
+                and self._merged_gate_w.dtype == torch.bfloat16
+                and (self._gate_out_dtype in (None, torch.float32, torch.bfloat16))
+            ):
+                from .ops.moe_fuse import merged_gate_splitk
+
+                router_logits, shared_gate = merged_gate_splitk(
+                    x, self._merged_gate_w, self._gate_out_dtype
+                )
+            else:
+                merged = torch.nn.functional.linear(x, self._merged_gate_w)
+                router_slice = merged[:, : self.n_routed_experts]
+                if (
+                    self._gate_out_dtype is not None
+                    and router_slice.dtype != self._gate_out_dtype
+                ):
+                    router_logits = router_slice.to(self._gate_out_dtype).contiguous()
+                else:
+                    router_logits = router_slice.contiguous()
+                shared_gate = merged[
+                    :, self.n_routed_experts : self.n_routed_experts + 1
+                ]
+
+            if can_fused_shared:
+                from .ops.moe_fuse import (
+                    clear_pending_moe_prequant_a1,
+                    set_pending_moe_prequant_a1,
+                    silu_mul_int8_quant_512,
+                )
+
+                if self._shared_gate_up_kernel is not None:
+                    import vllm._custom_ops as _vops
+
+                    x_c = x.contiguous()
+                    x_q, x_s, _ = _vops.scaled_int8_quant(
+                        x_c, None, None, symmetric=True
+                    )
+                    gate_up = self._shared_gate_up_kernel.apply_prequantized_weights(
+                        self.shared_expert.gate_up_proj, x_q, x_s, x.dtype, None
+                    )
+                    set_pending_moe_prequant_a1(x, x_q, x_s)
+                    prequant_a1_set = True
+                else:
+                    gate_up, _ = self.shared_expert.gate_up_proj(x)
+                act_q, act_s = silu_mul_int8_quant_512(gate_up)
+                assert self._shared_down_kernel is not None
+                sh_out = self._shared_down_kernel.apply_prequantized_weights(
+                    self.shared_expert.down_proj, act_q, act_s, x.dtype, None
+                )
+            else:
+                sh_out = self.shared_expert(x)
 
         can_fuse_2048 = (
             x.is_cuda
@@ -427,6 +603,9 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             except BaseException:
                 clear_pending_moe_shared_add()
                 raise
+            finally:
+                if prequant_a1_set:
+                    clear_pending_moe_prequant_a1()
             if consume_pending_moe_shared_add_if_unused():
                 if use_fused_shared and final_hidden_states.dtype == torch.bfloat16:
                     final_hidden_states = sigmoid_mul_add_2048(
@@ -438,7 +617,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                         + torch.nn.functional.sigmoid(shared_gate) * sh_out
                     )
         else:
-            routed_out = self.experts(hidden_states=x, router_logits=router_logits)
+            try:
+                routed_out = self.experts(hidden_states=x, router_logits=router_logits)
+            finally:
+                if prequant_a1_set:
+                    from .ops.moe_fuse import clear_pending_moe_prequant_a1
+
+                    clear_pending_moe_prequant_a1()
             if (
                 use_fused_shared
                 and can_fuse_2048
@@ -563,6 +748,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
+        prune_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if prev_block_output is None:
             assert prev_injection is None
@@ -599,16 +785,27 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type in _QSA_LAYER_TYPES:
-            attn_out = self.self_attn(
-                hidden_states=block_input,
-                positions=positions,
-            )
+            if prune_indices is not None:
+                attn_out = self.self_attn(
+                    hidden_states=block_input,
+                    positions=positions,
+                    prune_indices=prune_indices,
+                )
+            else:
+                attn_out = self.self_attn(
+                    hidden_states=block_input,
+                    positions=positions,
+                )
         else:
             raise ValueError("Invalid layer_type")
 
         mlp_hc = self.mlp_hyper_connection
         if self.use_hc_sequence_parallel:
             attn_out = sp_reduce_scatter(attn_out)
+        if prune_indices is not None:
+            hidden_states = hidden_states.index_select(0, prune_indices)
+            if injection is not None:
+                injection = injection.index_select(0, prune_indices)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
@@ -1166,11 +1363,17 @@ class Qwen4ExpForCausalLM(
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
         tp_size = parallel_config.tensor_parallel_size
-        num_spec = (
-            vllm_config.speculative_config.num_speculative_tokens
-            if vllm_config.speculative_config
-            else 0
-        )
+        if (
+            os.environ.get("VLLM_METAX_GDN_DEFERRED_CONV", "0") == "1"
+            and os.environ.get("VLLM_METAX_GDN_WY_SPEC_BLKS0", "0") == "1"
+        ):
+            num_spec = 0
+        else:
+            num_spec = (
+                vllm_config.speculative_config.num_speculative_tokens
+                if vllm_config.speculative_config
+                else 0
+            )
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
             hf_config.linear_num_key_heads,

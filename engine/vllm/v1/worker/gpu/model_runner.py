@@ -422,6 +422,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     eplb_models_added = self.eplb.maybe_register_speculator(
                         self.speculator, self.speculative_config, load_dummy_weights
                     )
+            try:
+                from vllm_metax.ops.c550_qwen4_ops import (
+                    prepare_w9_decode_weights,
+                )
+
+                prepare_w9_decode_weights(self.model)
+                if isinstance(self.speculator, DraftModelSpeculator):
+                    prepare_w9_decode_weights(getattr(self.speculator, "model", None))
+            except ImportError:
+                pass
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory

@@ -24,6 +24,21 @@ def _quantize_input(
     input_sf = (
         quant_config.a1_gscale if quant_config.use_nvfp4_w4a4 else quant_config.a1_scale
     )
+    if (
+        quant_config.use_int8_w8a8
+        and quant_config.per_act_token_quant
+        and quant_config.block_shape is None
+        and input_sf is None
+    ):
+        try:
+            from vllm_metax.models.qwen4_exp.metax.ops.moe_fuse import (
+                pop_pending_moe_prequant_a1,
+            )
+            _pq = pop_pending_moe_prequant_a1(a1)
+            if _pq is not None:
+                return _pq
+        except Exception:
+            pass
     a1q, a1q_scale = moe_kernel_quantize_input(
         a1,
         input_sf,

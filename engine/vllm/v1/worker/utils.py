@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
+import os
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -914,7 +915,22 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
-    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
+    fast_copy = os.environ.get("VLLM_METAX_FAST_KV_COPY", "1") != "0"
+    direct_pairs: list[tuple[int, int]] | None = None
+    if fast_copy and len(kv_cache_block_copies) <= 8:
+        pairs = [(int(s), int(d)) for s, d in kv_cache_block_copies if s != d]
+        if not pairs:
+            return
+        srcs_set = {s for s, _ in pairs}
+        dsts_set = {d for _, d in pairs}
+        if len(dsts_set) == len(pairs) and srcs_set.isdisjoint(dsts_set):
+            direct_pairs = pairs
+
+    indices_np = (
+        None
+        if direct_pairs is not None
+        else np.array(kv_cache_block_copies, dtype=np.int64)
+    )
     indices: torch.Tensor | None = None
     seen: set[tuple[torch.device, int]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
@@ -926,10 +942,12 @@ def copy_kv_cache_blocks_inplace(
             continue
         seen.add(key)
 
-        if indices is None:
-            indices = async_tensor_h2d(indices_np, device=cache.device)
-        assert cache.device == indices.device
-        src, dst = indices.unbind(dim=1)
+        if direct_pairs is None:
+            if indices is None:
+                assert indices_np is not None
+                indices = async_tensor_h2d(indices_np, device=cache.device)
+            assert cache.device == indices.device
+            src, dst = indices.unbind(dim=1)
 
         kernel_blocks_per_block, remainder = divmod(cache.shape[0], num_blocks)
         assert remainder == 0, (
@@ -952,7 +970,24 @@ def copy_kv_cache_blocks_inplace(
             # Fold virtual block splitting into the shape so that dim 0 counts
             # scheduler blocks; unflatten of dim 0 is always a view.
             blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
-        blocks[dst] = blocks[src]
+
+        if direct_pairs is not None:
+            # Avoid uint8 OpaqueType<1> aten::index + aten::index_put_ (~1.1ms
+            # per block copy); direct copy_ issues a single D2D memcpyAsync.
+            for s_idx, d_idx in direct_pairs:
+                blocks[d_idx].copy_(blocks[s_idx])
+        elif (
+            fast_copy
+            and blocks.ndim == 2
+            and blocks.dtype == torch.uint8
+            and blocks.is_contiguous()
+            and blocks.shape[1] % 8 == 0
+            and (blocks.data_ptr() & 7) == 0
+        ):
+            blocks_i64 = blocks.view(torch.int64)
+            blocks_i64[dst] = blocks_i64[src]
+        else:
+            blocks[dst] = blocks[src]
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

@@ -69,7 +69,6 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_metax import envs as metax_envs
 from vllm_metax.models.qwen4_exp.common.qsa_cache import QSAForwardMetadata
-from vllm_metax.models.qwen4_exp.metax import model
 from vllm_metax.models.qwen4_exp.metax.indexer_qsa import QSAIndexer
 
 
@@ -645,6 +644,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if not getattr(config, "is_causal", True):
             raise NotImplementedError("Qwen4Exp QSA requires causal decoder attention")
 
+        # model imports this attention class at module scope.
+        from vllm_metax.models.qwen4_exp.metax import model
+
         self.config = config
         self.hidden_size = int(config.hidden_size)
         tp_size = get_tensor_model_parallel_world_size()
@@ -822,6 +824,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             ),
             persistent=False,
         )
+        self._decode_arange_i32: torch.Tensor
+        self.register_buffer(
+            "_decode_arange_i32",
+            torch.arange(128, dtype=torch.int32),
+            persistent=False,
+        )
 
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
@@ -885,6 +893,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         output: torch.Tensor,
         output_gate: torch.Tensor | None,
         qkv: torch.Tensor,
+        prune_indices: torch.Tensor | None = None,
     ) -> None:
         # query/key/value/output_gate are None when the fused prepare runs
         # inside the indexer launch.
@@ -905,6 +914,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
+        # The indexer must update KV for all rows. Prune only the attention
+        # inputs below, after both main and side caches have been populated.
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,
@@ -928,6 +939,24 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             query, output_gate = main_outputs
         assert query is not None and output_gate is not None
+        if prune_indices is not None:
+            query_p = query[:num_tokens].index_select(0, prune_indices)
+            gate_p = output_gate[:num_tokens].index_select(0, prune_indices)
+            idx_p = selected.index_select(0, prune_indices)
+            t2r_p = side_metadata.token_to_req[:num_tokens].index_select(
+                0, prune_indices
+            )
+            impl.forward_qsa_pruned(
+                self,
+                query_p,
+                self.kv_cache,
+                main_metadata,
+                output,
+                logical_indices=idx_p,
+                token_to_req=t2r_p,
+                output_gate=gate_p,
+            )
+            return
         impl.forward_qsa(
             self,
             query,
@@ -942,20 +971,354 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             shared_decode_query_len=getattr(
                 self.indexer, "_last_shared_decode_query_len", 0
             ),
+            mixed_decode_query_len=getattr(
+                self.indexer, "_last_mixed_decode_query_len", 0
+            ),
+            mixed_decode_tokens=getattr(self.indexer, "_last_mixed_decode_tokens", 0),
         )
+
+    def _ensure_fused_qkv_idx_w8a8(self) -> bool:
+        """Lazily pack W8A8 qkv_proj + online-INT8 index_qk_proj into one zero-copy buffer.
+
+        Replaces qkv_proj.weight with contiguous slice w_full[:n_qkv].t() so prefill /
+        PIECEWISE (tf_ctx512/tf_ctx4096) remain 0-bit-diff exact while FULL CUDAGraph
+        decode executes a single cutlass_scaled_mm([M, 2048] @ [2048, 9856]).
+        """
+        state = getattr(self, "_w9_qkv_idx_state", 0)
+        if state != 0:
+            return state > 0
+        if (
+            self.fuse_indexer_projection
+            or os.environ.get("VLLM_METAX_QSA_FUSE_QKV_INDEX", "0") == "0"
+        ):
+            self._w9_qkv_idx_state = -1
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        qkv_mod = getattr(self, "qkv_proj", None)
+        idx_mod = getattr(self.indexer, "index_qk_proj", None)
+        if (
+            getattr(self, "tp_size", 1) != 1
+            or qkv_mod is None
+            or idx_mod is None
+            or getattr(qkv_mod, "bias", None) is not None
+            or getattr(idx_mod, "bias", None) is not None
+        ):
+            self._w9_qkv_idx_state = -1
+            return False
+        wq = getattr(qkv_mod, "weight", None)
+        ws = getattr(qkv_mod, "weight_scale", None)
+        widx = getattr(idx_mod, "weight", None)
+        kernel = getattr(getattr(qkv_mod, "scheme", None), "kernel", None)
+        n_qkv = 2 * self.q_size + 2 * self.kv_size
+        if (
+            wq is None
+            or ws is None
+            or widx is None
+            or wq.dtype != torch.int8
+            or widx.dtype != torch.bfloat16
+            or wq.ndim != 2
+            or widx.ndim != 2
+            or wq.shape[1] != n_qkv
+            or widx.shape[1] != wq.shape[0]
+            or not wq.t().is_contiguous()
+            or kernel is None
+            or not hasattr(kernel, "can_use_prequantized_symmetric_dynamic")
+            or not kernel.can_use_prequantized_symmetric_dynamic(qkv_mod)
+        ):
+            self._w9_qkv_idx_state = -1
+            return False
+        n_idx = widx.shape[0]
+        if n_qkv % 64 != 0 or n_idx % 16 != 0 or (n_qkv + n_idx) % 16 != 0:
+            self._w9_qkv_idx_state = -1
+            return False
+
+        from vllm.model_executor.utils import replace_parameter
+
+        with torch.inference_mode(False), torch.no_grad():
+            wf = widx.data.float()
+            idx_s = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_(min=1e-12)
+            idx_q = (wf / idx_s).round().clamp_(-127.0, 127.0).to(torch.int8)
+            orig_s_shape = ws.data.shape
+            w_full_nk = torch.cat([wq.t().data, idx_q], dim=0).contiguous()
+            s_full = torch.cat([ws.data.reshape(n_qkv, 1), idx_s], dim=0).contiguous()
+            replace_parameter(
+                qkv_mod,
+                "weight",
+                torch.nn.Parameter(w_full_nk[:n_qkv].t(), requires_grad=False),
+            )
+            replace_parameter(
+                qkv_mod,
+                "weight_scale",
+                torch.nn.Parameter(
+                    s_full[:n_qkv].view(orig_s_shape), requires_grad=False
+                ),
+            )
+            self._w9_qkv_idx_w_kn = w_full_nk.t()
+            self._w9_qkv_idx_w_s = s_full
+            self._w9_n_qkv = n_qkv
+            if self._decode_arange_i32.device != w_full_nk.device:
+                self._decode_arange_i32 = self._decode_arange_i32.to(w_full_nk.device)
+        self._w9_qkv_idx_state = 1
+        return True
+
+    def _get_w8a8_qg_weights(
+        self, ensure_init: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Return zero-copy (w_kn[:, :2*q_size], w_s[:2*q_size]) for W8A8 Q+gate GEMM."""
+        n_qg = 2 * self.q_size
+        if self.fuse_indexer_projection:
+            qkv_mod = getattr(self, "qkv_proj", None)
+            if (
+                getattr(self, "tp_size", 1) != 1
+                or qkv_mod is None
+                or getattr(qkv_mod, "bias", None) is not None
+            ):
+                return None
+            wq = getattr(qkv_mod, "weight", None)
+            ws = getattr(qkv_mod, "weight_scale", None)
+            kernel = getattr(getattr(qkv_mod, "scheme", None), "kernel", None)
+            if (
+                wq is None
+                or ws is None
+                or wq.dtype != torch.int8
+                or ws.dtype != torch.float32
+                or wq.ndim != 2
+                or wq.shape[1] < n_qg
+                or not wq.t().is_contiguous()
+                or ws.numel() != wq.shape[1]
+                or not ws.is_contiguous()
+                or kernel is None
+                or not hasattr(kernel, "can_use_prequantized_symmetric_dynamic")
+                or not kernel.can_use_prequantized_symmetric_dynamic(qkv_mod)
+            ):
+                return None
+            if self._decode_arange_i32.device != wq.device:
+                if ensure_init and not torch.cuda.is_current_stream_capturing():
+                    self._decode_arange_i32 = self._decode_arange_i32.to(wq.device)
+                else:
+                    return None
+            return wq[:, :n_qg], ws.view(-1, 1)[:n_qg]
+        if ensure_init and getattr(self, "_w9_qkv_idx_state", 0) == 0:
+            self._ensure_fused_qkv_idx_w8a8()
+        if (
+            getattr(self, "_w9_qkv_idx_state", 0) <= 0
+            or n_qg > getattr(self, "_w9_n_qkv", 0)
+            or self._w9_qkv_idx_w_kn is None
+            or self._w9_qkv_idx_w_s is None
+        ):
+            return None
+        return self._w9_qkv_idx_w_kn[:, :n_qg], self._w9_qkv_idx_w_s[:n_qg]
+
+    def can_use_skip_topk_fast(
+        self,
+        num_tokens: int,
+        positions: torch.Tensor,
+        hidden_dtype: torch.dtype,
+        *,
+        check_ctx: bool = True,
+        ensure_init: bool = False,
+    ) -> bool:
+        """Return True when MTP s2..sk (skip_topk=True) can skip dead KV/indexer writes."""
+        if (
+            os.environ.get("VLLM_METAX_MTP_SKIP_DEAD_KV", "0") == "0"
+            or not getattr(self.indexer, "skip_topk", False)
+            or not self.attn_output_gate
+            or self.num_heads != 16
+            or self.head_dim != 256
+            or num_tokens <= 0
+            or num_tokens > 128
+            or hidden_dtype != torch.bfloat16
+            or self.q_norm.weight.dtype != torch.bfloat16
+            or not self.q_norm.weight.is_contiguous()
+        ):
+            return False
+        pos_1d = (
+            positions[0]
+            if (positions.ndim == 2 and positions.shape[0] == 3)
+            else positions
+        )
+        if (
+            pos_1d.ndim != 1
+            or pos_1d.shape[0] != num_tokens
+            or not pos_1d.is_contiguous()
+            or pos_1d.dtype not in (torch.int32, torch.int64)
+        ):
+            return False
+        cs = getattr(self.rotary_emb, "cos_sin_cache", None)
+        if (
+            cs is None
+            or cs.ndim != 2
+            or not cs.is_contiguous()
+            or cs.dtype not in (torch.bfloat16, torch.float32)
+            or cs.shape[-1] not in (64, 128)
+        ):
+            return False
+        qg_weights = self._get_w8a8_qg_weights(ensure_init=ensure_init)
+        if qg_weights is None or self._decode_arange_i32.device != pos_1d.device:
+            return False
+        from vllm_metax.ops.c550_qwen4_ops import (
+            get_qwen4_c550_ops,
+            is_w9_full_decode_ctx,
+        )
+
+        ext = get_qwen4_c550_ops()
+        if ext is None or not hasattr(ext, "qsa_q_norm_rope_only_c550"):
+            return False
+        if check_ctx and not is_w9_full_decode_ctx():
+            return False
+        return True
+
+    @eager_break_during_capture
+    def _run_qsa_skip_topk_fast(
+        self,
+        query: torch.Tensor,
+        output_gate: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            output.zero_()
+            return
+        main_metadata = cast(FlashAttentionMetadata, metadata[self.layer_name])
+        if self.kv_cache.numel() == 0:
+            raise RuntimeError("QSA main K/V cache is not bound")
+        num_tokens = main_metadata.num_actual_tokens
+        impl = cast(Qwen4ExpQSAFlashAttentionImpl, self.impl)
+        impl.forward_qsa_pruned(
+            self,
+            query[:num_tokens],
+            self.kv_cache,
+            main_metadata,
+            output[:num_tokens],
+            logical_indices=self.topk_indices_buffer[:num_tokens],
+            token_to_req=self._decode_arange_i32[:num_tokens],
+            output_gate=output_gate[:num_tokens],
+        )
+        if num_tokens < output.shape[0]:
+            output[num_tokens:].zero_()
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        prune_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
-        if self.fuse_indexer_projection:
-            qkv, projected_qk = qkv.split(
-                [2 * self.q_size + 2 * self.kv_size, self.index_qk_size], dim=-1
+        if getattr(self, "_w9_qkv_idx_state", 0) == 0:
+            self._ensure_fused_qkv_idx_w8a8()
+        if (
+            prune_indices is None
+            and hidden_states.ndim == 2
+            and self.can_use_skip_topk_fast(
+                hidden_states.shape[0],
+                positions,
+                hidden_states.dtype,
+                ensure_init=not torch.cuda.is_current_stream_capturing(),
             )
-        else:
-            projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
+        ):
+            from vllm import _custom_ops as _vops
+            from vllm_metax.model_executor.layers.quantization import (
+                _python_api_ops as _mctlass_ops,
+            )
+            from vllm_metax.ops.c550_qwen4_ops import get_qwen4_c550_ops
+
+            num_tokens = hidden_states.shape[0]
+            qg_pair = self._get_w8a8_qg_weights(ensure_init=False)
+            assert qg_pair is not None
+            qg_w_kn, qg_w_s = qg_pair
+            pos_1d = (
+                positions[0]
+                if (positions.ndim == 2 and positions.shape[0] == 3)
+                else positions
+            )
+            x_q, x_s, _ = _vops.scaled_int8_quant(
+                hidden_states.contiguous(), None, None, symmetric=True
+            )
+            qg = _mctlass_ops.cutlass_scaled_mm(
+                x_q,
+                qg_w_kn,
+                scale_a=x_s,
+                scale_b=qg_w_s,
+                out_dtype=hidden_states.dtype,
+                bias=None,
+            )
+            query = qg.new_empty(num_tokens, self.num_heads, self.head_dim)
+            gate = torch.empty_like(query)
+            ext = get_qwen4_c550_ops()
+            assert ext is not None
+            cs = self.rotary_emb.cos_sin_cache
+            ext.qsa_q_norm_rope_only_c550(
+                qg,
+                pos_1d,
+                cs,
+                self.q_norm.weight,
+                query,
+                gate,
+                float(self.q_norm.variance_epsilon),
+                int(cs.shape[-1] // 2),
+            )
+            attn_output = qg.new_empty(num_tokens, self.num_heads, self.head_dim)
+            self._run_qsa_skip_topk_fast(query, gate, attn_output)
+            output, _ = self.o_proj(attn_output.view(num_tokens, -1))
+            return output
+        used_fused_qkv_idx = False
+        if (
+            not self.fuse_indexer_projection
+            and getattr(self, "_w9_qkv_idx_state", 0) > 0
+            and hidden_states.ndim == 2
+            and 0 < hidden_states.shape[0] <= 128
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from vllm_metax.ops.c550_qwen4_ops import is_w9_full_decode_ctx
+
+            if is_w9_full_decode_ctx():
+                from vllm import _custom_ops as _vops
+                from vllm_metax.model_executor.layers.quantization import (
+                    _python_api_ops as _mctlass_ops,
+                )
+
+                x_q, x_s, _ = _vops.scaled_int8_quant(
+                    hidden_states.contiguous(), None, None, symmetric=True
+                )
+                fused_out = _mctlass_ops.cutlass_scaled_mm(
+                    x_q,
+                    self._w9_qkv_idx_w_kn,
+                    scale_a=x_s,
+                    scale_b=self._w9_qkv_idx_w_s,
+                    out_dtype=hidden_states.dtype,
+                    bias=None,
+                )
+                n_qkv = self._w9_n_qkv
+                qkv = fused_out[:, :n_qkv]
+                projected_qk = fused_out[:, n_qkv:]
+                used_fused_qkv_idx = True
+        if not used_fused_qkv_idx:
+            qkv, _ = self.qkv_proj(hidden_states)
+            if self.fuse_indexer_projection:
+                qkv, projected_qk = qkv.split(
+                    [2 * self.q_size + 2 * self.kv_size, self.index_qk_size], dim=-1
+                )
+            else:
+                idx_proj = self.indexer.index_qk_proj
+                if (
+                    getattr(idx_proj, "bias", None) is None
+                    and getattr(idx_proj, "weight", None) is not None
+                    and idx_proj.weight.dtype == torch.bfloat16
+                    and idx_proj.weight.shape == (640, 2048)
+                    and hidden_states.ndim == 2
+                    and os.environ.get("VLLM_METAX_QSA_INDEX_QK_SPLITK", "1") != "0"
+                ):
+                    from vllm_metax.models.qwen4_exp.metax.ops.qsa import (
+                        qsa_index_qk_proj_decode_splitk,
+                    )
+
+                    projected_qk = qsa_index_qk_proj_decode_splitk(
+                        hidden_states, idx_proj.weight
+                    )
+                else:
+                    projected_qk, _ = idx_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
         if not self.use_fused_qsa_prepare:
             q, k, v, gate = self._project_qkv_gate(qkv, positions)
@@ -966,7 +1329,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             # Norm/RoPE/gate and the K/V cache write happen inside _run_qsa.
             query = key = value = gate = None
-        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+        out_rows = prune_indices.shape[0] if prune_indices is not None else num_tokens
+        attn_output = qkv.new_empty(out_rows, self.num_heads, self.head_dim)
         self._run_qsa(
             projected_qk,
             positions,
@@ -976,8 +1340,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             attn_output,
             gate,
             qkv,
+            prune_indices=prune_indices,
         )
-        flat_output = attn_output.view(num_tokens, -1)
+        flat_output = attn_output.view(out_rows, -1)
         output, _ = self.o_proj(flat_output)
         return output
 

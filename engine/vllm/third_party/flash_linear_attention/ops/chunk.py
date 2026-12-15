@@ -8,9 +8,11 @@
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
 
+import os
 import torch
 
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
+from .index import prepare_chunk_indices
 from .chunk_o import chunk_fwd_o
 from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from .cumsum import chunk_local_cumsum
@@ -18,6 +20,28 @@ from .l2norm import l2norm_fwd
 from .solve_tril import solve_tril
 from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard
 from .wy_fast import recompute_w_u_fwd
+
+
+
+_GDN_WY_FUSED_FN = None
+_GDN_WY_FUSED_CHECKED = False
+
+
+def _get_gdn_wy_fused_fn():
+    global _GDN_WY_FUSED_FN, _GDN_WY_FUSED_CHECKED
+    if not _GDN_WY_FUSED_CHECKED:
+        _GDN_WY_FUSED_CHECKED = True
+        try:
+            from vllm_metax.ops.c550_qwen4_ops import (
+                get_gdn_prefill_c550_ops,
+            )
+
+            ext = get_gdn_prefill_c550_ops()
+            if ext is not None and hasattr(ext, "gdn_wy_fused_64_v2b_c550"):
+                _GDN_WY_FUSED_FN = ext.gdn_wy_fused_64_v2b_c550
+        except Exception:
+            _GDN_WY_FUSED_FN = None
+    return _GDN_WY_FUSED_FN
 
 
 def chunk_gated_delta_rule_fwd(
@@ -34,30 +58,64 @@ def chunk_gated_delta_rule_fwd(
     chunk_offsets: torch.Tensor | None = None,
     core_attn_out: torch.Tensor | None = None,
 ):
-    g = chunk_local_cumsum(
-        g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
-    )
-    # obtain WY representation. u is actually the new v.
-    A = chunk_scaled_dot_kkt_fwd(
-        k=k,
-        beta=beta,
-        g=g,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        output_dtype=torch.float32,
-    )
-    A = solve_tril(
-        A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
-    )
-    w, u = recompute_w_u_fwd(
-        k=k,
-        v=v,
-        beta=beta,
-        A=A,
-        g_cumsum=g,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
+    _wy_fused_done = False
+    A = None
+    if (
+        FLA_CHUNK_SIZE == 64
+        and k.shape[-1] == 128
+        and v.shape[-1] == 128
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and g.dtype == torch.float32
+        and beta.dtype == torch.float32
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and g.is_contiguous()
+        and beta.is_contiguous()
+        and v.shape[-2] % k.shape[-2] == 0
+        and (cu_seqlens is None or cu_seqlens.dtype == torch.int32)
+        and os.environ.get("VLLM_METAX_GDN_WY_FUSED_C550", "1") != "0"
+    ):
+        _ci_wy = chunk_indices
+        if cu_seqlens is not None and _ci_wy is None:
+            _ci_wy = prepare_chunk_indices(cu_seqlens, 64)
+        _nt_wy = ((k.shape[1] + 63) >> 6) if cu_seqlens is None else len(_ci_wy)
+        if _nt_wy <= 64 and (_ci_wy is None or _ci_wy.dtype == torch.int32):
+            _wy_fn = _get_gdn_wy_fused_fn()
+            if _wy_fn is not None:
+                _g_out = torch.empty_like(g)
+                w = k.new_empty(k.shape[0], k.shape[1], v.shape[-2], 128)
+                u = torch.empty_like(v)
+                _wy_fn(k, v, g, beta, _g_out, w, u, cu_seqlens, _ci_wy, _nt_wy, k.shape[1])
+                g = _g_out
+                chunk_indices = _ci_wy
+                _wy_fused_done = True
+
+    if not _wy_fused_done:
+        g = chunk_local_cumsum(
+            g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+        )
+        # obtain WY representation. u is actually the new v.
+        A = chunk_scaled_dot_kkt_fwd(
+            k=k,
+            beta=beta,
+            g=g,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=torch.float32,
+        )
+        A = solve_tril(
+            A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
+        )
+        w, u = recompute_w_u_fwd(
+            k=k,
+            v=v,
+            beta=beta,
+            A=A,
+            g_cumsum=g,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
@@ -227,6 +285,68 @@ def chunk_gated_delta_rule(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if not torch.is_grad_enabled():
+        if not q.is_contiguous():
+            q = q.contiguous()
+        if not k.is_contiguous():
+            k = k.contiguous()
+        if not v.is_contiguous():
+            v = v.contiguous()
+        if not g.is_contiguous():
+            g = g.contiguous()
+        if not beta.is_contiguous():
+            beta = beta.contiguous()
+        if initial_state is not None and not initial_state.is_contiguous():
+            initial_state = initial_state.contiguous()
+        dev = q.device
+        dev_idx = dev.index
+        need_dev_ctx = not (
+            dev.type == "cuda"
+            and dev_idx is not None
+            and dev_idx == torch.cuda.current_device()
+        )
+        if need_dev_ctx:
+            with torch.accelerator.device_index(dev_idx):
+                if use_qk_l2norm_in_kernel:
+                    q = l2norm_fwd(q)
+                    k = l2norm_fwd(k)
+                _, o, _, final_state, _, _, _ = chunk_gated_delta_rule_fwd(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    scale=scale,
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    cu_seqlens=cu_seqlens,
+                    chunk_indices=chunk_indices,
+                    chunk_offsets=chunk_offsets,
+                    core_attn_out=core_attn_out,
+                )
+        else:
+            if use_qk_l2norm_in_kernel:
+                q = l2norm_fwd(q)
+                k = l2norm_fwd(k)
+            _, o, _, final_state, _, _, _ = chunk_gated_delta_rule_fwd(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                core_attn_out=core_attn_out,
+            )
+        if core_attn_out is not None:
+            assert q.dtype == o.dtype, "Incompatible dtype for inplace computation"
+        if o.dtype != q.dtype:
+            o = o.to(q.dtype)
+        return o, final_state
     o, final_state = ChunkGatedDeltaRuleFunction.apply(
         q,
         k,
