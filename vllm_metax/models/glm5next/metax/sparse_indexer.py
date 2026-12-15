@@ -813,6 +813,15 @@ def sparse_attn_indexer_kpool(
             if dcp_world_size > 1
             else max_pool_len
         )
+        # Only pass varlen request indices when speculative decoding actually
+        # supplies multiple query tokens per request (num_decode_tokens >
+        # num_decodes); single-token draft/plain steps stay on DeepGEMM's
+        # specialized next_n=1 flat_walk_kv256 path.
+        varlen_indices = (
+            decode_metadata.indices
+            if num_decode_tokens > attn_metadata_narrowed.num_decodes
+            else None
+        )
         logits = _paged_mqa_logits_by_dtype(
             # --------------------------------------
             # Note(Metax): fp8_paged_mqa_logits only support fp8
@@ -824,6 +833,7 @@ def sparse_attn_indexer_kpool(
             decode_metadata.schedule_metadata,
             max_model_len=decode_max_pool_len,
             clean_logits=False,
+            indices=varlen_indices,
         )
         num_rows = logits.shape[0]
         # kpool: logits are pool-granular -> select topk_tokens//kpool pools,

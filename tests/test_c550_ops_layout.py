@@ -10,6 +10,7 @@ from pathlib import Path
 from vllm_metax.ops import (
     _build,
     c550_decode_ops,
+    c550_int8_paged_mqa,
     c550_moe_kda_ops,
     c550_prefill_ops,
     moe,
@@ -39,6 +40,7 @@ def test_expected_ops_csrc_files_present() -> None:
         "common/c550_primitives.cuh",
         "attention/mla/masked_mha_ctk64.cu",
         "c550_decode_ops.cu",
+        "c550_int8_paged_mqa.cu",
         "c550_moe_kda_ops.cu",
     ):
         assert (OPS_CSRC_DIR / rel).is_file(), f"Missing relocated kernel: {rel}"
@@ -56,6 +58,14 @@ def test_domain_facades_reexport_exact_callables() -> None:
         is c550_prefill_ops.is_prefill_masked_int8_bitmap_enabled
     )
     assert mla.load_masked_mha_ctk64_ext is _build.load_masked_mha_ctk64_ext
+    assert (
+        mla.try_fast_int8_paged_mqa_logits
+        is c550_int8_paged_mqa.try_fast_int8_paged_mqa_logits
+    )
+    assert (
+        mla.can_use_fast_int8_paged_mqa_logits
+        is c550_int8_paged_mqa.can_use_fast_int8_paged_mqa_logits
+    )
 
     # Attention - Linear family
     assert (
