@@ -53,10 +53,10 @@ python tools/kernvane.py serve \
 
 ## Profile Definitions
 
-| Profile | `KERNVANE_SAGE21_INT8_KV_656` | `max-num-batched-tokens` | `gpu-memory-utilization` | `block-size` | Speculative / Admission |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`sage21-agent-tp8`** | `1` | `4096` | `0.90` (`0.88` with Mooncake) | `256` (enforced) | Dynamic MTP `[[1,4,4],[5,16,3]]`, `--max-num-active-seqs 16` |
-| **`sage21-prefill-tp8`** | `1` | `16384` | `0.85` | `256` (enforced) | Off by default |
+| Profile | `KERNVANE_SAGE21_INT8_KV_656` | `max-num-batched-tokens` | `gpu-memory-utilization` | `block-size` | Prefix Retention | Speculative / Admission |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`sage21-agent-tp8`** | `1` | `4096` | `0.90` (`0.88` with Mooncake) | `256` (enforced, aligned to `1280`) | `1280` | Dynamic MTP `[[1,4,4],[5,16,3]]`, `--max-num-active-seqs 16` |
+| **`sage21-prefill-tp8`** | `1` | `16384` | `0.85` | `256` (enforced) | default (`0`) | Off by default |
 
 Both profiles also set `--tensor-parallel-size 8`, `--trust-remote-code`,
 `--max-model-len 524288`, `--kv-cache-dtype fp8_ds_mla`,
@@ -76,6 +76,7 @@ Measured on `Sage-S2.1-Flash-W8A8-NoLA` with INT8 656B KV (`fp8_ds_mla` +
 | Dynamic MTP `[[1,4,4],[5,16,3]]` | `C=1: 171.4 tok/s` (`ITL P99 21.7 ms`), `C=4: 123.3`, `C=8: 104.9`, `C=16: 71.9`, `0` errors | **Included** |
 | `--max-num-active-seqs 16` + disable access logs | `C=32` burst stays smooth (`53.8 tok/s/req`, `0` preemptions / `0` errors) | **Included** |
 | Mooncake 256 GB DRAM (`--mooncake-dram-gb 32`) | 4 × 463K (`1.85M > 1.49M` HBM) cold `67.0–68.1 s` -> DRAM reload **`10.51–12.36 s` (`5.5x–6.4x`)**; adds `kv_both` flush tail latency under mixed storm (`ITL P99 942 ms`, `Max 5.4 s`) | **Opt-in flag** |
+| `--prefix-cache-retention-interval 1280` (vs `0` / `5120` under `chunk=4096`) | Retains all chunk-end Mamba/KDA checkpoints (~every 4K tokens; GPU KV capacity unchanged at `1,332,107` tokens). Fixes #41 `64K` partial-prefix cliff: shared `58,880–61,440` jumps from **`0` hits (`6.27–6.42 s`)** -> `46,080` (`2.06–2.22 s` at `5120`) -> **`57,600` hits (`0.95–1.13 s`, `5.7x–6.6x` faster at `1280`)**; shared `16,384` jumps `0 -> 11,520`; `8K` shared `5,120` jumps `2,560 -> 3,840` (`1.02 -> 0.47 s`) | **Included (`1280`)** |
 | `--long-prefill-token-threshold 2048 --long-prefill-token-threshold-adaptive` | Degraded 4-injection mixed storm vs plain `4096`: Decode `27.1 -> 20.1 tok/s` (`-26%`), ITL P99 `507.7 -> 866.7 ms` (`+71%`), `22K/44K` TTFT `1.6x–2.2x` slower | **Excluded** |
 | `--block-size 64` | Hybrid KDA alignment still raises page size to `1,152` tokens and triggers `mcDeepGemm` assertion failure (`kv_cache.size(1) == block_kv`) | **Blocked by guardrail** |
 | `--enable-mamba-shared-prefix-checkpoint` | No gain under `block-size 256` (aligned block equals Mamba block `1,280`); 4-sibling branch TTFT `1.280 s` vs `1.117 s` | **Excluded** |

@@ -37,6 +37,7 @@ def test_sage21_agent_tp8_pure_hbm_defaults():
     assert kv._get_cli_flag_value(flags, "--max-num-batched-tokens") == "4096"
     assert kv._get_cli_flag_value(flags, "--gpu-memory-utilization") == "0.90"
     assert kv._get_cli_flag_value(flags, "--max-num-active-seqs") == "16"
+    assert kv._get_cli_flag_value(flags, "--prefix-cache-retention-interval") == "1280"
     assert "--enable-prefix-caching" in flags
     assert "--async-scheduling" in flags
     assert "--disable-log-requests" in flags
@@ -114,6 +115,30 @@ def test_sage21_rejects_non_256_block_size_with_int8_kv():
     kv = _load_kernvane_tool()
     with pytest.raises(ValueError, match="requires --block-size 256"):
         kv.apply_serve_profile("sage21-agent-tp8", ["--block-size", "64"], {})
+
+
+def test_sage21_retention_interval_override_and_guardrail():
+    kv = _load_kernvane_tool()
+    flags, _, _ = kv.apply_serve_profile(
+        "sage21-agent-tp8", ["--prefix-cache-retention-interval", "5120"], {}
+    )
+    assert kv._get_cli_flag_value(flags, "--prefix-cache-retention-interval") == "5120"
+
+    flags_zero, _, _ = kv.apply_serve_profile(
+        "sage21-agent-tp8", ["--prefix-cache-retention-interval=0"], {}
+    )
+    assert (
+        kv._get_cli_flag_value(flags_zero, "--prefix-cache-retention-interval") == "0"
+    )
+
+    with pytest.raises(ValueError, match="multiple of the 1280-token"):
+        kv.apply_serve_profile(
+            "sage21-agent-tp8", ["--prefix-cache-retention-interval", "4096"], {}
+        )
+    with pytest.raises(ValueError, match="multiple of the 1280-token"):
+        kv.apply_serve_profile(
+            "sage21-agent-tp8", ["--prefix-cache-retention-interval", "-1280"], {}
+        )
 
 
 def test_unknown_profile_rejected():
