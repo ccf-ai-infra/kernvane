@@ -222,6 +222,45 @@ def test_w8a8_moe_w2_and_w13_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "k,n,m,expected",
+    [
+        (2048, 1024, 1, True),
+        (2048, 1024, 2, False),
+        (2048, 1024, 3, False),
+        (2048, 1024, 4, False),
+        # Neither dimension alone should narrow the existing fast path.
+        (2048, 512, 4, True),
+        (4096, 1024, 4, True),
+        (4096, 512, 4, True),
+        (4096, 512, 5, False),
+    ],
+)
+def test_w13_shape_dispatch(
+    monkeypatch: pytest.MonkeyPatch, k: int, n: int, m: int, expected: bool
+) -> None:
+    monkeypatch.setenv("KERNVANE_C550_FAST_DECODE_OPS", "1")
+    monkeypatch.setenv("KERNVANE_C550_FAST_MOE_W8A8_W13", "1")
+    experts, topk, bm = 256, 8, 16
+    routed = m * topk
+    args = (
+        _FakeCudaTensor((m, k), torch.int8),
+        _FakeCudaTensor((experts, n, k), torch.int8),
+        _FakeCudaTensor((routed, n), torch.bfloat16),
+        _FakeCudaTensor((m, 1), torch.float32),
+        _FakeCudaTensor((experts, n, 1), torch.float32),
+        None,
+        _FakeCudaTensor((routed * bm,), torch.int32),
+        _FakeCudaTensor((routed,), torch.int32),
+        _FakeCudaTensor((1,), torch.int32),
+        topk,
+        False,
+    )
+    assert ops_mod.can_use_fast_w8a8_moe_w13(*args) is expected
+    monkeypatch.setenv("KERNVANE_C550_FAST_MOE_W8A8_W13", "0")
+    assert not ops_mod.can_use_fast_w8a8_moe_w13(*args)
+
+
 def test_kda_recurrent_guards() -> None:
     def _check_n(n_seqs: int) -> bool:
         t = n_seqs * 4
