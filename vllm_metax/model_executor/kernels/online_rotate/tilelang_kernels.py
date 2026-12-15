@@ -3,13 +3,13 @@
 """Final fused TileLang Hadamard implementation for wave64 GPUs."""
 
 import math
-
-import torch
-import tilelang
-import tilelang.language as T
 from collections.abc import Callable
 
-from .autotune import get_hadamard_configs, supply_hadamard_inputs
+import tilelang
+import tilelang.language as T
+import torch
+
+from .autotune import get_hadamard_configs
 from .utils import (
     GEMM_HADAMARD_ORDERS,
     is_pow2,
@@ -18,11 +18,6 @@ from .utils import (
 )
 
 
-@tilelang.autotune(
-    configs=get_hadamard_configs,
-    supply_prog=supply_hadamard_inputs,
-    skip_check=True,
-)
 @tilelang.jit(
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
@@ -192,6 +187,31 @@ def make_hadamard_kernel(
 _KERNEL_CACHE: dict[tuple[int, int, int, bool, str, int], Callable] = {}
 
 
+def _select_default_hadamard_config(
+    hidden_size: int,
+    base_order: int,
+    inverse: bool,
+    tilelang_dtype: str,
+    gemm_order: int,
+) -> dict[str, int | str]:
+    """Select the deterministic optimal Wave64 Hadamard kernel config.
+
+    Avoids ``@tilelang.autotune`` spawning benchmark daemon sub-threads whose
+    thread-local CUDA/MACA device defaults to GPU 0, which caused non-zero TP
+    ranks to contend on GPU 0's MACA queue allocator during TP8 cold start.
+    """
+    configs = get_hadamard_configs(
+        hidden_size,
+        base_order,
+        inverse,
+        dtype=tilelang_dtype,
+        gemm_order=gemm_order,
+    )
+    if configs:
+        return configs[0]
+    return {"num_threads": 256, "mma_rows": 0, "gemm_policy": "square"}
+
+
 def hadamard(
     x: torch.Tensor,
     sign: torch.Tensor,
@@ -237,12 +257,22 @@ def hadamard(
     )
     with torch.cuda.device(x.device):
         if key not in _KERNEL_CACHE:
-            _KERNEL_CACHE[key] = make_hadamard_kernel.compile(
+            cfg = _select_default_hadamard_config(
                 hidden_size,
                 base_order,
                 inverse,
                 tilelang_dtype,
+                gemm_order,
+            )
+            _KERNEL_CACHE[key] = make_hadamard_kernel(
+                hidden_size,
+                base_order,
+                inverse,
+                tilelang_dtype,
+                num_threads=int(cfg["num_threads"]),
                 gemm_order=gemm_order,
+                mma_rows=int(cfg["mma_rows"]),
+                gemm_policy=str(cfg["gemm_policy"]),
                 device_id=device_id,
             )
 

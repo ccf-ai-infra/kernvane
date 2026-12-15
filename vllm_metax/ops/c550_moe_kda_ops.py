@@ -9,7 +9,7 @@ inputs fall outside the verified fast-path regime.
 
 Environment controls (all default to ``1`` unless ``KERNVANE_C550_FAST_DECODE_OPS=0``):
 - ``KERNVANE_C550_FAST_MOE_W8A8_W2``: zero-padding active-block sdot4 MoE w2 (K=256, num_valid <= 64)
-- ``KERNVANE_C550_FAST_MOE_W8A8_W13``: zero-padding active-block sdot4 MoE w13 (K % 2048 == 0, M <= 4)
+- ``KERNVANE_C550_FAST_MOE_W8A8_W13``: sdot4 MoE w13 (M <= 4; M == 1 for K=2048, N=1024)
 - ``KERNVANE_C550_FAST_RMSNORM_GATED``: HalfWave32 BF16 D=128 FusedRMSNormGated (and Triton prefill fallback)
 - ``KERNVANE_C550_FAST_KDA_RECURRENT``: Wave64 KDA recurrent decode (N <= 4 or N >= 12)
 - ``KERNVANE_C550_FAST_KDA_BMM``: KDA ``f_b_proj + g_b_proj`` batched ``torch.bmm`` fusion (M <= 64)
@@ -41,6 +41,9 @@ DEFAULT_SO_PATH = Path(__file__).resolve().parent / "_c550_moe_kda_ops.so"
 MAX_RMSNORM_GATED_NATIVE_ROWS = 2048
 MAX_MOE_W2_VALID_TOKENS = 64
 MAX_MOE_W13_M = 4
+# (K, N) -> row cap. At 2048x1024 only M=1 consistently beats mctlassEx.
+# Use shape metadata only; reading active expert counts would synchronize.
+_W13_MAX_M_BY_KN = {(2048, 1024): 1}
 MAX_KDA_BMM_TOKENS = 64
 
 _LIB: Any = None
@@ -536,10 +539,9 @@ def can_use_fast_w8a8_moe_w13(
     if not ok or bm != 16 or K <= 0 or (K % 2048) != 0:
         return False
     m = a.size(0)
+    max_m = _W13_MAX_M_BY_KN.get((K, N), MAX_MOE_W13_M)
     num_valid = m * topk
-    return (
-        0 < m <= MAX_MOE_W13_M and a_scales.numel() == m and c.numel() == num_valid * N
-    )
+    return 0 < m <= max_m and a_scales.numel() == m and c.numel() == num_valid * N
 
 
 def try_fast_w8a8_moe_gemm(

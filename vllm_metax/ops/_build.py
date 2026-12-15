@@ -33,6 +33,8 @@ DECODE_OPS_CSRC = CSRC_DIR / "c550_decode_ops.cu"
 DECODE_OPS_DEFAULT_SO = OPS_DIR / "_c550_decode_ops.so"
 MOE_KDA_CSRC = CSRC_DIR / "c550_moe_kda_ops.cu"
 MOE_KDA_DEFAULT_SO = OPS_DIR / "_c550_moe_kda_ops.so"
+PAGED_MQA_CSRC = CSRC_DIR / "c550_int8_paged_mqa.cu"
+PAGED_MQA_DEFAULT_SO = OPS_DIR / "_c550_int8_paged_mqa.so"
 MASKED_MHA_CSRC = CSRC_DIR / "attention" / "mla" / "masked_mha_ctk64.cu"
 
 
@@ -292,6 +294,9 @@ def main() -> None:
         "--moe-kda", action="store_true", help="Build _c550_moe_kda_ops"
     )
     parser.add_argument(
+        "--paged-mqa", action="store_true", help="Build _c550_int8_paged_mqa"
+    )
+    parser.add_argument(
         "--all", action="store_true", help="Build all native C550 libraries"
     )
     parser.add_argument(
@@ -301,8 +306,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    build_decode = args.all or args.decode or (not args.moe_kda)
+    any_specific = args.decode or args.moe_kda or args.paged_mqa
+    build_decode = args.all or args.decode or (not any_specific)
     build_moe_kda = args.all or args.moe_kda
+    build_paged_mqa = args.all or args.paged_mqa
 
     if build_decode:
         ext = build_decode_ops_ext(install=args.install)
@@ -318,6 +325,15 @@ def main() -> None:
         dest = DEFAULT_SO_PATH if args.install else None
         so_path = build_moe_kda_so(dest)
         print(f"Built MoE/KDA ops: {so_path}")
+    if build_paged_mqa:
+        from vllm_metax.ops.c550_int8_paged_mqa import (
+            DEFAULT_SO_PATH as PAGED_MQA_SO_PATH,
+            build_int8_paged_mqa_so,
+        )
+
+        dest = PAGED_MQA_SO_PATH if args.install else None
+        so_path = build_int8_paged_mqa_so(dest)
+        print(f"Built INT8 paged MQA ops: {so_path}")
 
 
 if __name__ == "__main__":

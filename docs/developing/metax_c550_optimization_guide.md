@@ -25,7 +25,7 @@ out-of-regime shapes transparently fall back to the vendor library.
 | Component | Module / Entry Point | Fast-Path Regime | Single-GPU Speedup | Default / Switch |
 | :--- | :--- | :--- | :--- | :--- |
 | W8A8 MoE `w2` (`sdot4` zero-padding) | `vllm_metax/ops/c550_moe_kda_ops.py` | `K=256, BM=16, topk=1, num_valid <= 64` (`M <= 8`) | **5.47x** (`M=1`), **2.68x** (`M=4`), **1.93x** (`M=8`); `M >= 16` (`num_valid >= 128`) falls back to `mctlassEx` | Default ON (`KERNVANE_C550_FAST_MOE_W8A8_W2`) |
-| W8A8 MoE `w13` (`sdot4` zero-padding) | `vllm_metax/ops/c550_moe_kda_ops.py` | `K % 2048 == 0, BM=16, topk > 1, M <= 4` | **2.12x** (`M=1`), **1.42x** (`M=4`) | Default ON (`KERNVANE_C550_FAST_MOE_W8A8_W13`) |
+| W8A8 MoE `w13` (`sdot4` zero-padding) | `vllm_metax/ops/c550_moe_kda_ops.py` | `K % 2048 == 0, BM=16, topk > 1, M <= 4`; only `M=1` at `(K,N)=(2048,1024)` | [Original measurements](https://github.com/ccf-ai-infra/kernvane/pull/19): **2.12x** (`M=1`), **1.42x** (`M=4`); shape-dependent | Default ON (`KERNVANE_C550_FAST_MOE_W8A8_W13`) |
 | `FusedRMSNormGated` (HalfWave32 + Triton) | `vllm_metax/registry/custom_ops/layernorm.py` | `D=128, BF16`: `mxcc` for `rows <= 2048`, Triton for `rows > 2048` | **12.0x** vs PyTorch (`1.27x` vs Triton) on Decode; **7.76x** on 8K Prefill | Default ON (`KERNVANE_C550_FAST_RMSNORM_GATED`) |
 | Wave64 KDA Recurrent Decode v3 | `vllm_metax/models/glm5next/metax/ops/third_party/kda/kernels.py` | `K=128, V=128, BF16`, `N <= 4` or `N >= 12` | **1.59x** (`C=1`), **1.11x** (`C=4`), **1.37x** (`C=16`) | Default ON (`KERNVANE_C550_FAST_KDA_RECURRENT`) |
 | KDA `f_b_proj + g_b_proj` `torch.bmm` | `vllm_metax/models/glm5next/common/kda.py` | `num_tokens <= 64`, matching BF16 bias-free weights | **1.20x–1.78x** (`M=4..32`) | Default ON (`KERNVANE_C550_FAST_KDA_BMM`) |
@@ -36,6 +36,14 @@ out-of-regime shapes transparently fall back to the vendor library.
 | Block-Skipping Masked MHA (`D=256`, CTK64, INT8 656B KV) | `vllm_metax/model_executor/layers/attention/_kernvane_prefill_int8_masked_serving.py` | Pure prefill `ctx <= 32768` (`ctx > 32768` falls back to absorbed MQA) | **+27.4%–46.9%** at 8K–32K; avoids 64K–480K bitmap regression | Default ON (`KERNVANE_PREFILL_MASKED_INT8_BITMAP`, cap `KERNVANE_PREFILL_MASKED_INT8_MAX_CTX=32768`) |
 | Fast Prefill Kernels (KDA KKT, `solve_tril`, mHC, MoE Sum) | `vllm_metax/ops/c550_prefill_ops.py` | Prefill chunks (`BT=64`, `T >= 256`, `hc_mult=4`) | **+8.1%–23.6%** E2E prefill at 64K–480K (zero Decode regression) | Default ON (`KERNVANE_C550_FAST_PREFILL_OPS`) |
 | Block-Skipping Masked MHA (`D=256`, CTK64, BF16 KV) | `vllm_metax/models/glm5next/metax/sage21_prefill_kernels.py` | BF16 Sparse MLA Prefill (`<= 48K` pure, `<= 64K` chunked) | **3.8x** vs padded sparse MQA at 8K | Opt-in (`KERNVANE_SAGE21_MASKED_MHA=1`) |
+
+For W13, `M` counts input rows, not requests. A single K3 request can use
+one row for drafting and four for verification. At `K=2048, N=1024` (Top-8),
+C550 graph replay favored `sdot4` at one row (26 vs 34 µs), but not at four
+(81 vs 61 µs with 32 active experts). Two rows depended on routing; three
+favored the library. Use shape metadata only, never a device read to count
+active experts. Setting `KERNVANE_C550_FAST_MOE_W8A8_W13=0` bypasses both
+the default and shape-specific fast paths.
 
 Set `KERNVANE_C550_FAST_DECODE_OPS=0` to disable all default-ON native C550
 decode ops globally, and `KERNVANE_C550_FAST_PREFILL_OPS=0` to disable all
