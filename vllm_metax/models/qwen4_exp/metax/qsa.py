@@ -69,7 +69,6 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_metax import envs as metax_envs
 from vllm_metax.models.qwen4_exp.common.qsa_cache import QSAForwardMetadata
-from vllm_metax.models.qwen4_exp.metax import model
 from vllm_metax.models.qwen4_exp.metax.indexer_qsa import QSAIndexer
 
 
@@ -645,6 +644,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if not getattr(config, "is_causal", True):
             raise NotImplementedError("Qwen4Exp QSA requires causal decoder attention")
 
+        # model imports this attention class at module scope.
+        from vllm_metax.models.qwen4_exp.metax import model
+
         self.config = config
         self.hidden_size = int(config.hidden_size)
         tp_size = get_tensor_model_parallel_world_size()
@@ -912,6 +914,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
+        # The indexer must update KV for all rows. Prune only the attention
+        # inputs below, after both main and side caches have been populated.
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,
@@ -919,7 +923,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             attn=self,
             qkv=qkv,
             slot_mapping=main_metadata.slot_mapping,
-            prune_indices=prune_indices,
         )
         if selected.shape != (num_tokens, self.indexer.packed_output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")

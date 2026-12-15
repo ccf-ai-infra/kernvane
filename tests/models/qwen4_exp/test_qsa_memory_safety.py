@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -700,6 +700,62 @@ def test_gpu_qsa_prefill_bf16_fallback_page_boundary(monkeypatch, optimized):
         max_seq_len=65,
     )
     assert out.tolist() == [[15], [16]]
+
+
+@pytest.mark.parametrize("prune", [False, True])
+def test_qsa_prunes_only_after_full_indexer_update(monkeypatch, prune):
+    from unittest.mock import Mock, create_autospec
+
+    from vllm_metax.models.qwen4_exp.metax import qsa
+
+    slots = torch.tensor([33, 1, 22, 11])
+    reqs = torch.tensor([0, 0, 1, 1])
+    main = SimpleNamespace(num_actual_tokens=4, slot_mapping=slots, max_query_len=2)
+    side = SimpleNamespace(num_actual_tokens=4, token_to_req=reqs)
+    ctx = SimpleNamespace(attn_metadata={"main": main, "side": side})
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    indices = torch.arange(12).reshape(4, 3)
+    query = torch.arange(4).reshape(4, 1)
+    gate = query + 10
+    indexer = create_autospec(MethodType(qsa.QSAIndexer.forward, object()))
+    indexer.raw_key_cache = SimpleNamespace(prefix="side")
+    indexer.packed_output_width = 3
+    indexer.return_value = indices, (query, gate)
+    layer = SimpleNamespace(
+        layer_name="main",
+        kv_cache=torch.ones(1),
+        topk_indices_buffer=indices,
+        indexer=indexer,
+        impl=Mock(),
+        _max_decode_query_len=4,
+    )
+    rows = torch.tensor([1, 3]) if prune else None
+    qsa.Qwen4ExpQSAAttention._run_qsa(
+        layer,
+        query,
+        query[:, 0],
+        None,
+        None,
+        None,
+        torch.empty(2 if prune else 4),
+        None,
+        query,
+        rows,
+    )
+    indexer.assert_called_once()
+    assert indexer.call_args.kwargs["slot_mapping"] is slots
+    assert indexer.call_args.args[2].shape[0] == 4
+    if prune:
+        layer.impl.forward_qsa.assert_not_called()
+        call = layer.impl.forward_qsa_pruned.call_args
+        assert torch.equal(call.args[1], query[rows])
+        assert torch.equal(call.kwargs["output_gate"], gate[rows])
+        assert torch.equal(call.kwargs["logical_indices"], indices[rows])
+        assert torch.equal(call.kwargs["token_to_req"], reqs[rows])
+    else:
+        layer.impl.forward_qsa_pruned.assert_not_called()
+        layer.impl.forward_qsa.assert_called_once()
+        assert layer.impl.forward_qsa.call_args.args[1] is query
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
