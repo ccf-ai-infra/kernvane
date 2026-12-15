@@ -52,6 +52,43 @@ from .utils import (
 logger = init_logger(__name__)
 
 
+def _dequantize_shared_expert_gate(
+    weights: Iterable[tuple[str, torch.Tensor]],
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """Dequantize MTP shared-expert gates stored as int8 despite being ignored."""
+    weight_suffix = ".mlp.shared_expert_gate.weight"
+    scale_suffix = f"{weight_suffix}_scale"
+    pending_weights: dict[str, torch.Tensor] = {}
+    pending_scales: dict[str, torch.Tensor] = {}
+    for name, tensor in weights:
+        if name.endswith(weight_suffix) and tensor.dtype == torch.int8:
+            scale_name = f"{name}_scale"
+            scale = pending_scales.pop(scale_name, None)
+            if scale is None:
+                pending_weights[name] = tensor
+                continue
+            quantized = tensor
+        elif name.endswith(scale_suffix):
+            weight_name = name.removesuffix("_scale")
+            quantized = pending_weights.pop(weight_name, None)
+            if quantized is None:
+                pending_scales[name] = tensor
+                continue
+            name = weight_name
+            scale = tensor
+        else:
+            yield name, tensor
+            continue
+        tensor = (quantized.float() * scale.float()).to(scale.dtype)
+        logger.warning("Dequantized ignored MTP weight %s during loading.", name)
+        yield name, tensor
+    unresolved = pending_weights.keys() | pending_scales.keys()
+    if unresolved:
+        raise ValueError(
+            f"Incomplete quantized MTP shared-expert gate tensors: {sorted(unresolved)}"
+        )
+
+
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,
@@ -198,6 +235,7 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             n_shared_experts=1,
             ckpt_prefix="mlp.shared_expert",
         )
+        weights = _dequantize_shared_expert_gate(weights)
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 

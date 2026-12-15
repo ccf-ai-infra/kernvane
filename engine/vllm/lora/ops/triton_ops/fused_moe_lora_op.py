@@ -445,9 +445,21 @@ def _run_fused_moe_lora_one_shot(
 
     # Devices with max shmem size less than 68KB can't support 3-stage
     # pipeline. Fall back to a 2-stage on such devices
-    if current_platform.is_cuda_alike():
+    if current_platform.is_cuda_alike() or current_platform.device_name == "maca":
         max_shmem_bytes = 68 * 1024
-        if get_max_shared_memory_bytes(device.index) < max_shmem_bytes:
+        if current_platform.device_name == "maca":
+            # MACA Triton validates against regular shared_memory_per_block (64KB)
+            # rather than opt-in shared memory (96KB).
+            try:
+                props = torch.cuda.get_device_properties(device.index)
+                avail_shmem = int(
+                    getattr(props, "shared_memory_per_block", 0) or (64 * 1024)
+                )
+            except Exception:
+                avail_shmem = 64 * 1024
+        else:
+            avail_shmem = get_max_shared_memory_bytes(device.index)
+        if avail_shmem < max_shmem_bytes:
             ns = min(ns, 2)
 
     # BLOCK_K choice: for hidden-sized K (≥256, i.e. the K=hidden_size

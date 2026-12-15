@@ -98,6 +98,12 @@ repos:
     exclude: ^tests/
     language: python
     types: [python]
+  - id: check-no-new-monkey-patches
+    name: Ban new monkey patches targeting engine/vllm
+    entry: python tools/pre_commit/check_no_new_monkey_patches.py
+    language: python
+    always_run: true
+    pass_filenames: false
     additional_dependencies: [regex]
   # Keep `suggestion` last
   - id: suggestion

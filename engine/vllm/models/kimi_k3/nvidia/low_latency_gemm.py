@@ -669,6 +669,8 @@ def _is_sm107() -> bool:
 
 def _low_latency_table() -> dict[tuple[int, int], ProjectionSpec] | None:
     """Measured dispatch table for the current device, or None if unsupported."""
+    if current_platform.device_name == "maca":
+        return None
     if _is_sm103() or _is_sm107():
         # SM107 reuses the SM103 table; see the module docstring.
         return KIMI_K3_PROJECTIONS

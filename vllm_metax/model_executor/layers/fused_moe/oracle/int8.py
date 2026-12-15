@@ -15,17 +15,14 @@ from vllm_metax.model_executor.layers.fused_moe.all2all_utils import (
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
+    int8_w8a8_moe_quant_config,
+    int8_w8a16_moe_quant_config,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
 )
-
-from vllm_metax.patch.bugfix.int8_w8a8.int8_moe_config import (
-    int8_w8a8_moe_quant_config,
-)
-from vllm.model_executor.layers.fused_moe.config import int8_w8a16_moe_quant_config
 
 from vllm.model_executor.layers.fused_moe.oracle.int8 import (
     logger,

@@ -8,13 +8,11 @@ import pytest
 
 import vllm_metax.patch.bugfix  # noqa: F401
 import vllm_metax.patch.enhancement  # noqa: F401
-import vllm_metax.patch.models  # noqa: F401
 
 
 PATCH_ROOT = Path(__file__).parents[2] / "vllm_metax" / "patch"
 PATCH_MODULES = sorted(
-    "vllm_metax."
-    + ".".join(path.relative_to(PATCH_ROOT.parent).with_suffix("").parts)
+    "vllm_metax." + ".".join(path.relative_to(PATCH_ROOT.parent).with_suffix("").parts)
     for path in PATCH_ROOT.rglob("*.py")
     if path.name != "__init__.py" and "template" not in path.parts
 )
@@ -53,29 +51,39 @@ def test_scheduler_schedule_is_plugin_replacement():
     assert Scheduler.schedule is pp_batch_balance._schedule_with_pp_balance
 
 
-def test_speculative_config_override_is_plugin_replacement():
+def test_speculative_config_override_supports_dict_inheritance_in_tree():
     from vllm.config.speculative import SpeculativeConfig
-    from vllm_metax.patch.bugfix import draft_config_overrides
 
-    assert (
-        SpeculativeConfig.hf_config_override.__module__
-        == draft_config_overrides.__name__
-    )
+    composed = SpeculativeConfig.compose_draft_hf_overrides({"num_hidden_layers": 2})
+    assert callable(composed)
 
 
-def test_group_coordinator_patch_uses_maca_collective_policy():
+def test_group_coordinator_disables_all_gather_on_maca():
     from vllm.distributed.parallel_state import GroupCoordinator
-    from vllm_metax.patch.bugfix import parallel_state
+    from vllm.platforms import current_platform
 
-    assert (
-        GroupCoordinator._should_use_all_gather.__module__
-        == parallel_state.__name__
-    )
+    if current_platform.device_name == "maca":
+        assert (
+            GroupCoordinator._should_use_all_gather(
+                None,
+                "x",
+                16,
+                object(),
+                None,  # type: ignore[arg-type]
+            )
+            is False
+        )
 
 
 def test_lora_kernel_bounds_wrapper_is_installed():
     from vllm.lora.ops.triton_ops import fused_moe_lora_op as upstream
     from vllm_metax.patch.bugfix import fused_moe_lora_expert_bounds as plugin
 
-    assert upstream._run_fused_moe_lora_small_batch is plugin._run_fused_moe_lora_small_batch
-    assert upstream._fused_moe_lora_small_batch_kernel is plugin._fused_moe_lora_small_batch_kernel
+    assert (
+        upstream._run_fused_moe_lora_small_batch
+        is plugin._run_fused_moe_lora_small_batch
+    )
+    assert (
+        upstream._fused_moe_lora_small_batch_kernel
+        is plugin._fused_moe_lora_small_batch_kernel
+    )
