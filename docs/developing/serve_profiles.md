@@ -1,0 +1,81 @@
+# Kernvane Serve Profiles (`tools/kernvane.py serve --profile`)
+
+Named serving presets bundle validated 8× MetaX C550 serving flags and required
+environment variables so operators do not have to maintain long CLI invocations
+manually. Explicit flags passed after `--` and explicit environment variables
+always override profile defaults.
+
+Inspect any resolved command before launching with `--dry-run`.
+
+## Quick Start
+
+### 1. Single-Node 8× C550 Interactive / Coding-Agent Serving (Pure HBM, `1.49M` KV)
+
+Recommended when total active session context fits inside GPU HBM
+(`1,493,426 tokens` / `2.85x` 512K sessions). Keeps mixed-batch Decode stream
+stalls capped at `508 ms` with zero `>= 1 s` freezes:
+
+```bash
+python tools/kernvane.py serve \
+  --model /path/to/Sage-S2.1-Flash-W8A8 \
+  --port 8100 \
+  --profile sage21-agent-tp8
+```
+
+### 2. Single-Node 8× C550 Multi-512K Rotation (+ Mooncake 256 GB Local DRAM)
+
+Recommended when 4+ long-context sessions (`> 1.5M` total tokens) rotate on one
+node. Adding `--mooncake-dram-gb 32` automatically lowers
+`--gpu-memory-utilization` from `0.90` to `0.88` (leaving safe headroom during
+463K+ prefills) and strips incompatible `expandable_segments` settings from
+`PYTORCH_CUDA_ALLOC_CONF`:
+
+```bash
+python tools/kernvane.py serve \
+  --model /path/to/Sage-S2.1-Flash-W8A8 \
+  --port 8100 \
+  --profile sage21-agent-tp8 \
+  --mooncake-dram-gb 32
+```
+
+### 3. Disaggregated Prefill-Only or Offline Long-Context Batching
+
+Uses `--max-num-batched-tokens 16384` and `--gpu-memory-utilization 0.85` for
+maximum cold long-context prefill throughput when no interactive Decode shares
+the node:
+
+```bash
+python tools/kernvane.py serve \
+  --model /path/to/Sage-S2.1-Flash-W8A8 \
+  --port 8100 \
+  --profile sage21-prefill-tp8
+```
+
+## Profile Definitions
+
+| Profile | `KERNVANE_SAGE21_INT8_KV_656` | `max-num-batched-tokens` | `gpu-memory-utilization` | `block-size` | Speculative / Admission |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`sage21-agent-tp8`** | `1` | `4096` | `0.90` (`0.88` with Mooncake) | `256` (enforced) | Dynamic MTP `[[1,4,4],[5,16,3]]`, `--max-num-active-seqs 16` |
+| **`sage21-prefill-tp8`** | `1` | `16384` | `0.85` | `256` (enforced) | Off by default |
+
+Both profiles also set `--tensor-parallel-size 8`, `--trust-remote-code`,
+`--max-model-len 524288`, `--kv-cache-dtype fp8_ds_mla`,
+`--enable-prefix-caching`, `--async-scheduling`,
+`--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`,
+`--disable-log-requests`, and `--disable-uvicorn-access-log`.
+
+## Empirical Verification Summary (8× MetaX C550, TP8)
+
+Measured on `Sage-S2.1-Flash-W8A8-NoLA` with INT8 656B KV (`fp8_ds_mla` +
+`KERNVANE_SAGE21_INT8_KV_656=1`) and default-ON C550 Decode + Prefill ops:
+
+| Knob Tested | Measured Outcome | Decision in `sage21-agent-tp8` |
+| :--- | :--- | :---: |
+| `--max-num-batched-tokens 4096` (vs `16384`) | GPU KV `596.9K -> 1,112.6K` (`+86.4%`); mixed-batch `C=8` ITL P99 `1,670.4 -> 508.0 ms` (`-3.29x`), `>= 1 s` stalls `32 -> 0` | **Included** |
+| `--gpu-memory-utilization 0.90` (with `4096` chunk) | GPU KV `1,112.6K -> 1,493.4K` (`2.85x` 512K, `+150%` vs `16384 @ 0.85`), `0` OOM across 334K cold + `C=32` burst; tight (`65.28/65.54 GiB`) under Mooncake 463K -> `0.88` when Mooncake enabled | **Included (`0.90` / `0.88`)** |
+| Dynamic MTP `[[1,4,4],[5,16,3]]` | `C=1: 171.4 tok/s` (`ITL P99 21.7 ms`), `C=4: 123.3`, `C=8: 104.9`, `C=16: 71.9`, `0` errors | **Included** |
+| `--max-num-active-seqs 16` + disable access logs | `C=32` burst stays smooth (`53.8 tok/s/req`, `0` preemptions / `0` errors) | **Included** |
+| Mooncake 256 GB DRAM (`--mooncake-dram-gb 32`) | 4 × 463K (`1.85M > 1.49M` HBM) cold `67.0–68.1 s` -> DRAM reload **`10.51–12.36 s` (`5.5x–6.4x`)**; adds `kv_both` flush tail latency under mixed storm (`ITL P99 942 ms`, `Max 5.4 s`) | **Opt-in flag** |
+| `--long-prefill-token-threshold 2048 --long-prefill-token-threshold-adaptive` | Degraded 4-injection mixed storm vs plain `4096`: Decode `27.1 -> 20.1 tok/s` (`-26%`), ITL P99 `507.7 -> 866.7 ms` (`+71%`), `22K/44K` TTFT `1.6x–2.2x` slower | **Excluded** |
+| `--block-size 64` | Hybrid KDA alignment still raises page size to `1,152` tokens and triggers `mcDeepGemm` assertion failure (`kv_cache.size(1) == block_kv`) | **Blocked by guardrail** |
+| `--enable-mamba-shared-prefix-checkpoint` | No gain under `block-size 256` (aligned block equals Mamba block `1,280`); 4-sibling branch TTFT `1.280 s` vs `1.117 s` | **Excluded** |
