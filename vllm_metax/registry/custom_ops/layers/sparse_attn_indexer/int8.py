@@ -417,6 +417,11 @@ def sparse_attn_indexer_int8(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        varlen_indices = (
+            decode_metadata.indices
+            if num_decode_tokens > attn_metadata_narrowed.num_decodes
+            else None
+        )
         logits = int8_paged_mqa_logits(
             # --------------------------------------
             # Note(Metax): int8_paged_mqa_logits only support int8
@@ -428,7 +433,7 @@ def sparse_attn_indexer_int8(
             decode_metadata.schedule_metadata,
             max_model_len=max_model_len,
             clean_logits=False,
-            indices=decode_metadata.indices,
+            indices=varlen_indices,
         )
         num_rows = logits.shape[0]
         if candidate_blocks is not None:

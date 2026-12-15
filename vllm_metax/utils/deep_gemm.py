@@ -653,6 +653,21 @@ def int8_paged_mqa_logits(
         Logits tensor of shape [B * next_n, max_model_len], dtype
         `torch.float32`.
     """
+    from vllm_metax.ops.c550_int8_paged_mqa import try_fast_int8_paged_mqa_logits
+
+    fast_logits = try_fast_int8_paged_mqa_logits(
+        q,
+        kv_cache,
+        weights,
+        context_lens,
+        block_tables,
+        max_model_len,
+        clean_logits=clean_logits,
+        indices=indices,
+    )
+    if fast_logits is not None:
+        return fast_logits
+
     _lazy_init()
     if _int8_paged_mqa_logits_impl is None:
         return _missing()
