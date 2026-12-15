@@ -64,6 +64,7 @@ def _paged_mqa_logits_by_dtype(
     schedule_metadata: torch.Tensor,
     max_model_len: int,
     clean_logits: bool,
+    indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if q.dtype in (torch.bfloat16, torch.float16):
         return bf16_paged_mqa_logits(
@@ -86,6 +87,7 @@ def _paged_mqa_logits_by_dtype(
             schedule_metadata,
             max_model_len,
             clean_logits=clean_logits,
+            indices=indices,
         )
     return fp8_paged_mqa_logits(
         q,
