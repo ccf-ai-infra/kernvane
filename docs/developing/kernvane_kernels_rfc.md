@@ -36,7 +36,7 @@ flowchart TD
 ### Layer 1 — Domain Kernel Modules (`csrc/<domain>/`)
 
 | Domain | Kernel File | Target Models / Workloads | Verified C550 Pure-CG Benefit |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `attention` | `int8_paged_mqa.cu` | Sage-S2.1, GLM-5.1/5.2/5.3, DeepSeek-V3.2/V4 (`H=32/64`, MTP `next_n=1..5`) | `-6.04 ms` (`1.69×`) on 61L GLM-5.2; `-3.05 ms` (`1.24×`) on 61L DS-V3.2; `-0.90 ms` (`1.59×`) on 11L Sage21 480K |
 | `attention` | `sparse_mla_int8_decode.cu` | Sparse MLA INT8 656B KV (`H=8/16`, `T<=65535`) | Lowers mixed-batch peak VRAM 3.75 GiB → 128 MB, accelerates decode |
 | `attention` | `masked_mha_ctk64.cu` | Sparse prefill block-skipping INT8 MHA | Eliminates empty-block prefill work |
