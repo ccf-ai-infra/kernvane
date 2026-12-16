@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Bank-conflict-free 32-bank LDS addressing helpers for MetaX C550/C600.
+// Prefer layout.cuh (Layout2D / Swizzle<B,M,S> / LdsTile) for new kernels.
 #pragma once
 
 #include <cstdint>
+
+#include "layout.cuh"
 
 namespace kernvane_kernels {
 

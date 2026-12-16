@@ -20,9 +20,10 @@
 //
 // Hardware design ("One-Page-Per-Wave, 4-KV-Tile MMA Reuse"):
 //   - Each wave64 owns one 64-token KV page per iteration, loading all 64
-//     tokens into b_frag[4][8] via a wave-private 2.1 KB stride-33 LDS buffer
-//     (0-way bank conflicts, zero cross-wave __syncthreads() in KV page loop).
-//   - Group Q is staged once per request group into stride-33 s_q.
+//     tokens into b_frag[4][8] via a wave-private 2.0 KB Swizzle<4,1,4> LDS
+//     tile (0-way bank conflicts on 16L/32L reads & 64-bit uint2 writes, zero
+//     padding bytes, zero cross-wave __syncthreads() in KV page loop).
+//   - Group Q is staged once per request group into Swizzle<4,1,4> LdsTile s_q.
 //   - Computes 4 independent 16x16x16 INT8 MMAs (__builtin_mxc_mma_16x16x16i8)
 //     per Q fragment + packed FLOAT2 __builtin_mxc_pk_fma_f32 epilogue.
 //   - Safety: zero spin-waits, zero cross-CTA synchronization.
@@ -33,36 +34,23 @@
 #include <cmath>
 #include <cstdint>
 
+#include "arch.cuh"
+#include "layout.cuh"
+
 namespace {
 
-using i32x4 = __NATIVE_VECTOR__(4, int32_t);
-using f32x2 = __NATIVE_VECTOR__(2, float);
+using kernvane_kernels::f32x2;
+using kernvane_kernels::i32x4;
+using kernvane_kernels::LdsTile;
+using kernvane_kernels::MmaAtom_Wave64_16x16x16_I8;
+using kernvane_kernels::mma_16x16x16_i8;
+using kernvane_kernels::pk_fma_f32;
+using kernvane_kernels::Swizzle128B_I32_Wave64;
 
 constexpr int BLOCK_KV = 64;
-constexpr int STRIDE_I32 =
-    33;  // Odd stride -> 0-way bank conflict on write & read
 constexpr int MAX_GRPS = 256;  // Max coalesced request groups (covers M <= 256)
 constexpr int MAX_GRP_N =
     5;  // Supports up to MTP k=4 (next_n=5) in one KV pass
-
-__device__ __forceinline__ i32x4 mma_16x16x16_i8(int32_t q_frag, int32_t k_frag,
-                                                 i32x4 acc) {
-#if defined(__MACA_ARCH__) && __MACA_ARCH__ < 1500
-  return __builtin_mxc_mma_16x16x16i8(q_frag, k_frag, acc);
-#else
-  (void)q_frag;
-  (void)k_frag;
-  return acc;
-#endif
-}
-
-__device__ __forceinline__ f32x2 pk_fma(f32x2 a, f32x2 b, f32x2 c) {
-#if defined(__MACA_ARCH__)
-  return __builtin_mxc_pk_fma_f32(a, b, c);
-#else
-  return f32x2{a[0] * b[0] + c[0], a[1] * b[1] + c[1]};
-#endif
-}
 
 template <int NUM_HEADS, int WAVES_PER_CTA>
 __global__
@@ -84,21 +72,28 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
   constexpr int H_TILES = NUM_HEADS / 16;
   constexpr int THREADS = WAVES_PER_CTA * 64;
 
+  using Mma = MmaAtom_Wave64_16x16x16_I8;
+  using QTile = LdsTile<int32_t, MAX_GRP_N * NUM_HEADS, 32,
+                        Swizzle128B_I32_Wave64>;
+  using KTile = LdsTile<int32_t, 16, 32, Swizzle128B_I32_Wave64>;
+
   const int tid = threadIdx.x;
   const int wave_id = tid >> 6;
   const int lane = tid & 63;
-  const int g = lane >> 4;  // 0..3
-  const int r = lane & 15;  // 0..15
+  const int g = Mma::lane_g(lane);  // 0..3
+  const int r = Mma::lane_r(lane);  // 0..15
 
   const int cta_id = blockIdx.x;
   const int num_ctas = gridDim.x;
 
-  // Shared memory layout:
-  //   H=32, W=4: 21120 + 640 + 8448 + 2320 = 32,528 B (2 CTAs/AP = 8 waves/AP)
-  //   H=64, W=8: 42240 + 1280 + 16896 + 2320 = 62,736 B (1 CTA/AP = 8 waves/AP)
-  __shared__ int32_t s_q[MAX_GRP_N * NUM_HEADS][STRIDE_I32];
+  // Shared memory layout (zero padding via Swizzle128B_I32_Wave64):
+  //   H=32, W=4: 20480 + 640 + 8192 + 2320 = 31,632 B (2 CTAs/AP = 8 waves/AP)
+  //   H=64, W=8: 40960 + 1280 + 16384 + 2320 = 60,944 B (1 CTA/AP = 8 waves/AP)
+  __shared__ alignas(16) int32_t s_q_raw[QTile::STORAGE_ELEMS];
   __shared__ float s_w[MAX_GRP_N][NUM_HEADS];
-  __shared__ int32_t s_k[WAVES_PER_CTA][16][STRIDE_I32];
+  __shared__ alignas(16) int32_t s_k_raw[WAVES_PER_CTA][KTile::STORAGE_ELEMS];
+  QTile s_q(s_q_raw);
+  KTile s_k(s_k_raw[wave_id]);
 
   __shared__ int16_t s_grp_qstart[MAX_GRPS];
   __shared__ int16_t s_grp_btrow[MAX_GRPS];
@@ -262,10 +257,8 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
         int qrow = idx >> 3;
         int qcol = (idx & 7) * 4;
         uint4 v = q_u4[idx];
-        s_q[qrow][qcol + 0] = static_cast<int32_t>(v.x);
-        s_q[qrow][qcol + 1] = static_cast<int32_t>(v.y);
-        s_q[qrow][qcol + 2] = static_cast<int32_t>(v.z);
-        s_q[qrow][qcol + 3] = static_cast<int32_t>(v.w);
+        s_q.store_vec<uint2>(qrow, qcol + 0, make_uint2(v.x, v.y));
+        s_q.store_vec<uint2>(qrow, qcol + 2, make_uint2(v.z, v.w));
       }
 
       const int total_w = cur_grp_n * NUM_HEADS;
@@ -309,26 +302,18 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
 
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-          s_k[wave_id][k_ld_row][k_ld_c4 + 0] =
-              static_cast<int32_t>(ld_lo[t].x);
-          s_k[wave_id][k_ld_row][k_ld_c4 + 1] =
-              static_cast<int32_t>(ld_lo[t].y);
-          s_k[wave_id][k_ld_row][k_ld_c4 + 2] =
-              static_cast<int32_t>(ld_lo[t].z);
-          s_k[wave_id][k_ld_row][k_ld_c4 + 3] =
-              static_cast<int32_t>(ld_lo[t].w);
-          s_k[wave_id][k_ld_row][k_ld_c4 + 4] =
-              static_cast<int32_t>(ld_hi[t].x);
-          s_k[wave_id][k_ld_row][k_ld_c4 + 5] =
-              static_cast<int32_t>(ld_hi[t].y);
-          s_k[wave_id][k_ld_row][k_ld_c4 + 6] =
-              static_cast<int32_t>(ld_hi[t].z);
-          s_k[wave_id][k_ld_row][k_ld_c4 + 7] =
-              static_cast<int32_t>(ld_hi[t].w);
+          s_k.store_vec<uint2>(k_ld_row, k_ld_c4 + 0,
+                               make_uint2(ld_lo[t].x, ld_lo[t].y));
+          s_k.store_vec<uint2>(k_ld_row, k_ld_c4 + 2,
+                               make_uint2(ld_lo[t].z, ld_lo[t].w));
+          s_k.store_vec<uint2>(k_ld_row, k_ld_c4 + 4,
+                               make_uint2(ld_hi[t].x, ld_hi[t].y));
+          s_k.store_vec<uint2>(k_ld_row, k_ld_c4 + 6,
+                               make_uint2(ld_hi[t].z, ld_hi[t].w));
           __syncwarp(0xffffffffffffffffULL);
 #pragma unroll
           for (int k = 0; k < 8; ++k) {
-            b_frag[t][k] = s_k[wave_id][r][k * 4 + g];
+            b_frag[t][k] = s_k(Mma::a_coord_i32(lane, k));
           }
           __syncwarp(0xffffffffffffffffULL);
         }
@@ -349,11 +334,12 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
 
 #pragma unroll
         for (int ht = 0; ht < H_TILES; ++ht) {
-          const int qrow = n * NUM_HEADS + ht * 16 + r;
+          const int q_base = n * NUM_HEADS + ht * 16;
           int32_t a_frag[8];
 #pragma unroll
           for (int k = 0; k < 8; ++k) {
-            a_frag[k] = s_q[qrow][k * 4 + g];
+            const auto ac = Mma::a_coord_i32(lane, k);
+            a_frag[k] = s_q(q_base + ac.row, ac.col);
           }
 
           i32x4 acc0 = {0, 0, 0, 0};
@@ -370,8 +356,9 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
             acc3 = mma_16x16x16_i8(af, b_frag[3][k], acc3);
           }
 
+          const auto c0 = Mma::c_coord(lane, 0);
           const float4 wv =
-              *reinterpret_cast<const float4*>(&s_w[n][ht * 16 + g * 4]);
+              *reinterpret_cast<const float4*>(&s_w[n][ht * 16 + c0.row]);
           const float w_arr[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
@@ -385,8 +372,8 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
                 static_cast<float>(acc2[e] > 0 ? acc2[e] : 0),
                 static_cast<float>(acc3[e] > 0 ? acc3[e] : 0),
             };
-            sum_lo = pk_fma(r_lo, wp, sum_lo);
-            sum_hi = pk_fma(r_hi, wp, sum_hi);
+            sum_lo = pk_fma_f32(r_lo, wp, sum_lo);
+            sum_hi = pk_fma_f32(r_hi, wp, sum_hi);
           }
         }
 

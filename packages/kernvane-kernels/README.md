@@ -7,7 +7,7 @@ Standalone, DeepGEMM-style MetaX C550 (`xcore1000`) / C600 (`xcore1500`) native 
 - **Zero framework lock-in**: depends only on PyTorch + `mxcc` (usable from Kernvane, SGLang, or standalone PyTorch scripts).
 - **Recursive SHA-256 JIT & prebuilt verification**: hashes `.cu` plus all local `#include "..."` headers with `flock`-safe multi-rank builds.
 - **CUDAGraph-safe host-metadata dispatch**: zero `.item()` / D2H sync; every operator encodes its Pure-CUDAGraph verified C550 win envelope and falls back cleanly outside it.
-- **Layer-0 C550 primitives (`csrc/common/`)**: `arch.cuh` (`sdot4`, `mma_16x16x16`, `pk_fma_f32`, BF16 pack/unpack), `wave64_reduce.cuh`, `lds_swizzle.cuh`, `watchdog.cuh`.
+- **Layer-0 C550 primitives (`csrc/common/`)**: `arch.cuh` (`sdot4`, `mma_16x16x16`, `pk_fma_f32`, BF16 pack/unpack), `layout.cuh` (CuTe-lite `Layout2D`, `Swizzle<B,M,S>`, `LdsTile`, Wave64 `MmaAtom`), `wave64_reduce.cuh`, `lds_swizzle.cuh`, `watchdog.cuh`.
 
 ## Operators
 
