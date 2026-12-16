@@ -6,7 +6,13 @@ from __future__ import annotations
 
 import argparse
 
-from kernvane_kernels.ops import int8_paged_mqa
+from kernvane_kernels.ops import int8_paged_mqa, kda_decode, radix_topk
+
+_ALL_OPS = (
+    int8_paged_mqa,
+    radix_topk,
+    kda_decode,
+)
 
 
 def main() -> None:
@@ -25,9 +31,10 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.cmd == "build" and args.all:
-        dest = int8_paged_mqa.LIBRARY.prebuilt_path if args.install else None
-        out = int8_paged_mqa.LIBRARY.build(dest)
-        print(f"Built {int8_paged_mqa.OP_NAME}: {out}")
+        for mod in _ALL_OPS:
+            dest = mod.LIBRARY.prebuilt_path if args.install else None
+            out = mod.LIBRARY.build(dest)
+            print(f"Built {mod.OP_NAME}: {out}")
 
 
 if __name__ == "__main__":

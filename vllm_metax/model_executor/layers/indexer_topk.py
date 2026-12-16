@@ -341,7 +341,9 @@ class SparseIndexerTopk(torch.nn.Module):
             topk_indices.copy_(indices)
         else:
             assert backend == "per_row", f"unknown topk backend: {backend}"
-            self._per_row(logits, seq_lens, next_n, topk_indices, topk_tokens)
+            self._per_row(
+                logits, seq_lens, next_n, topk_indices, topk_tokens, max_seq_len
+            )
 
     @staticmethod
     def _per_row(
@@ -350,7 +352,20 @@ class SparseIndexerTopk(torch.nn.Module):
         next_n: int,
         topk_indices: torch.Tensor,
         topk_tokens: int,
+        max_seq_len: int | None = None,
     ) -> None:
+        from vllm_metax.ops._kernvane_kernels import get_kernvane_kernels
+
+        kk = get_kernvane_kernels()
+        if kk is not None and kk.try_wave64_radix_topk(
+            logits,
+            seq_lens,
+            topk_indices,
+            topk_tokens,
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+        ):
+            return
         ops.top_k_per_row_decode(
             logits,
             next_n,
