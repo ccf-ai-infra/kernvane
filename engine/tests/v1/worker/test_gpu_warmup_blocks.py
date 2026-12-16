@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The V2 warmup must reserve the KV blocks the scheduler would reserve.
 
@@ -38,7 +39,8 @@ NUM_SPEC_STEPS = 3
 
 # `warmup_kernels` ends on `torch.accelerator.synchronize()`.
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="warmup synchronizes on the accelerator"
+    not current_platform.is_cuda_alike(),
+    reason="warmup synchronizes on the accelerator",
 )
 
 
@@ -381,3 +383,52 @@ def test_num_lookahead_tokens_without_speculation():
     config = _config_without_post_init(None)
 
     assert config.num_lookahead_tokens == 0
+
+
+def test_warmup_exercises_chunked_continuation_and_stochastic_top_p():
+    """Verify warmup exercises >index_topk 2-chunk prefill and model-dtype top-p."""
+    runner = _make_runner([_attention_group(), _mamba_group("align")], NUM_SPEC_STEPS)
+    runner.max_model_len = 8192
+    runner.scheduler_config = SimpleNamespace(
+        max_num_seqs=4, max_num_batched_tokens=4096
+    )
+    runner.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=runner.kv_cache_config.kv_cache_groups,
+        num_blocks=4096,
+    )
+    runner.model_config = SimpleNamespace(
+        get_vocab_size=lambda: 64,
+        hf_text_config=SimpleNamespace(index_topk=2048),
+    )
+
+    seen_continuation_over_topk = False
+    seen_mixed_step = False
+    seen_penalty_free_top_p = False
+
+    def _record_execute(out):
+        nonlocal seen_continuation_over_topk, seen_mixed_step, seen_penalty_free_top_p
+        for req in out.scheduled_new_reqs:
+            sp = req.sampling_params
+            if (
+                sp is not None
+                and sp.temperature > 0
+                and sp.top_p < 1.0
+                and sp.frequency_penalty == 0.0
+                and sp.presence_penalty == 0.0
+                and sp.repetition_penalty == 1.0
+            ):
+                seen_penalty_free_top_p = True
+        cached = out.scheduled_cached_reqs
+        if cached.req_ids and out.scheduled_new_reqs:
+            seen_mixed_step = True
+        for i, rid in enumerate(cached.req_ids):
+            comp = cached.num_computed_tokens[i]
+            sched = out.num_scheduled_tokens.get(rid, 0)
+            if comp > 0 and sched > runner.decode_query_len and comp + sched > 2048:
+                seen_continuation_over_topk = True
+
+    warmup_kernels(runner, _record_execute, lambda _g=None: None)
+
+    assert seen_continuation_over_topk
+    assert seen_mixed_step
+    assert seen_penalty_free_top_p

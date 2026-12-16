@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
@@ -245,6 +246,9 @@ def warmup_kernels(
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+        _warmup_chunked_prefill_and_stochastic_sampling(
+            model_runner, worker_execute_model, worker_sample_tokens
+        )
     finally:
         model_runner.adaptive_verification = adaptive_verification
         if adaptive_sampling:
@@ -475,3 +479,327 @@ def _warmup_kernels(
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
     torch.accelerator.synchronize()
+
+
+def _warmup_chunked_prefill_and_stochastic_sampling(
+    model_runner: GPUModelRunner,
+    worker_execute_model: Callable[[SchedulerOutput], Any],
+    worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+) -> None:
+    """Warm continuation chunked prefill, sparse-MLA (>index_topk), mixed
+    prefill+decode, and model-dtype stochastic (top_p / MTP) kernels.
+
+    ``_warmup_kernels`` only prefills ``decode_query_len + 1`` tokens in a
+    single chunk with penalty-bearing FP32 or greedy sampling. As a result,
+    first-request production traffic with long/chunked prompts or ordinary
+    ``temperature > 0, top_p < 1`` sampling triggers runtime Triton JIT
+    compilation spikes (KDA chunk prefill, initial-state gather, sparse-MLA
+    kpool/masked-gather, mixed-batch conv1d/recurrent decode, and model-dtype
+    top-p / rejection sampling).
+    """
+    if (
+        model_runner.vllm_config.is_mm_encoder_only
+        or model_runner.is_pooling_model
+        or model_runner.is_encoder_decoder
+    ):
+        return
+
+    num_spec_steps = model_runner.num_speculative_steps
+    decode_query_len = model_runner.decode_query_len
+    max_batched = model_runner.scheduler_config.max_num_batched_tokens
+    max_model_len = model_runner.max_model_len
+    hf_text_config = getattr(model_runner.model_config, "hf_text_config", None)
+    index_topk = int(getattr(hf_text_config, "index_topk", 0) or 0)
+
+    kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
+    kv_cache_specs = [g.kv_cache_spec for g in kv_cache_groups]
+    block_count = _warmup_block_counter(model_runner)
+    block_tables = getattr(model_runner, "block_tables", None)
+    null_blocks = block_tables is not None and (
+        block_tables.redirect_writes_to_null_block
+    )
+    avail_blocks = max(0, model_runner.kv_cache_config.num_blocks - 1)
+
+    # Pick a 2-chunk prefill whose total length exceeds index_topk (when sparse
+    # indexing is enabled) and KDA/Mamba chunk size (64), while fitting within
+    # max_num_batched_tokens, max_model_len, and available KV blocks.
+    # Use non-16/non-256-aligned chunk2/mixed lengths (515, 131, 67) so Triton
+    # compiles the generic non-divisible and sub-block-tail specializations
+    # (KDA KKT/l2norm, kpool tail seed, BuildPrefillChunkMetadataKernel).
+    decode_margin = 4 * decode_query_len + 4
+    min_chunk = max(16, decode_query_len + 1)
+    candidates: list[tuple[int, int]] = []
+    if index_topk > 0:
+        candidates.append(
+            (min(max_batched, max(256, index_topk)), min(max_batched, 515))
+        )
+    candidates.append((min(max_batched, 256), min(max_batched, 131)))
+    candidates.append((min(max_batched, 64), min(max_batched, 67)))
+
+    chunk1_len = 0
+    chunk2_len = 0
+    mixed_prefill_len = 0
+    for c1, c2 in candidates:
+        if c1 < min_chunk or c2 < min_chunk:
+            continue
+        if c1 + c2 + decode_margin > max_model_len:
+            continue
+        req0_max_blocks = sum(
+            block_count(c1 + c2 + 3 * decode_query_len, s) for s in kv_cache_specs
+        )
+        mp_len = 0
+        req1_max_blocks = 0
+        if (
+            model_runner.max_num_reqs >= 2
+            and max_batched >= decode_query_len + min_chunk
+            and min_chunk + decode_margin <= max_model_len
+        ):
+            mp_len = min(131, max_batched - decode_query_len)
+            req1_max_blocks = sum(
+                block_count(mp_len + 2 * decode_query_len, s) for s in kv_cache_specs
+            )
+        if not null_blocks and req0_max_blocks + req1_max_blocks > avail_blocks:
+            if not null_blocks and req0_max_blocks <= avail_blocks:
+                mp_len = 0
+                req1_max_blocks = 0
+            else:
+                continue
+        chunk1_len, chunk2_len, mixed_prefill_len = c1, c2, mp_len
+        break
+
+    if chunk1_len == 0:
+        # Tiny config (e.g., unit tests): still warm model-dtype stochastic
+        # sampling with a minimal single-chunk prompt if blocks allow.
+        fallback_len = min(max_batched, decode_query_len + 1)
+        if fallback_len + decode_margin > max_model_len:
+            return
+        req0_max_blocks = sum(
+            block_count(fallback_len + 3 * decode_query_len, s) for s in kv_cache_specs
+        )
+        if not null_blocks and req0_max_blocks > avail_blocks:
+            return
+        chunk1_len = fallback_len
+
+    # Penalty-free stochastic params keep logits in model dtype (e.g. BF16)
+    # while exercising top-p and stochastic MTP rejection sampling kernels.
+    stochastic_params = SamplingParams(
+        max_tokens=4,
+        temperature=0.7,
+        top_p=0.95,
+        watermarking=False,
+    )
+    greedy_params = SamplingParams(
+        max_tokens=4,
+        temperature=0.0,
+        watermarking=False,
+    )
+
+    # Collect distinct speculative step counts configured for dynamic MTP
+    # (e.g. k=4 and k=3) so mixed/decode rejection kernels warm every k.
+    spec_step_variants: list[int] = [num_spec_steps]
+    spec_cfg = getattr(model_runner, "speculative_config", None)
+    per_bs = getattr(spec_cfg, "num_speculative_tokens_per_batch_size", None)
+    if num_spec_steps > 0 and isinstance(per_bs, (list, tuple)):
+        for entry in per_bs:
+            if isinstance(entry, (list, tuple)) and len(entry) == 3:
+                k = int(entry[2])
+                if 1 <= k <= num_spec_steps and k not in spec_step_variants:
+                    spec_step_variants.append(k)
+
+    next_block_id = 1
+
+    def _alloc_blocks(num_blocks: int) -> list[int]:
+        nonlocal next_block_id
+        return list(range(next_block_id, next_block_id := next_block_id + num_blocks))
+
+    req0_id = "_warmup_chunked_0_"
+    req1_id = "_warmup_chunked_1_"
+    req2_id = "_warmup_chunked_2_"
+    active_req_ids: set[str] = set()
+    total_prompt_len = chunk1_len + chunk2_len
+    prompt0_ids = list(range(total_prompt_len))
+
+    req0_held = [block_count(chunk1_len, s) for s in kv_cache_specs]
+    req0_computed = 0
+    req0_outputs = 0
+
+    model_runner.kv_connector.set_disabled(True)
+    try:
+        # Step 1: Chunk 1 prefill (fresh state; partial when chunk2_len > 0).
+        active_req_ids.add(req0_id)
+        step1_out = SchedulerOutput.make_empty()
+        step1_out.num_spec_tokens_to_schedule = num_spec_steps
+        step1_out.scheduled_new_reqs = [
+            NewRequestData.from_request(
+                Request(req0_id, prompt0_ids, stochastic_params, None),
+                block_ids=tuple(_alloc_blocks(n) for n in req0_held),
+                prefill_token_ids=prompt0_ids,
+            )
+        ]
+        step1_out.num_scheduled_tokens = {req0_id: chunk1_len}
+        step1_out.total_num_scheduled_tokens = chunk1_len
+        worker_execute_model(step1_out)
+        worker_sample_tokens(None)
+        req0_computed = chunk1_len
+        if chunk2_len == 0:
+            req0_outputs = 1
+
+        # Step 2: Chunk 2 continuation prefill (has_initial_state=True and
+        # kv_len > index_topk, non-aligned tail), sampling in model dtype.
+        if chunk2_len > 0:
+            after_c2 = [block_count(total_prompt_len, s) for s in kv_cache_specs]
+            deltas_c2 = [a - h for a, h in zip(after_c2, req0_held)]
+            req0_held = after_c2
+
+            cached_c2 = CachedRequestData.make_empty()
+            cached_c2.req_ids = [req0_id]
+            cached_c2.num_computed_tokens = [req0_computed]
+            cached_c2.num_output_tokens = [0]
+            cached_c2.new_block_ids = [
+                tuple(_alloc_blocks(n) for n in deltas_c2) if any(deltas_c2) else None
+            ]
+            step2_out = SchedulerOutput.make_empty()
+            step2_out.num_spec_tokens_to_schedule = num_spec_steps
+            step2_out.scheduled_cached_reqs = cached_c2
+            step2_out.num_scheduled_tokens = {req0_id: chunk2_len}
+            step2_out.total_num_scheduled_tokens = chunk2_len
+            worker_execute_model(step2_out)
+            worker_sample_tokens(None)
+            req0_computed = total_prompt_len
+            req0_outputs = 1
+
+        # Step 3: Mixed prefill + stochastic decode (req0 stochastic + req1
+        # greedy prefill), warming mixed-batch conv1d/recurrent decode and
+        # mixed greedy+stochastic model-dtype sampling.
+        req1_held: list[int] = []
+        req1_computed = 0
+        req1_outputs = 0
+        if mixed_prefill_len > 0:
+            after_dec = [
+                block_count(req0_computed + decode_query_len, s) for s in kv_cache_specs
+            ]
+            deltas_dec = [a - h for a, h in zip(after_dec, req0_held)]
+            req0_held = after_dec
+
+            cached_dec = CachedRequestData.make_empty()
+            cached_dec.req_ids = [req0_id]
+            cached_dec.num_computed_tokens = [req0_computed]
+            cached_dec.num_output_tokens = [req0_outputs]
+            cached_dec.new_block_ids = [
+                tuple(_alloc_blocks(n) for n in deltas_dec) if any(deltas_dec) else None
+            ]
+
+            prompt1_ids = list(range(mixed_prefill_len))
+            req1_held = [block_count(mixed_prefill_len, s) for s in kv_cache_specs]
+            active_req_ids.add(req1_id)
+
+            mixed_out = SchedulerOutput.make_empty()
+            mixed_out.num_spec_tokens_to_schedule = num_spec_steps
+            mixed_out.scheduled_cached_reqs = cached_dec
+            mixed_out.scheduled_new_reqs = [
+                NewRequestData.from_request(
+                    Request(req1_id, prompt1_ids, greedy_params, None),
+                    block_ids=tuple(_alloc_blocks(n) for n in req1_held),
+                    prefill_token_ids=prompt1_ids,
+                )
+            ]
+            mixed_out.num_scheduled_tokens = {
+                req0_id: decode_query_len,
+                req1_id: mixed_prefill_len,
+            }
+            if num_spec_steps > 0:
+                mixed_out.scheduled_spec_decode_tokens = {req0_id: [0] * num_spec_steps}
+            mixed_out.total_num_scheduled_tokens = decode_query_len + mixed_prefill_len
+            worker_execute_model(mixed_out)
+            worker_sample_tokens(None)
+            req0_computed += decode_query_len
+            req0_outputs += 1
+            req1_computed = mixed_prefill_len
+            req1_outputs = 1
+
+        # Step 4: Multi-request decode (mixed stochastic + greedy) for every
+        # configured dynamic spec step count, optionally paired with a third
+        # prefill request on the first variant so multi-decode mixed batches
+        # (num_decode_reqs > 1) also compile conv1d_update / fused_recurrent.
+        for v_idx, k_spec in enumerate(spec_step_variants):
+            q_len = k_spec + 1 if k_spec > 0 else 1
+            dec_reqs = [req0_id] + ([req1_id] if req1_id in active_req_ids else [])
+            dec_computed = [req0_computed] + (
+                [req1_computed] if req1_id in active_req_ids else []
+            )
+            dec_outputs = [req0_outputs] + (
+                [req1_outputs] if req1_id in active_req_ids else []
+            )
+            dec_held_list = [req0_held] + (
+                [req1_held] if req1_id in active_req_ids else []
+            )
+            cached_pure = CachedRequestData.make_empty()
+            cached_pure.req_ids = dec_reqs
+            cached_pure.num_computed_tokens = dec_computed
+            cached_pure.num_output_tokens = dec_outputs
+            cached_pure.new_block_ids = []
+            pure_sched: dict[str, int] = {}
+            pure_spec: dict[str, list[int]] = {}
+            new_held_list: list[list[int]] = []
+            for rid, comp, held in zip(dec_reqs, dec_computed, dec_held_list):
+                after = [block_count(comp + q_len, s) for s in kv_cache_specs]
+                deltas = [a - h for a, h in zip(after, held)]
+                cached_pure.new_block_ids.append(
+                    tuple(_alloc_blocks(n) for n in deltas) if any(deltas) else None
+                )
+                new_held_list.append(after)
+                pure_sched[rid] = q_len
+                if k_spec > 0:
+                    pure_spec[rid] = [0] * k_spec
+
+            pure_out = SchedulerOutput.make_empty()
+            pure_out.num_spec_tokens_to_schedule = k_spec
+            pure_out.scheduled_cached_reqs = cached_pure
+
+            # On the first pass with >=2 decode requests, pair with a small
+            # unaligned prefill if budget & blocks allow (warms num_decodes>1
+            # mixed conv1d_update and fused_recurrent_gated_delta_rule).
+            prefill2_len = 0
+            if (
+                v_idx == 0
+                and len(dec_reqs) >= 2
+                and model_runner.max_num_reqs >= 3
+                and max_batched >= len(dec_reqs) * q_len + min_chunk
+            ):
+                p2 = min(67, max_batched - len(dec_reqs) * q_len)
+                p2_blocks = [block_count(p2, s) for s in kv_cache_specs]
+                if null_blocks or (next_block_id + sum(p2_blocks) <= avail_blocks):
+                    prefill2_len = p2
+                    prompt2_ids = list(range(prefill2_len))
+                    active_req_ids.add(req2_id)
+                    pure_out.scheduled_new_reqs = [
+                        NewRequestData.from_request(
+                            Request(req2_id, prompt2_ids, stochastic_params, None),
+                            block_ids=tuple(_alloc_blocks(n) for n in p2_blocks),
+                            prefill_token_ids=prompt2_ids,
+                        )
+                    ]
+                    pure_sched[req2_id] = prefill2_len
+
+            pure_out.num_scheduled_tokens = pure_sched
+            pure_out.scheduled_spec_decode_tokens = pure_spec
+            pure_out.total_num_scheduled_tokens = sum(pure_sched.values())
+            worker_execute_model(pure_out)
+            worker_sample_tokens(None)
+
+            req0_held = new_held_list[0]
+            req0_computed += q_len
+            req0_outputs += 1
+            if req1_id in active_req_ids:
+                req1_held = new_held_list[1]
+                req1_computed += q_len
+                req1_outputs += 1
+    finally:
+        if active_req_ids:
+            cleanup_out = SchedulerOutput.make_empty()
+            cleanup_out.finished_req_ids = active_req_ids
+            worker_execute_model(cleanup_out)
+        model_runner.kv_connector.set_disabled(False)
+        if model_runner.kv_block_zeroer is not None:
+            model_runner.kv_block_zeroer.zero_block_ids([0])
+        torch.accelerator.synchronize()

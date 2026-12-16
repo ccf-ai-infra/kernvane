@@ -746,6 +746,7 @@ def serve(args):
     metrics_port = getattr(args, "mooncake_metrics_port", 19003)
     buffer_size = getattr(args, "mooncake_buffer_size", "8GB")
     protocol = getattr(args, "mooncake_protocol", "tcp")
+    lease_ttl_ms = getattr(args, "mooncake_lease_ttl_ms", mc.DEFAULT_KV_LEASE_TTL_MS)
 
     store_cfg = mc.local_dram_store(
         master_port,
@@ -796,6 +797,7 @@ def serve(args):
     master_cmd = mc.master_command(
         master_port,
         metrics_port,
+        default_kv_lease_ttl_ms=lease_ttl_ms,
         master_bin=runtime_info["master_bin"],
     )
 
@@ -913,6 +915,12 @@ def main():
         choices=("tcp", "rdma"),
         default="tcp",
         help="Mooncake transfer protocol (default: tcp).",
+    )
+    serve_parser.add_argument(
+        "--mooncake-lease-ttl-ms",
+        type=int,
+        default=60000,
+        help="KV object lease TTL in ms for managed mooncake_master (default: 60000).",
     )
     serve_parser.add_argument("extra", nargs=argparse.REMAINDER)
     for parser in (plan_parser, build_parser, serve_parser, deps_parser):

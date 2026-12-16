@@ -437,6 +437,7 @@ class KernvaneTest(unittest.TestCase):
         vllm_cmd, vllm_env = spawned[1]
         self.assertEqual(master_cmd[0], "/opt/conda/bin/mooncake_master")
         self.assertIn("-rpc_port=50151", master_cmd)
+        self.assertIn("-default_kv_lease_ttl=60000", master_cmd)
         self.assertIn("--enable-prefix-caching", vllm_cmd)
         kv_idx = vllm_cmd.index("--kv-transfer-config")
         self.assertEqual(

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
@@ -49,6 +50,9 @@ def _make_bare_scheduler(
     scheduler.enable_kv_events = False
     scheduler.lookup_async = False
     scheduler.enable_lookup = True
+    scheduler.lookup_cache_ttl_sec = 5.0
+    scheduler._lookup_cache = {}
+    scheduler._pending_sharded_sync_req_ids = set()
     scheduler._capacity_only = False
     scheduler._block_size = 16
     scheduler._hash_block_size = hash_block_size
@@ -1765,3 +1769,108 @@ def test_worker_metadata_aggregates_completions_across_ranks():
         MooncakeStoreWorkerMetadata(completed_saves={1: 1, 2: 1})
     )
     assert merged.completed_saves == {1: 2, 2: 1}
+
+
+def test_waiting_request_lookup_is_cached_within_ttl_and_expires():
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.lookup_cache_ttl_sec = 5.0
+    scheduler.client = _StubLookupClient(hit_tokens=32)
+
+    request = SimpleNamespace(
+        request_id="req-wait",
+        num_tokens=48,
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+
+    now = [100.0]
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler.time.monotonic",
+        side_effect=lambda: now[0],
+    ):
+        # First call performs RPC; repeated calls while waiting hit cache.
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+        assert scheduler.get_num_new_matched_tokens(request, 16) == (16, True)
+        assert len(scheduler.client.num_tokens) == 1
+
+        # Once local cache covers the cached external hit, stale LoadSpec is cleared.
+        assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+        assert "req-wait" not in scheduler.load_specs
+        assert len(scheduler.client.num_tokens) == 1
+
+        # After TTL expires, a fresh lookup RPC is issued.
+        now[0] = 105.5
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+        assert len(scheduler.client.num_tokens) == 2
+
+        # Growing tokens / hashes bypasses the cached entry immediately.
+        request.num_tokens = 64
+        request.block_hashes = [b"h0", b"h1", b"h2", b"h3"]
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+        assert len(scheduler.client.num_tokens) == 3
+
+
+def test_lookup_cache_invalidated_on_alloc_preempt_finish_and_reset():
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.lookup_cache_ttl_sec = 5.0
+    scheduler.client = _StubLookupClient(hit_tokens=32)
+    scheduler.client.discard = lambda _req_id: None
+    scheduler.client.reset = lambda: True
+
+    request = SimpleNamespace(
+        request_id="req-0",
+        num_tokens=48,
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+    blocks = SimpleNamespace(get_block_ids=lambda group_ids=None: ([1, 2],))
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert "req-0" in scheduler._lookup_cache
+
+    # Admission clears cache entry.
+    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=32)
+    assert "req-0" not in scheduler._lookup_cache
+
+    # Re-populate, then preemption clears cache entry.
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert "req-0" in scheduler._lookup_cache
+    scheduler.build_connector_meta(_make_preemption_scheduler_output())
+    assert "req-0" not in scheduler._lookup_cache
+
+    # Re-populate, then finish clears cache entry.
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    fin_out = SimpleNamespace(
+        finished_req_ids={"req-0"},
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[], resumed_req_ids=set()
+        ),
+        num_scheduled_tokens={},
+        scheduled_spec_decode_tokens={},
+    )
+    scheduler.build_connector_meta(fin_out)
+    assert "req-0" not in scheduler._lookup_cache
+
+    # Re-populate, then reset_store clears cache.
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert scheduler.reset_store() is True
+    assert scheduler._lookup_cache == {}
+
+
+def test_lookup_cache_disabled_when_ttl_non_positive():
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.lookup_cache_ttl_sec = 0.0
+    scheduler.client = _StubLookupClient(hit_tokens=32)
+
+    request = SimpleNamespace(
+        request_id="req-nocache",
+        num_tokens=48,
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert len(scheduler.client.num_tokens) == 2
