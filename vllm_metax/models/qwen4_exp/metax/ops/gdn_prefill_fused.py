@@ -81,12 +81,17 @@ def _alloc_f2_outputs(
 def _get_pinned_i32(n: int, device: torch.device) -> tuple[torch.Tensor, int]:
     """Acquire a pinned staging slice, synchronizing its prior async H2D if still active."""
     global _F2_PINNED_IDX
+    want_pinned = device.type == "cuda"
+    if want_pinned and torch.cuda.is_current_stream_capturing():
+        return (
+            torch.empty(n, dtype=torch.int32, pin_memory=torch.cuda.is_available()),
+            -1,
+        )
     slot = _F2_PINNED_IDX
     _F2_PINNED_IDX = (slot + 1) % _F2_PINNED_SLOTS
     ev = _F2_PINNED_EVENTS[slot]
     if ev is not None and not ev.query():
         ev.synchronize()
-    want_pinned = device.type == "cuda"
     buf = _F2_PINNED_RING[slot]
     if buf is None or buf.numel() < n or (want_pinned and not buf.is_pinned()):
         buf = torch.empty(max(n, 2048), dtype=torch.int32, pin_memory=want_pinned)
@@ -95,7 +100,7 @@ def _get_pinned_i32(n: int, device: torch.device) -> tuple[torch.Tensor, int]:
 
 
 def _record_f2_pinned_slot_event(slot: int, device: torch.device) -> None:
-    if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+    if slot < 0 or device.type != "cuda" or torch.cuda.is_current_stream_capturing():
         return
     ev = _F2_PINNED_EVENTS[slot]
     if ev is None:
