@@ -9,7 +9,8 @@
 //   - Zero runtime overhead: every offset, swizzle, and thread-coordinate
 //     mapping is C++17 constexpr and folds to immediate/bit-XOR instructions.
 //   - Zero NVIDIA PTX / CUTLASS dependency: compiles cleanly under mxcc and
-//     plain host C++17 (clang++/g++) for offline bijection & bank-conflict tests.
+//     plain host C++17 (clang++/g++) for offline bijection & bank-conflict
+//     tests.
 //   - Explicit separation of logical (Shape, Stride), physical Swizzle<B,M,S>,
 //     and hardware Wave64 MMA lane mappings so kernels migrate cleanly across
 //     dtypes (BF16 <-> INT8) and instructions (16x16x16 <-> 16x16x32).
@@ -55,9 +56,7 @@ struct Layout2D {
     return row * STRIDE0 + col * STRIDE1;
   }
 
-  KK_HD static constexpr int offset(Coord2D c) {
-    return offset(c.row, c.col);
-  }
+  KK_HD static constexpr int offset(Coord2D c) { return offset(c.row, c.col); }
 };
 
 // Compute the minimal row stride (in elements of size ELEM_BYTES) that is
@@ -151,13 +150,14 @@ struct LdsTile {
   static constexpr int COLS = COLS_;
   static constexpr int STRIDE0 = STRIDE0_;
   static constexpr int STORAGE_ELEMS = ROWS * STRIDE0;
-  static constexpr int STORAGE_BYTES = STORAGE_ELEMS * static_cast<int>(sizeof(T));
+  static constexpr int STORAGE_BYTES =
+      STORAGE_ELEMS * static_cast<int>(sizeof(T));
 
   static_assert(STRIDE0 >= COLS, "LdsTile STRIDE0 must be >= COLS");
-  static_assert(
-      SwizzleT::B == 0 || ((STRIDE0 & (STRIDE0 - 1)) == 0 &&
-                           STRIDE0 == (1 << (SwizzleT::M + SwizzleT::S))),
-      "Swizzled LdsTile requires power-of-2 STRIDE0 == 2^(M+S)");
+  static_assert(SwizzleT::B == 0 ||
+                    ((STRIDE0 & (STRIDE0 - 1)) == 0 &&
+                     STRIDE0 == (1 << (SwizzleT::M + SwizzleT::S))),
+                "Swizzled LdsTile requires power-of-2 STRIDE0 == 2^(M+S)");
 
   T* base;
 
@@ -215,8 +215,10 @@ struct LdsTile {
 //   g = lane >> 4  (0..3)
 //
 // For D[16, 16] = A[16, K] @ B[16, K]^T + C[16, 16]:
-//   - Operand A / B: lane (r, g) holds row r, K-slice [g * K_PER_LANE .. +K_PER_LANE)
-//   - Accumulator C / D: lane (r, g) holds 4 elements D[g * 4 + e, r], e in 0..3.
+//   - Operand A / B: lane (r, g) holds row r, K-slice [g * K_PER_LANE ..
+//   +K_PER_LANE)
+//   - Accumulator C / D: lane (r, g) holds 4 elements D[g * 4 + e, r], e in
+//   0..3.
 
 struct Wave64MmaBase {
   static constexpr int M = 16;

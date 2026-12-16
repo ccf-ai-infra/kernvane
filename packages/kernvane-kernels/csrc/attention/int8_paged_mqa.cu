@@ -42,8 +42,8 @@ namespace {
 using kernvane_kernels::f32x2;
 using kernvane_kernels::i32x4;
 using kernvane_kernels::LdsTile;
-using kernvane_kernels::MmaAtom_Wave64_16x16x16_I8;
 using kernvane_kernels::mma_16x16x16_i8;
+using kernvane_kernels::MmaAtom_Wave64_16x16x16_I8;
 using kernvane_kernels::pk_fma_f32;
 using kernvane_kernels::Swizzle128B_I32_Wave64;
 
@@ -73,8 +73,8 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
   constexpr int THREADS = WAVES_PER_CTA * 64;
 
   using Mma = MmaAtom_Wave64_16x16x16_I8;
-  using QTile = LdsTile<int32_t, MAX_GRP_N * NUM_HEADS, 32,
-                        Swizzle128B_I32_Wave64>;
+  using QTile =
+      LdsTile<int32_t, MAX_GRP_N * NUM_HEADS, 32, Swizzle128B_I32_Wave64>;
   using KTile = LdsTile<int32_t, 16, 32, Swizzle128B_I32_Wave64>;
 
   const int tid = threadIdx.x;
