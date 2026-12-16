@@ -12,8 +12,8 @@ struct BoundedWatchdog {
   int max_iters;
   int iter;
 
-  __device__ __forceinline__ BoundedWatchdog(uint64_t max_cycles_ = 500000000ULL,
-                                             int max_iters_ = 1 << 24)
+  __device__ __forceinline__
+  BoundedWatchdog(uint64_t max_cycles_ = 500000000ULL, int max_iters_ = 1 << 24)
       : start_cycles(clock64()),
         max_cycles(max_cycles_),
         max_iters(max_iters_),
