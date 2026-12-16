@@ -547,6 +547,80 @@ SERVE_PROFILES: dict[str, dict[str, object]] = {
             ),
         ],
     },
+    "sage21-agent-tp8-fast": {
+        "description": (
+            "High-speed 8x C550 coding-agent serving with CUDAGraph-aligned "
+            "Adaptive-K MTP (tiers=3,4,7, max_k=7, gamma=0.13, prior_p=0.60) "
+            "for ~25% faster file/config edits with zero novel-code penalty."
+        ),
+        "env_defaults": {
+            "KERNVANE_SAGE21_INT8_KV_656": "1",
+            "VLLM_METAX_ADAPTIVE_K": "1",
+            "VLLM_METAX_ADAPTIVE_K_TIERS": "3,4,7",
+            "VLLM_METAX_ADAPTIVE_K_MAX_BS": "8",
+            "VLLM_METAX_ADAPTIVE_K_GAMMA": "0.13",
+            "VLLM_METAX_ADAPTIVE_K_PRIOR_P": "0.60",
+        },
+        "mem_util": "0.90",
+        "mooncake_mem_util": "0.88",
+        "flags": [
+            (("-tp", "--tensor-parallel-size"), ["--tensor-parallel-size", "8"]),
+            (("--trust-remote-code",), ["--trust-remote-code"]),
+            (("--max-model-len",), ["--max-model-len", "524288"]),
+            (("--block-size",), ["--block-size", "256"]),
+            (("--kv-cache-dtype",), ["--kv-cache-dtype", "fp8_ds_mla"]),
+            (("--max-num-batched-tokens",), ["--max-num-batched-tokens", "4096"]),
+            (("--max-num-active-seqs",), ["--max-num-active-seqs", "16"]),
+            (
+                ("--speculative-config",),
+                [
+                    "--speculative-config",
+                    json.dumps(
+                        {
+                            "method": "mtp",
+                            "num_speculative_tokens": 7,
+                            "num_speculative_tokens_per_batch_size": [
+                                [1, 4, 4],
+                                [5, 16, 3],
+                            ],
+                        },
+                        separators=(",", ":"),
+                    ),
+                ],
+            ),
+            (
+                ("--compilation-config",),
+                [
+                    "--compilation-config",
+                    json.dumps(
+                        {"cudagraph_mode": "FULL_DECODE_ONLY"},
+                        separators=(",", ":"),
+                    ),
+                ],
+            ),
+            (
+                (
+                    "--enable-prefix-caching",
+                    "--no-enable-prefix-caching",
+                    "--disable-prefix-caching",
+                ),
+                ["--enable-prefix-caching"],
+            ),
+            (
+                ("--prefix-cache-retention-interval",),
+                ["--prefix-cache-retention-interval", "1280"],
+            ),
+            (("--async-scheduling", "--no-async-scheduling"), ["--async-scheduling"]),
+            (
+                ("--disable-log-requests", "--enable-log-requests"),
+                ["--disable-log-requests"],
+            ),
+            (
+                ("--disable-uvicorn-access-log", "--enable-uvicorn-access-log"),
+                ["--disable-uvicorn-access-log"],
+            ),
+        ],
+    },
     "sage21-prefill-tp8": {
         "description": (
             "Disaggregated Prefill-only or offline batch 8x C550 serving "

@@ -477,6 +477,42 @@ class KernvaneTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, msg):
                     kernvane.serve(args)
 
+    def test_serve_profile_sage21_agent_fast_adaptive_k(self):
+        flags, env, added = kernvane.apply_serve_profile(
+            "sage21-agent-tp8-fast",
+            [],
+            {"VLLM_METAX_ADAPTIVE_K_PRIOR_P": "0.55"},
+        )
+        spec_idx = flags.index("--speculative-config")
+        spec_cfg = json.loads(flags[spec_idx + 1])
+        self.assertEqual(spec_cfg["method"], "mtp")
+        self.assertEqual(spec_cfg["num_speculative_tokens"], 7)
+        self.assertEqual(
+            spec_cfg["num_speculative_tokens_per_batch_size"],
+            [[1, 4, 4], [5, 16, 3]],
+        )
+        self.assertEqual(env["KERNVANE_SAGE21_INT8_KV_656"], "1")
+        self.assertEqual(env["VLLM_METAX_ADAPTIVE_K"], "1")
+        self.assertEqual(env["VLLM_METAX_ADAPTIVE_K_TIERS"], "3,4,7")
+        self.assertEqual(env["VLLM_METAX_ADAPTIVE_K_MAX_BS"], "8")
+        self.assertEqual(env["VLLM_METAX_ADAPTIVE_K_GAMMA"], "0.13")
+        # Explicit user env override must win over profile default (0.60).
+        self.assertEqual(env["VLLM_METAX_ADAPTIVE_K_PRIOR_P"], "0.55")
+        self.assertNotIn("VLLM_METAX_ADAPTIVE_K_PRIOR_P", added)
+
+        # Mooncake lowers gpu-memory-utilization from 0.90 to 0.88.
+        mc_flags, _, _ = kernvane.apply_serve_profile(
+            "sage21-agent-tp8-fast", [], {}, mooncake_dram_gb=32
+        )
+        util_idx = mc_flags.index("--gpu-memory-utilization")
+        self.assertEqual(mc_flags[util_idx + 1], "0.88")
+
+        # Enforces the Sage21 block-size=256 guardrail.
+        with self.assertRaisesRegex(ValueError, "--block-size 256"):
+            kernvane.apply_serve_profile(
+                "sage21-agent-tp8-fast", ["--block-size", "64"], {}
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
