@@ -9,7 +9,17 @@ from typing import cast
 
 import torch
 from vllm.logger import init_logger
-from vllm_metax.ops.c550_prefill_ops import get_prefill_masked_int8_max_ctx
+from vllm_metax.ops.c550_prefill_ops import (
+    DEFAULT_PREFILL_MASKED_INT8_LEGACY_MAX_CTX,
+    c550_bitmap_pack_and_remap,
+    c550_bitmap_plan,
+    c550_gather_int8_656_bf16,
+    c550_merge_mha_segments,
+    get_prefill_masked_int8_max_ctx,
+    get_prefill_masked_int8_max_uniq,
+    get_prefill_masked_int8_seg_k,
+    get_prefill_ops_lib,
+)
 
 from ._kernvane_prefill_int8_masked_primitives import (
     HEAD_DIM,
@@ -257,10 +267,18 @@ def attempt(layer, q, cache, meta):
 
         local_heads = q.shape[1]
         idx = torch.arange(ctx, device=q.device, dtype=torch.int32)
-        page = meta.block_table[0, (idx // page_size).long()]
-        slots = (page * row_stride_blk + (idx % page_size)).to(torch.int32)
         signed = pages.view(torch.int8)
-        latent = gather_selected(signed, slots)
+        latent = c550_gather_int8_656_bf16(
+            signed,
+            idx,
+            block_table=meta.block_table[0],
+            page_size=page_size,
+            row_stride_blk=row_stride_blk,
+        )
+        if latent is None:
+            page = meta.block_table[0, (idx // page_size).long()]
+            slots = (page * row_stride_blk + (idx % page_size)).to(torch.int32)
+            latent = gather_selected(signed, slots)
         k, v = (
             layer.kv_b_proj(latent)[0]
             .view(ctx, local_heads, 2 * HEAD_DIM)
@@ -286,6 +304,156 @@ def attempt(layer, q, cache, meta):
         )
         _note("hit_singleshot", rows, ctx, ctx)
         return out.reshape(rows, local_heads * HEAD_DIM)
+
+    # Native C550 whole-chunk & segmented online-softmax Masked MHA for 32K-512K.
+    # Uses 128 KB L2-resident wave64 bitmap compaction (1 host sync per layer)
+    # and splits unique KV into <= seg_k segments merged via exact FP32 LSE.
+    if get_prefill_ops_lib() is not None:
+        local_heads = q.shape[1]
+        seg_k = get_prefill_masked_int8_seg_k()
+        if local_heads > 8:
+            seg_k = min(seg_k, 32768)
+        max_uniq = get_prefill_masked_int8_max_uniq()
+
+        sub_refs = refs[:rows]
+        plan = c550_bitmap_plan(sub_refs, ctx)
+        if plan is None:
+            _note("native_plan_fallback", rows, ctx)
+            return None
+        bufs, n_uniq = plan
+        if n_uniq <= 0 or n_uniq > max_uniq:
+            _note("density_fallback", rows, ctx, n_uniq)
+            return None
+
+        # Reserve headroom for one projected K/V segment + CTK64 mask workspace.
+        seg_max = min(n_uniq, seg_k)
+        need_bytes = (
+            seg_max * local_heads * 2 * HEAD_DIM * 2
+            + rows * ((seg_max + 63) // 64) * 8
+            + (256 << 20)
+        )
+        free, _ = torch.cuda.mem_get_info(q.device)
+        reclaimable = torch.cuda.memory_reserved(
+            q.device
+        ) - torch.cuda.memory_allocated(q.device)
+        if free + reclaimable < need_bytes:
+            _note("headroom_fallback", rows, ctx, n_uniq)
+            return None
+
+        from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+            run_sage21_masked_mha_ctk64,
+        )
+
+        selected = torch.empty((n_uniq,), dtype=torch.int32, device=q.device)
+        local_refs = torch.empty_like(sub_refs)
+        signed = pages.view(torch.int8)
+        bt0 = meta.block_table[0]
+        cuq = torch.tensor([0, rows], device=q.device, dtype=torch.int32)
+
+        if n_uniq <= seg_k:
+            c550_bitmap_pack_and_remap(
+                sub_refs,
+                bufs,
+                selected,
+                local_refs,
+                ctx,
+                seg_start=0,
+                seg_end=0,
+                do_pack=True,
+            )
+            latent = c550_gather_int8_656_bf16(
+                signed,
+                selected,
+                block_table=bt0,
+                page_size=page_size,
+                row_stride_blk=row_stride_blk,
+            )
+            assert latent is not None
+            k, v = (
+                layer.kv_b_proj(latent)[0]
+                .view(n_uniq, local_heads, 2 * HEAD_DIM)
+                .split(HEAD_DIM, dim=-1)
+            )
+            cuk = torch.tensor([0, n_uniq], device=q.device, dtype=torch.int32)
+            out = cast(
+                torch.Tensor,
+                run_sage21_masked_mha_ctk64(
+                    q=q,
+                    k=k,
+                    v=v,
+                    cu_seqlens_q=cuq,
+                    cu_seqlens_k=cuk,
+                    max_seqlen_q=rows,
+                    max_seqlen_k=n_uniq,
+                    topk_per_req=[local_refs],
+                    q_lens=[rows],
+                    sm_scale=impl.softmax_scale,
+                    causal=False,
+                ),
+            )
+            _note("hit_native_compact", rows, ctx, n_uniq)
+            return out.reshape(rows, local_heads * HEAD_DIM)
+
+        acc_out: torch.Tensor | None = None
+        acc_lse: torch.Tensor | None = None
+        for s_idx, seg_start in enumerate(range(0, n_uniq, seg_k)):
+            seg_end = min(seg_start + seg_k, n_uniq)
+            seg_len = seg_end - seg_start
+            c550_bitmap_pack_and_remap(
+                sub_refs,
+                bufs,
+                selected,
+                local_refs,
+                ctx,
+                seg_start=seg_start,
+                seg_end=seg_end,
+                do_pack=(s_idx == 0),
+            )
+            latent = c550_gather_int8_656_bf16(
+                signed,
+                selected[seg_start:seg_end],
+                block_table=bt0,
+                page_size=page_size,
+                row_stride_blk=row_stride_blk,
+            )
+            assert latent is not None
+            k, v = (
+                layer.kv_b_proj(latent)[0]
+                .view(seg_len, local_heads, 2 * HEAD_DIM)
+                .split(HEAD_DIM, dim=-1)
+            )
+            cuk = torch.tensor([0, seg_len], device=q.device, dtype=torch.int32)
+            seg_out, seg_lse = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                run_sage21_masked_mha_ctk64(
+                    q=q,
+                    k=k,
+                    v=v,
+                    cu_seqlens_q=cuq,
+                    cu_seqlens_k=cuk,
+                    max_seqlen_q=rows,
+                    max_seqlen_k=seg_len,
+                    topk_per_req=[local_refs],
+                    q_lens=[rows],
+                    sm_scale=impl.softmax_scale,
+                    causal=False,
+                    return_softmax_lse=True,
+                ),
+            )
+            if acc_out is None:
+                acc_out = seg_out
+                acc_lse = seg_lse
+            else:
+                assert acc_lse is not None
+                c550_merge_mha_segments(acc_out, acc_lse, seg_out, seg_lse)
+        assert acc_out is not None
+        _note("hit_native_segmented", rows, ctx, n_uniq)
+        return acc_out.reshape(rows, local_heads * HEAD_DIM)
+
+    # Legacy Triton bitmap fallback: keep 32K default guard when native lib is absent.
+    if ctx > DEFAULT_PREFILL_MASKED_INT8_LEGACY_MAX_CTX:
+        _note("long_ctx_no_native_fallback", rows, ctx)
+        return None
 
     free, _ = torch.cuda.mem_get_info(q.device)
     reclaimable = torch.cuda.memory_reserved(q.device) - torch.cuda.memory_allocated(

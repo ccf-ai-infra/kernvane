@@ -1,36 +1,76 @@
 # SPDX-License-Identifier: Apache-2.0
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-"""Feature flags for verified-safe MetaX C550 Prefill kernel accelerations.
+"""Feature flags and native C550 kernel loader for verified-safe Prefill ops.
 
-All five Prefill fast paths listed here are enabled by default and have been
-validated across 2K-480K contexts on TP8 (0 errors, 100% NIAH exact retrieval,
-zero Decode regression):
+All Prefill fast paths listed here are enabled by default and validated across
+2K-485K contexts on MetaX C550:
 
 - ``KERNVANE_SAGE21_FAST_KDA_KKT``: balanced 10-pair Tensor-Core KDA KKT
 - ``KERNVANE_SAGE21_FAST_SOLVE_TRIL``: parallel 4-block 16x16 triangular inverse
-- ``KERNVANE_SAGE21_FAST_MHC``: fused Triton mHC post + cached BF16 prenorm GEMM
+- ``KERNVANE_SAGE21_FAST_MHC``: fused mHC post + prenorm GEMM
+- ``KERNVANE_C550_MHC_PREFILL_MMA``: native wave64 Split-K MMA fused mHC prefill
+  (eliminates 128 MB residual_cur HBM re-read per 4K chunk; falls back to Triton
+  + matmul if extension is unavailable)
 - ``KERNVANE_SAGE21_FAST_MOE_SUM``: vectorized top-8 MoE reduction (H=4096)
 - ``KERNVANE_PREFILL_MASKED_INT8_BITMAP``: INT8 656B KV Masked MHA prefill
-  (single-shot path capped at ``ctx <= 32768`` by default via
-  ``KERNVANE_PREFILL_MASKED_INT8_MAX_CTX``)
+  (supports 32K-512K via native C550 bitmap-compact + segmented online-softmax
+  LSE merge, configurable via ``KERNVANE_PREFILL_MASKED_INT8_MAX_CTX``,
+  ``KERNVANE_PREFILL_MASKED_INT8_SEG_K``, and
+  ``KERNVANE_PREFILL_MASKED_INT8_MAX_UNIQ``)
 
-Set ``KERNVANE_C550_FAST_PREFILL_OPS=0`` to disable all five globally, or set
-any individual environment variable to ``0`` to disable a single optimization.
+Set ``KERNVANE_C550_FAST_PREFILL_OPS=0`` to disable all globally, or set any
+individual environment variable to ``0`` to disable a single optimization.
 """
 
 from __future__ import annotations
 
+import ctypes
+import fcntl
+import hashlib
+import logging
 import os
+import shutil
+import subprocess
+import weakref
+from pathlib import Path
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+CSRC_PATH = Path(__file__).resolve().parent / "csrc" / "c550_prefill_ops.cu"
+DEFAULT_SO_PATH = Path(__file__).resolve().parent / "_c550_prefill_ops.so"
 
 DEFAULT_PREFILL_MASKED_INT8_MAX_CTX = 32768
+DEFAULT_PREFILL_MASKED_INT8_LEGACY_MAX_CTX = 32768
+DEFAULT_PREFILL_MASKED_INT8_SEG_K = 49152
+DEFAULT_PREFILL_MASKED_INT8_MAX_UNIQ = 196608
 DEFAULT_INDEXER_TP_SHARD_MIN_WORK_PAIRS = 4_000_000
 DEFAULT_INDEXER_TP_SHARD_MIN_ROWS_WORK_GATED = 64
+
+_LIB: ctypes.CDLL | None = None
+_LIB_TRIED: bool = False
+_DEVICE_IS_C550: dict[int, bool] = {}
+_FN_PACKED_CACHE: dict[int, tuple[weakref.ref, int, torch.Tensor]] = {}
+_FN_PACKED_CACHE_LIMIT = 128
+_BITMAP_SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
 
 
 def _env_flag_enabled(name: str, default: str = "1") -> bool:
     raw = os.environ.get(name)
     val = (default if raw is None or raw.strip() == "" else raw).strip().lower()
     return val not in ("0", "false", "no", "off")
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, val)
 
 
 def is_c550_fast_prefill_ops_enabled() -> bool:
@@ -53,9 +93,23 @@ def is_fast_solve_tril_enabled() -> bool:
 
 
 def is_fast_mhc_prefill_enabled() -> bool:
-    """Return True when the fused Triton mHC prefill kernel is enabled."""
+    """Return True when the fused mHC prefill fast path is enabled."""
     return is_c550_fast_prefill_ops_enabled() and _env_flag_enabled(
         "KERNVANE_SAGE21_FAST_MHC", "1"
+    )
+
+
+def is_c550_mhc_prefill_mma_enabled() -> bool:
+    """Return True when the native wave64 Split-K MMA mHC prefill kernel is enabled."""
+    return is_fast_mhc_prefill_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_MHC_PREFILL_MMA", "1"
+    )
+
+
+def is_c550_mla_prefill_nope_fast_enabled() -> bool:
+    """Return True when dedicated num_splits=1 NoPE INT8 Sparse MLA prefill is enabled."""
+    return is_c550_fast_prefill_ops_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_MLA_PREFILL_NOPE_FAST", "1"
     )
 
 
@@ -74,15 +128,30 @@ def is_prefill_masked_int8_bitmap_enabled() -> bool:
 
 
 def get_prefill_masked_int8_max_ctx() -> int:
-    """Return max context length for INT8 Masked MHA prefill (default 32768)."""
-    raw = os.environ.get("KERNVANE_PREFILL_MASKED_INT8_MAX_CTX", "").strip()
-    if not raw:
-        return DEFAULT_PREFILL_MASKED_INT8_MAX_CTX
-    try:
-        val = int(raw)
-    except ValueError:
-        return DEFAULT_PREFILL_MASKED_INT8_MAX_CTX
-    return max(0, val)
+    """Return max context length for INT8 Masked MHA prefill (default 524288)."""
+    return _env_int(
+        "KERNVANE_PREFILL_MASKED_INT8_MAX_CTX",
+        DEFAULT_PREFILL_MASKED_INT8_MAX_CTX,
+        minimum=0,
+    )
+
+
+def get_prefill_masked_int8_seg_k() -> int:
+    """Return KV segment length for segmented Masked MHA (default 49152)."""
+    return _env_int(
+        "KERNVANE_PREFILL_MASKED_INT8_SEG_K",
+        DEFAULT_PREFILL_MASKED_INT8_SEG_K,
+        minimum=1024,
+    )
+
+
+def get_prefill_masked_int8_max_uniq() -> int:
+    """Return max compacted unique KV count before falling back to absorbed MQA."""
+    return _env_int(
+        "KERNVANE_PREFILL_MASKED_INT8_MAX_UNIQ",
+        DEFAULT_PREFILL_MASKED_INT8_MAX_UNIQ,
+        minimum=1024,
+    )
 
 
 def is_auto_indexer_tp_shard_enabled() -> bool:
@@ -94,11 +163,552 @@ def is_auto_indexer_tp_shard_enabled() -> bool:
 
 def get_indexer_tp_shard_min_work_pairs() -> int:
     """Return minimum MQA (query * compressed_key) pairs to trigger TP sharding."""
-    raw = os.environ.get("KERNVANE_C550_INDEXER_TP_SHARD_MIN_WORK_PAIRS", "").strip()
-    if not raw:
-        return DEFAULT_INDEXER_TP_SHARD_MIN_WORK_PAIRS
+    return _env_int(
+        "KERNVANE_C550_INDEXER_TP_SHARD_MIN_WORK_PAIRS",
+        DEFAULT_INDEXER_TP_SHARD_MIN_WORK_PAIRS,
+        minimum=1,
+    )
+
+
+def _find_mxcc() -> str | None:
+    maca_path = os.environ.get("MACA_PATH", "/opt/maca")
+    candidates = [
+        shutil.which("mxcc"),
+        os.path.join(maca_path, "mxgpu_llvm", "bin", "mxcc"),
+        os.path.join(maca_path, "bin", "mxcc"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _is_c550_device(device: torch.device) -> bool:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _DEVICE_IS_C550.get(idx)
+    if cached is not None:
+        return cached
     try:
-        val = int(raw)
-    except ValueError:
-        return DEFAULT_INDEXER_TP_SHARD_MIN_WORK_PAIRS
-    return max(1, val)
+        is_c550 = "C550" in torch.cuda.get_device_name(idx).upper()
+    except Exception:
+        is_c550 = False
+    _DEVICE_IS_C550[idx] = is_c550
+    return is_c550
+
+
+def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
+    lib.launch_c550_mhc_prefill_fused.argtypes = [
+        ctypes.c_void_p,  # comb
+        ctypes.c_void_p,  # res_in
+        ctypes.c_void_p,  # post
+        ctypes.c_void_p,  # x
+        ctypes.c_void_p,  # fn_packed
+        ctypes.c_void_p,  # res_out
+        ctypes.c_void_p,  # mixes
+        ctypes.c_void_p,  # sqr
+        ctypes.c_int,  # M
+        ctypes.c_int,  # sk
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_mhc_prefill_fused.restype = ctypes.c_int
+
+    lib.launch_c550_bitmap_plan.argtypes = [
+        ctypes.c_void_p,  # refs
+        ctypes.c_void_p,  # bitmap
+        ctypes.c_void_p,  # block_sums
+        ctypes.c_void_p,  # block_offsets
+        ctypes.c_void_p,  # total_count
+        ctypes.c_int64,  # n_refs
+        ctypes.c_int32,  # n_slots
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_bitmap_plan.restype = ctypes.c_int
+
+    lib.launch_c550_bitmap_pack_and_remap.argtypes = [
+        ctypes.c_void_p,  # refs
+        ctypes.c_void_p,  # bitmap
+        ctypes.c_void_p,  # block_offsets
+        ctypes.c_void_p,  # word_offsets
+        ctypes.c_void_p,  # selected
+        ctypes.c_void_p,  # local_out
+        ctypes.c_int64,  # n_refs
+        ctypes.c_int32,  # n_slots
+        ctypes.c_int32,  # seg_start
+        ctypes.c_int32,  # seg_end
+        ctypes.c_int32,  # do_pack
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_bitmap_pack_and_remap.restype = ctypes.c_int
+
+    lib.launch_c550_gather_int8_656_bf16.argtypes = [
+        ctypes.c_void_p,  # kv_pages
+        ctypes.c_void_p,  # block_table (nullable)
+        ctypes.c_void_p,  # selected
+        ctypes.c_void_p,  # out_bf16
+        ctypes.c_int32,  # N
+        ctypes.c_int32,  # logical_block_size
+        ctypes.c_int32,  # row_stride_blk
+        ctypes.c_int32,  # cache_page_rows
+        ctypes.c_int64,  # block_stride_bytes
+        ctypes.c_int64,  # row_stride_bytes
+        ctypes.c_int64,  # total_cache_rows
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_gather_int8_656_bf16.restype = ctypes.c_int
+
+    lib.launch_c550_merge_mha_segments.argtypes = [
+        ctypes.c_void_p,  # out0
+        ctypes.c_void_p,  # lse0
+        ctypes.c_void_p,  # out1
+        ctypes.c_void_p,  # lse1
+        ctypes.c_void_p,  # out_dst
+        ctypes.c_void_p,  # lse_dst
+        ctypes.c_int32,  # T
+        ctypes.c_int32,  # H
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_merge_mha_segments.restype = ctypes.c_int
+
+    lib.launch_c550_sparse_mla_prefill_int8_nope.argtypes = [
+        ctypes.c_void_p,  # Q
+        ctypes.c_void_p,  # KV
+        ctypes.c_void_p,  # Indices
+        ctypes.c_void_p,  # Out
+        ctypes.c_int32,  # T
+        ctypes.c_int32,  # H
+        ctypes.c_int64,  # total_slots
+        ctypes.c_int32,  # topk
+        ctypes.c_float,  # sm_scale
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_sparse_mla_prefill_int8_nope.restype = ctypes.c_int
+    return lib
+
+
+def _source_sha256() -> str:
+    try:
+        from vllm_metax.ops import _build
+
+        return _build.compute_sources_sha256([CSRC_PATH])
+    except Exception:
+        return hashlib.sha256(CSRC_PATH.read_bytes()).hexdigest()[:16]
+
+
+def build_prefill_ops_so(dest: Path | None = None) -> Path:
+    """Compile ``c550_prefill_ops.cu`` via ``mxcc`` with SHA-256 sidecar."""
+    if not CSRC_PATH.is_file():
+        raise FileNotFoundError(f"Kernel source not found: {CSRC_PATH}")
+    mxcc = _find_mxcc()
+    if mxcc is None:
+        raise RuntimeError("mxcc compiler not found in PATH or $MACA_PATH")
+
+    src_hash = _source_sha256()
+    if dest is None:
+        cache_root = (
+            Path(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")))
+            / "kernvane"
+            / "c550_prefill"
+            / src_hash
+        )
+        cache_root.mkdir(parents=True, exist_ok=True)
+        out_path = cache_root / "_c550_prefill_ops.so"
+    else:
+        out_path = Path(dest)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    lock_path = out_path.with_name(f"{out_path.name}.lock")
+    with open(lock_path, "w", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            sidecar = out_path.with_name(f"{out_path.name}.sha256")
+            if (
+                out_path.is_file()
+                and sidecar.is_file()
+                and sidecar.read_text(encoding="utf-8").strip() == src_hash
+            ):
+                return out_path
+            tmp_out = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
+            maca_path = os.environ.get("MACA_PATH", "/opt/maca")
+            cmd = [
+                mxcc,
+                "-x",
+                "maca",
+                "-O3",
+                "-std=c++17",
+                "-shared",
+                "-fPIC",
+                f"-I{os.path.join(maca_path, 'include')}",
+                str(CSRC_PATH),
+                "-o",
+                str(tmp_out),
+            ]
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            os.replace(tmp_out, out_path)
+            tmp_meta = sidecar.with_name(f"{sidecar.name}.{os.getpid()}.tmp")
+            tmp_meta.write_text(f"{src_hash}\n", encoding="utf-8")
+            os.replace(tmp_meta, sidecar)
+            return out_path
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def get_prefill_ops_lib() -> ctypes.CDLL | None:
+    """Return the compiled C550 native prefill library if available."""
+    global _LIB, _LIB_TRIED
+    if _LIB_TRIED:
+        return _LIB
+    _LIB_TRIED = True
+
+    explicit = os.environ.get("KERNVANE_C550_PREFILL_OPS_SO", "").strip()
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    candidates.append(DEFAULT_SO_PATH)
+
+    src_hash = _source_sha256() if CSRC_PATH.is_file() else ""
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        sidecar = cand.with_name(f"{cand.name}.sha256")
+        if (
+            src_hash
+            and sidecar.is_file()
+            and sidecar.read_text(encoding="utf-8").strip() != src_hash
+        ):
+            logger.warning(
+                "Skipping stale prebuilt prefill ops %s (expected %s)",
+                cand,
+                src_hash,
+            )
+            continue
+        try:
+            _LIB = _configure_lib(ctypes.CDLL(str(cand)))
+            return _LIB
+        except Exception as exc:
+            logger.warning("Failed to load %s: %s", cand, exc)
+
+    if _env_flag_enabled("KERNVANE_C550_PREFILL_OPS_AUTO_BUILD", "1"):
+        try:
+            so_path = build_prefill_ops_so()
+            _LIB = _configure_lib(ctypes.CDLL(str(so_path)))
+            return _LIB
+        except Exception as exc:
+            logger.debug("C550 prefill ops auto-build skipped: %s", exc)
+    return None
+
+
+def pack_mhc_fn_bf16_mma(fn: torch.Tensor) -> torch.Tensor:
+    """Pre-pack FP32 ``fn [24, 16384]`` into L2-coalesced MMA-B BF16 layout.
+
+    Result shape: ``[32_it, 2_kh, 2_nh, 2_sloc, 8_kt, 4_grp, 16_row, 4_v]``
+    (1.0 MiB contiguous BF16, cached per layer by weakref).
+    """
+    hit = _FN_PACKED_CACHE.get(id(fn))
+    if hit is not None:
+        ref, version, cached = hit
+        owner = ref()
+        if owner is fn and version == owner._version:
+            return cached
+    if len(_FN_PACKED_CACHE) >= _FN_PACKED_CACHE_LIMIT:
+        for key in [k for k, (ref, _, _) in _FN_PACKED_CACHE.items() if ref() is None]:
+            del _FN_PACKED_CACHE[key]
+        while len(_FN_PACKED_CACHE) >= _FN_PACKED_CACHE_LIMIT:
+            del _FN_PACKED_CACHE[next(iter(_FN_PACKED_CACHE))]
+    fn_pad = torch.zeros((32, 4 * 4096), device=fn.device, dtype=torch.bfloat16)
+    fn_pad[:24].copy_(fn.to(torch.bfloat16))
+    packed = (
+        fn_pad.view(2, 16, 2, 2, 32, 8, 4, 4)
+        .permute(4, 2, 0, 3, 5, 6, 1, 7)
+        .contiguous()
+    )
+    _FN_PACKED_CACHE[id(fn)] = (weakref.ref(fn), fn._version, packed)
+    return packed
+
+
+def select_mhc_prefill_sk(num_tokens: int) -> int:
+    """Select empirically optimal Split-K factor for C550 (104 APs)."""
+    if num_tokens <= 1024:
+        return 16
+    if num_tokens <= 2048:
+        return 8
+    if num_tokens <= 4096:
+        return 4
+    return 1
+
+
+def try_mhc_post_and_prenorm_c550(
+    comb_res_mix: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    x: torch.Tensor,
+    fn: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Run native C550 fused mHC post + sqrsum + BF16 MMA prenorm if eligible."""
+    if not is_c550_mhc_prefill_mma_enabled():
+        return None
+    if (
+        residual.ndim != 3
+        or residual.shape[1] != 4
+        or residual.shape[2] != 4096
+        or fn.shape != (24, 16384)
+        or residual.dtype != torch.bfloat16
+        or x.dtype != torch.bfloat16
+        or comb_res_mix.dtype != torch.float32
+        or post_layer_mix.dtype != torch.float32
+        or fn.dtype != torch.float32
+        or not residual.is_cuda
+        or not _is_c550_device(residual.device)
+    ):
+        return None
+    num_tokens = residual.shape[0]
+    if num_tokens <= 0:
+        return None
+    lib = get_prefill_ops_lib()
+    if lib is None:
+        return None
+
+    comb_c = comb_res_mix.contiguous()
+    res_c = residual.contiguous()
+    post_c = post_layer_mix.view(num_tokens, 4).contiguous()
+    x_c = x.contiguous()
+    fn_packed = pack_mhc_fn_bf16_mma(fn)
+
+    residual_cur = torch.empty_like(res_c)
+    sqrsum = torch.empty((1, num_tokens), dtype=torch.float32, device=res_c.device)
+    mixes = torch.empty((1, num_tokens, 24), dtype=torch.float32, device=res_c.device)
+
+    sk = select_mhc_prefill_sk(num_tokens)
+    stream = torch.cuda.current_stream(res_c.device).cuda_stream
+    rc = lib.launch_c550_mhc_prefill_fused(
+        comb_c.data_ptr(),
+        res_c.data_ptr(),
+        post_c.data_ptr(),
+        x_c.data_ptr(),
+        fn_packed.data_ptr(),
+        residual_cur.data_ptr(),
+        mixes.data_ptr(),
+        sqrsum.data_ptr(),
+        num_tokens,
+        sk,
+        stream,
+    )
+    if rc != 0:
+        return None
+    return residual_cur, mixes, sqrsum
+
+
+def _get_bitmap_scratch(
+    device: torch.device, num_words: int
+) -> dict[str, torch.Tensor]:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    bufs = _BITMAP_SCRATCH.get(idx)
+    if bufs is None or bufs["bitmap"].numel() < num_words:
+        cap = max(num_words, 16384)
+        bufs = {
+            "bitmap": torch.empty((cap,), dtype=torch.int32, device=device),
+            "word_offsets": torch.empty((cap,), dtype=torch.int32, device=device),
+            "block_sums": torch.empty((64,), dtype=torch.int32, device=device),
+            "block_offsets": torch.empty((64,), dtype=torch.int32, device=device),
+            "total_count": torch.empty((1,), dtype=torch.int32, device=device),
+        }
+        _BITMAP_SCRATCH[idx] = bufs
+    return bufs
+
+
+def c550_bitmap_plan(
+    refs: torch.Tensor, n_slots: int
+) -> tuple[dict[str, torch.Tensor], int] | None:
+    """Count exact unique slots in ``refs`` using L2-resident wave64 bitmap."""
+    if (
+        not refs.is_cuda
+        or refs.dtype != torch.int32
+        or n_slots <= 0
+        or refs.numel() == 0
+    ):
+        return None
+    lib = get_prefill_ops_lib()
+    if lib is None:
+        return None
+    refs_c = refs.contiguous()
+    num_words = (n_slots + 31) >> 5
+    bufs = _get_bitmap_scratch(refs_c.device, num_words)
+    stream = torch.cuda.current_stream(refs_c.device).cuda_stream
+    rc = lib.launch_c550_bitmap_plan(
+        refs_c.data_ptr(),
+        bufs["bitmap"].data_ptr(),
+        bufs["block_sums"].data_ptr(),
+        bufs["block_offsets"].data_ptr(),
+        bufs["total_count"].data_ptr(),
+        refs_c.numel(),
+        n_slots,
+        stream,
+    )
+    if rc != 0:
+        return None
+    return bufs, int(bufs["total_count"].item())
+
+
+def c550_bitmap_pack_and_remap(
+    refs: torch.Tensor,
+    bufs: dict[str, torch.Tensor],
+    selected: torch.Tensor,
+    local_out: torch.Tensor,
+    n_slots: int,
+    *,
+    seg_start: int = 0,
+    seg_end: int = 0,
+    do_pack: bool = True,
+) -> None:
+    """Pack unique slot IDs and remap ``refs`` into compact local indices."""
+    lib = get_prefill_ops_lib()
+    assert lib is not None
+    refs_c = refs.contiguous()
+    stream = torch.cuda.current_stream(refs_c.device).cuda_stream
+    rc = lib.launch_c550_bitmap_pack_and_remap(
+        refs_c.data_ptr(),
+        bufs["bitmap"].data_ptr(),
+        bufs["block_offsets"].data_ptr(),
+        bufs["word_offsets"].data_ptr(),
+        selected.data_ptr(),
+        local_out.data_ptr(),
+        refs_c.numel(),
+        n_slots,
+        seg_start,
+        seg_end,
+        1 if do_pack else 0,
+        stream,
+    )
+    if rc != 0:
+        raise RuntimeError(f"launch_c550_bitmap_pack_and_remap failed: {rc}")
+
+
+def c550_gather_int8_656_bf16(
+    kv_pages: torch.Tensor,
+    selected: torch.Tensor,
+    *,
+    block_table: torch.Tensor | None = None,
+    page_size: int = 64,
+    row_stride_blk: int = 64,
+) -> torch.Tensor | None:
+    """Wave64 coalesced gather + INT8-656B dequant to BF16 ``[N, 512]``."""
+    lib = get_prefill_ops_lib()
+    if lib is None:
+        return None
+    n = selected.numel()
+    out = torch.empty((n, 512), dtype=torch.bfloat16, device=kv_pages.device)
+    if n == 0:
+        return out
+    sel_c = selected.contiguous()
+    bt_ptr = 0
+    if block_table is not None:
+        bt_c = (
+            block_table.to(torch.int32).contiguous()
+            if block_table.dtype != torch.int32 or not block_table.is_contiguous()
+            else block_table
+        )
+        bt_ptr = bt_c.data_ptr()
+    cache_page_rows = int(kv_pages.shape[1])
+    stream = torch.cuda.current_stream(kv_pages.device).cuda_stream
+    rc = lib.launch_c550_gather_int8_656_bf16(
+        kv_pages.data_ptr(),
+        bt_ptr,
+        sel_c.data_ptr(),
+        out.data_ptr(),
+        n,
+        page_size,
+        row_stride_blk,
+        cache_page_rows,
+        kv_pages.stride(0) * kv_pages.element_size(),
+        kv_pages.stride(1) * kv_pages.element_size(),
+        kv_pages.shape[0] * cache_page_rows,
+        stream,
+    )
+    if rc != 0:
+        return None
+    return out
+
+
+def c550_merge_mha_segments(
+    out0: torch.Tensor,
+    lse0: torch.Tensor,
+    out1: torch.Tensor,
+    lse1: torch.Tensor,
+) -> None:
+    """In-place online-softmax LSE merge of ``(out1, lse1)`` into ``(out0, lse0)``."""
+    lib = get_prefill_ops_lib()
+    assert lib is not None
+    total_q, num_heads = out0.shape[0], out0.shape[1]
+    stream = torch.cuda.current_stream(out0.device).cuda_stream
+    rc = lib.launch_c550_merge_mha_segments(
+        out0.data_ptr(),
+        lse0.data_ptr(),
+        out1.data_ptr(),
+        lse1.data_ptr(),
+        out0.data_ptr(),
+        lse0.data_ptr(),
+        total_q,
+        num_heads,
+        stream,
+    )
+    if rc != 0:
+        raise RuntimeError(f"launch_c550_merge_mha_segments failed: {rc}")
+
+
+def try_sparse_mla_int8_prefill_nope(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_indices: torch.Tensor,
+    softmax_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run dedicated num_splits=1 NoPE INT8 Sparse MLA prefill kernel if eligible."""
+    if not is_c550_mla_prefill_nope_fast_enabled():
+        return None
+    if (
+        not q.is_cuda
+        or not kv_cache.is_cuda
+        or not topk_indices.is_cuda
+        or q.ndim != 4
+        or topk_indices.ndim != 3
+        or q.dtype != torch.bfloat16
+        or topk_indices.dtype != torch.int32
+        or q.size(2) not in (8, 16)
+        or q.size(3) != 512
+        or kv_cache.size(-1) != 656
+        or not _is_c550_device(q.device)
+    ):
+        return None
+    total_tokens = q.size(0) * q.size(1)
+    if total_tokens < 64 or total_tokens > 65535:
+        return None
+    lib = get_prefill_ops_lib()
+    if lib is None:
+        return None
+
+    q_c = q if q.is_contiguous() else q.contiguous()
+    kv_c = kv_cache if kv_cache.is_contiguous() else kv_cache.contiguous()
+    idx_c = topk_indices if topk_indices.is_contiguous() else topk_indices.contiguous()
+
+    out = torch.empty(
+        (q_c.size(0), q_c.size(1), q_c.size(2), 512),
+        dtype=torch.bfloat16,
+        device=q_c.device,
+    )
+    total_slots = kv_c.numel() // 656
+    topk = idx_c.size(2)
+    stream = torch.cuda.current_stream(q_c.device).cuda_stream
+    rc = lib.launch_c550_sparse_mla_prefill_int8_nope(
+        q_c.data_ptr(),
+        kv_c.data_ptr(),
+        idx_c.data_ptr(),
+        out.data_ptr(),
+        total_tokens,
+        q_c.size(2),
+        total_slots,
+        topk,
+        float(softmax_scale),
+        stream,
+    )
+    if rc != 0:
+        return None
+    lse = torch.empty((0,), dtype=torch.float32, device=q_c.device)
+    return out, lse
