@@ -89,9 +89,9 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
   // Shared memory layout (zero padding via Swizzle128B_I32_Wave64):
   //   H=32, W=4: 20480 + 640 + 8192 + 2320 = 31,632 B (2 CTAs/AP = 8 waves/AP)
   //   H=64, W=8: 40960 + 1280 + 16384 + 2320 = 60,944 B (1 CTA/AP = 8 waves/AP)
-  __shared__ alignas(16) int32_t s_q_raw[QTile::STORAGE_ELEMS];
+  alignas(16) __shared__ int32_t s_q_raw[QTile::STORAGE_ELEMS];
   __shared__ float s_w[MAX_GRP_N][NUM_HEADS];
-  __shared__ alignas(16) int32_t s_k_raw[WAVES_PER_CTA][KTile::STORAGE_ELEMS];
+  alignas(16) __shared__ int32_t s_k_raw[WAVES_PER_CTA][KTile::STORAGE_ELEMS];
   QTile s_q(s_q_raw);
   KTile s_k(s_k_raw[wave_id]);
 
@@ -257,8 +257,8 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
         int qrow = idx >> 3;
         int qcol = (idx & 7) * 4;
         uint4 v = q_u4[idx];
-        s_q.store_vec<uint2>(qrow, qcol + 0, make_uint2(v.x, v.y));
-        s_q.store_vec<uint2>(qrow, qcol + 2, make_uint2(v.z, v.w));
+        s_q.template store_vec<uint2>(qrow, qcol + 0, make_uint2(v.x, v.y));
+        s_q.template store_vec<uint2>(qrow, qcol + 2, make_uint2(v.z, v.w));
       }
 
       const int total_w = cur_grp_n * NUM_HEADS;
