@@ -129,20 +129,31 @@ def find_mooncake_master() -> str | None:
     return shutil.which("mooncake_master")
 
 
+DEFAULT_KV_LEASE_TTL_MS = 60000
+
+
 def master_command(
     master_port: int,
     metrics_port: int = 19003,
     *,
     eviction_high_watermark_ratio: float = 0.90,
+    default_kv_lease_ttl_ms: int = DEFAULT_KV_LEASE_TTL_MS,
     master_bin: str | None = None,
 ) -> list[str]:
-    """Build the command line for a host-local ``mooncake_master`` process."""
+    """Build the command line for a host-local ``mooncake_master`` process.
+
+    ``default_kv_lease_ttl_ms`` defaults to ``60000`` (60s) rather than
+    Mooncake's 10s built-in default so concurrent 250K-512K KV loads do not
+    hit ``-707 LEASE_EXPIRED`` while queued behind peer transfers.
+    """
     if not 1024 <= master_port <= 65535:
         raise ValueError("Choose an unprivileged Store master port")
     if not 1024 <= metrics_port <= 65535:
         raise ValueError("Choose an unprivileged Store metrics port")
     if not 0.1 <= eviction_high_watermark_ratio <= 0.99:
         raise ValueError("eviction_high_watermark_ratio must be in [0.1, 0.99]")
+    if default_kv_lease_ttl_ms < 1000:
+        raise ValueError("default_kv_lease_ttl_ms must be at least 1000 ms")
     binary = master_bin or find_mooncake_master()
     if not binary:
         raise ValueError(
@@ -153,6 +164,7 @@ def master_command(
         f"-rpc_port={master_port}",
         f"-metrics_port={metrics_port}",
         f"-eviction_high_watermark_ratio={eviction_high_watermark_ratio:.2f}",
+        f"-default_kv_lease_ttl={default_kv_lease_ttl_ms}",
     ]
 
 
