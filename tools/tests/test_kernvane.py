@@ -495,7 +495,7 @@ class KernvaneTest(unittest.TestCase):
         self.assertEqual(env["VLLM_METAX_ADAPTIVE_K"], "1")
         self.assertEqual(env["VLLM_METAX_ADAPTIVE_K_TIERS"], "3,4,7")
         self.assertEqual(env["VLLM_METAX_ADAPTIVE_K_MAX_BS"], "8")
-        self.assertEqual(env["VLLM_METAX_ADAPTIVE_K_GAMMA"], "0.09")
+        self.assertEqual(env["VLLM_METAX_ADAPTIVE_K_GAMMA"], "0.13")
         # Explicit user env override must win over profile default (0.60).
         self.assertEqual(env["VLLM_METAX_ADAPTIVE_K_PRIOR_P"], "0.55")
         self.assertNotIn("VLLM_METAX_ADAPTIVE_K_PRIOR_P", added)
