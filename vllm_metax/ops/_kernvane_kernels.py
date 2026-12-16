@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+"""Thin optional loader bridging ``vllm_metax`` to standalone ``kernvane-kernels``."""
+
+from __future__ import annotations
+
+import importlib
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+_LOADED: Any = None
+_TRIED: bool = False
+
+
+def is_kernvane_kernels_bridge_enabled() -> bool:
+    if os.environ.get("KERNVANE_C550_FAST_DECODE_OPS", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return False
+    return os.environ.get("KERNVANE_KERNELS_ENABLE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def get_kernvane_kernels() -> Any | None:
+    """Import ``kernvane_kernels`` (from site-packages or repo-local package)."""
+    global _LOADED, _TRIED
+    if not is_kernvane_kernels_bridge_enabled():
+        return None
+    if _TRIED:
+        return _LOADED
+    _TRIED = True
+    try:
+        _LOADED = importlib.import_module("kernvane_kernels")
+        return _LOADED
+    except ImportError:
+        pass
+
+    repo_pkg = Path(__file__).resolve().parents[2] / "packages" / "kernvane-kernels"
+    if (repo_pkg / "kernvane_kernels" / "__init__.py").is_file():
+        pkg_str = str(repo_pkg)
+        if pkg_str not in sys.path:
+            sys.path.insert(0, pkg_str)
+        try:
+            _LOADED = importlib.import_module("kernvane_kernels")
+            return _LOADED
+        except ImportError:
+            pass
+    return None

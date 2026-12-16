@@ -1,18 +1,40 @@
 # kernvane-kernels
 
-Standalone, zero-vLLM-dependency MetaX C550/C600 (`xcore1000` / `xcore1500`) GPU kernel library inspired by DeepGEMM.
+Standalone, DeepGEMM-style MetaX C550 (`xcore1000`) / C600 (`xcore1500`) native GPU kernel library with zero vLLM dependency.
 
-## Architecture
+## Features
 
-- **Layer 0 (`csrc/common/`)**: `__MACA_ARCH__` guards, wave64 MMA/sdot4/pk_fma intrinsics, bounded spin-wait watchdog (`watchdog.cuh`).
-- **Layer 1 (`csrc/<domain>/`)**: Self-contained `.cu` kernels (`attention/`, `linear_attn/`, `moe/`, `primitives/`).
-- **Layer 2 (`kernvane_kernels/runtime/`)**: Cached `ArchInfo`, recursive SHA-256 + `fcntl.flock` JIT/prebuilt loader, CUDAGraph-safe host-metadata dispatch policy.
-- **Layer 3 (`kernvane_kernels/ops/`)**: DeepGEMM-compatible `can_use_*` / `try_*` / strict APIs reusable from `vllm_metax`, SGLang, or standalone PyTorch scripts.
+- **Zero framework lock-in**: depends only on PyTorch + `mxcc` (usable from Kernvane, SGLang, or standalone PyTorch scripts).
+- **Recursive SHA-256 JIT & prebuilt verification**: hashes `.cu` plus all local `#include "..."` headers with `flock`-safe multi-rank builds.
+- **CUDAGraph-safe host-metadata dispatch**: zero `.item()` / D2H sync; every operator encodes its Pure-CUDAGraph verified C550 win envelope and falls back cleanly outside it.
+- **Layer-0 C550 primitives (`csrc/common/`)**: `arch.cuh` (`sdot4`, `mma_16x16x16`, `pk_fma_f32`, BF16 pack/unpack), `wave64_reduce.cuh`, `lds_swizzle.cuh`, `watchdog.cuh`.
+
+## Operators
+
+| Operator | Models Supported | C550 Pure-CUDAGraph Win Envelope |
+| --- | --- | --- |
+| `int8_paged_mqa` | DSA / Sparse-MLA models (`H in {32, 64}`, `D=128`) | `next_n=1..5` (varlen & 4D) |
+| `wave64_radix_topk` | All DSA / Sparse-MLA models (`K in {512, 1024, 2048}`) | `rows <= 16`, `L >= 32K` (`1.14x-1.25x` vs `top_k_per_row_decode`) |
+| `kda_decode_fused` | KDA / linear-attention models (`D=128, W=4`, any `H`) | `mk3in1` at `N*H >= 80` (`1.09x-1.26x`); `splitv` at `T=1` (`1.07x`) |
 
 ## Quick Start
 
 ```bash
-pip install -e ".[dev]"
+pip install -e packages/kernvane-kernels
 kernvane-kernels build --all --install
-pytest -v
 ```
+
+```python
+import kernvane_kernels as kk
+
+logits = kk.int8_paged_mqa_logits(
+    q, kv_cache, weights, context_lens, block_tables, max_model_len=max_len
+)
+```
+
+## Environment Controls
+
+- `KERNVANE_KERNELS_ENABLE=0`: disable all operators globally.
+- `KERNVANE_KERNELS_DISABLE=int8_paged_mqa,wave64_radix_topk`: disable specific operators.
+- `KERNVANE_KERNELS_DEBUG=1`: log one-time rejection reasons per operator.
+- `KERNVANE_KERNELS_CONFIG=/path/to/policy.json`: optional per-shape autotune overrides.

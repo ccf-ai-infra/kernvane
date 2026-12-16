@@ -298,6 +298,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Lazily-built merged q|k|v conv weight (built on first forward, after
         # weights are loaded). See _forward.
         self._merged_conv_weight: torch.Tensor | None = None
+        self._merged_conv_weight_bf16: torch.Tensor | None = None
+        self._dt_bias_bf16: torch.Tensor | None = None
+        self._o_norm_w_bf16: torch.Tensor | None = None
+        self._a_log_f32: torch.Tensor | None = None
         # Lazily-built stacked [f_b_proj.weight.T, g_b_proj.weight.T] for small-M bmm.
         self._merged_fg_b_weight: torch.Tensor | bool | None = None
 
@@ -532,15 +536,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        # Call the decorated eager break directly so host-side prefill branches
-        # are not captured by PIECEWISE CUDA graphs.
-        self._forward(
+        core_attn_out = self._forward(
             qkv_proj_states=qkv,
             g1=g1,
+            g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
         )
-        core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         return self.o_proj(core_attn_out)[0]
 
@@ -549,20 +551,21 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self,
         qkv_proj_states: torch.Tensor,
         g1: torch.Tensor,
+        g2: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ) -> None:
+    ) -> torch.Tensor:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
 
         if attn_metadata_raw is None:
-            return
+            return self.o_norm(core_attn_out, g2)
 
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
         if attn_metadata_narrowed is None:
             # Profile/warmup dummy runs may omit mamba-family metadata.
-            return
+            return self.o_norm(core_attn_out, g2)
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
         has_initial_state = attn_metadata_narrowed.has_initial_state
         non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
@@ -612,6 +615,109 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             ).contiguous()
         conv_weights = self._merged_conv_weight
         conv_bias = self.q_conv1d.bias
+        if (
+            self._merged_conv_weight_bf16 is None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self._merged_conv_weight_bf16 = conv_weights.to(torch.bfloat16).contiguous()
+            self._dt_bias_bf16 = self.dt_bias.to(torch.bfloat16).contiguous()
+            self._a_log_f32 = self.A_log.view(-1).contiguous()
+            if self.o_norm.weight is not None:
+                self._o_norm_w_bf16 = self.o_norm.weight.to(torch.bfloat16).contiguous()
+
+        # Fast fused KDA decode megakernel (conv1d + L2Norm + gate + recurrent +
+        # FusedRMSNormGated) on pure decode/spec-verify steps on C550.
+        if (
+            attn_metadata_narrowed.num_prefills == 0
+            and conv_bias is None
+            and safe_gate
+            and lower_bound is not None
+            and self.head_dim == 128
+            and self.conv_size == 4
+            and self._merged_conv_weight_bf16 is not None
+            and self._dt_bias_bf16 is not None
+            and self._o_norm_w_bf16 is not None
+            and self._a_log_f32 is not None
+        ):
+            pure_spec = (
+                use_spec
+                and spec_state_indices_tensor is not None
+                and num_accepted_tokens is not None
+                and spec_query_start_loc is not None
+                and (non_spec_token_indx is None or non_spec_token_indx.numel() == 0)
+            )
+            pure_plain = (
+                (not use_spec)
+                and attn_metadata_narrowed.num_decodes > 0
+                and non_spec_state_indices_tensor is not None
+            )
+            if pure_spec or pure_plain:
+                from vllm_metax.ops._kernvane_kernels import get_kernvane_kernels
+
+                kk = get_kernvane_kernels()
+                if kk is not None:
+                    n_seqs = (
+                        num_spec_decodes
+                        if pure_spec
+                        else attn_metadata_narrowed.num_decodes
+                    )
+                    if pure_spec:
+                        assert spec_state_indices_tensor is not None
+                        max_t = spec_state_indices_tensor.size(-1)
+                        t_seq = (
+                            num_actual_tokens // n_seqs
+                            if n_seqs > 0 and num_actual_tokens >= n_seqs
+                            else 0
+                        )
+                        valid_shape = 0 < t_seq <= max_t <= 8
+                    else:
+                        t_seq = 1
+                        valid_shape = num_actual_tokens == n_seqs
+                    if (
+                        valid_shape
+                        and kk.select_kda_decode_mode(
+                            n_seqs, self.local_num_heads, t_seq
+                        )
+                        is not None
+                    ):
+                        if pure_spec:
+                            assert spec_state_indices_tensor is not None
+                            assert spec_query_start_loc is not None
+                            s_idx = spec_state_indices_tensor
+                            c_idx = spec_state_indices_tensor[:, 0][:n_seqs]
+                            cu_sl = spec_query_start_loc[: n_seqs + 1]
+                            n_acc = num_accepted_tokens
+                        else:
+                            assert non_spec_state_indices_tensor is not None
+                            s_idx = non_spec_state_indices_tensor[:n_seqs]
+                            c_idx = s_idx
+                            cu_sl = None
+                            n_acc = None
+                        if kk.try_kda_decode_fused(
+                            qkv_proj_states,
+                            conv_state,
+                            self._merged_conv_weight_bf16,
+                            g1,
+                            g2[:num_actual_tokens].contiguous(),
+                            beta,
+                            self._o_norm_w_bf16,
+                            core_attn_out[0, :num_actual_tokens],
+                            recurrent_state,
+                            s_idx,
+                            c_idx,
+                            self._a_log_f32,
+                            self._dt_bias_bf16,
+                            num_seqs=n_seqs,
+                            t_seq=t_seq,
+                            num_heads=self.local_num_heads,
+                            scale=self.head_dim**-0.5,
+                            lower_bound=float(lower_bound),
+                            eps=float(self.o_norm.eps),
+                            cu_seqlens=cu_sl,
+                            num_accepted=n_acc,
+                            is_spec=pure_spec,
+                        ):
+                            return core_attn_out
 
         # Split projections / gating into spec (draft-verify) and non-spec token
         # groups when speculative decoding is active. Spec tokens carry
@@ -838,3 +944,4 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 core_attn_out[0, :num_actual_tokens] = core_attn_out_non_spec[
                     0, :num_actual_tokens
                 ]
+        return self.o_norm(core_attn_out, g2)
