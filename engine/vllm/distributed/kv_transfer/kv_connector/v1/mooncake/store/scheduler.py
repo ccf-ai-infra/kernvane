@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # Adapted from vllm-project/vllm-ascend
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
+import time
 from collections.abc import Sequence
 
 from vllm.config import VllmConfig
@@ -17,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator imp
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (  # noqa: E501
     BoundaryPut,
     LoadSpec,
+    MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
@@ -147,6 +150,12 @@ class MooncakeStoreScheduler:
         self.lookup_async = kvc_extra_config.get("lookup_async", False)
         # Skips lookup CPU cost on instances that never load KV from the store.
         self.enable_lookup = kvc_extra_config.get("enable_lookup", True)
+        # Short-lived per-request lookup cache prevents waiting requests that
+        # repeatedly fail KV allocation from hammering Mooncake with
+        # batch_is_exist RPCs on every scheduler step (<= 0 disables caching).
+        self.lookup_cache_ttl_sec = float(
+            kvc_extra_config.get("lookup_cache_ttl_sec", 5.0)
+        )
         self.save_decode_cache = kvc_extra_config.get("save_decode_cache", False)
         kv_event_config = vllm_config.kv_events_config
         self.enable_kv_events = bool(
@@ -199,6 +208,8 @@ class MooncakeStoreScheduler:
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
+        # req_id -> (monotonic_ts, num_tokens, num_block_hashes, lookup_result)
+        self._lookup_cache: dict[str, tuple[float, int, int, MooncakeLookupResult]] = {}
         self._request_trackers: dict[str, RequestTracker] = {}  # scheduled new requests
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
         self._unfinished_request_ids: set[str] = set()
@@ -232,17 +243,42 @@ class MooncakeStoreScheduler:
         # unnecessary ZMQ serialization and Mooncake batch_is_exist RPCs.
         max_external_hit_tokens = (request.num_tokens - 1) // align * align
         if max_external_hit_tokens <= num_computed_tokens:
+            self.load_specs.pop(request.request_id, None)
             return 0, False
 
-        lookup_result = self.client.lookup(
-            request.request_id,
-            request.num_tokens,
-            request.block_hashes,
-            non_block=self.lookup_async,
+        cache_ttl = getattr(self, "lookup_cache_ttl_sec", 0.0)
+        lookup_cache: dict[str, tuple[float, int, int, MooncakeLookupResult]] | None = (
+            getattr(self, "_lookup_cache", None) if cache_ttl > 0 else None
         )
+        num_hashes = len(request.block_hashes)
+        lookup_result: MooncakeLookupResult | None = None
+        if lookup_cache is not None:
+            cached = lookup_cache.get(request.request_id)
+            if (
+                cached is not None
+                and (time.monotonic() - cached[0]) < cache_ttl
+                and cached[1] == request.num_tokens
+                and cached[2] == num_hashes
+            ):
+                lookup_result = cached[3]
+
         if lookup_result is None:
-            # Lookup not ready yet; scheduler will retry on a later step.
-            return None, False
+            lookup_result = self.client.lookup(
+                request.request_id,
+                request.num_tokens,
+                request.block_hashes,
+                non_block=self.lookup_async,
+            )
+            if lookup_result is None:
+                # Lookup not ready yet; scheduler will retry on a later step.
+                return None, False
+            if lookup_cache is not None:
+                lookup_cache[request.request_id] = (
+                    time.monotonic(),
+                    request.num_tokens,
+                    num_hashes,
+                    lookup_result,
+                )
         num_external_hit_tokens = lookup_result.hit_length
 
         if num_external_hit_tokens < num_computed_tokens:
@@ -259,6 +295,7 @@ class MooncakeStoreScheduler:
         )
 
         if need_to_allocate <= 0:
+            self.load_specs.pop(request.request_id, None)
             return 0, False
 
         self.load_specs[request.request_id] = LoadSpec(
@@ -285,6 +322,8 @@ class MooncakeStoreScheduler:
 
         self._unfinished_requests[request.request_id] = (request, local_block_ids)
         self._unfinished_request_ids.add(request.request_id)
+        if hasattr(self, "_lookup_cache"):
+            self._lookup_cache.pop(request.request_id, None)
 
         if request.request_id not in self.load_specs:
             return
@@ -317,6 +356,8 @@ class MooncakeStoreScheduler:
 
         for finished_req_id in scheduler_output.finished_req_ids:
             self.client.discard(finished_req_id)
+            if hasattr(self, "_lookup_cache"):
+                self._lookup_cache.pop(finished_req_id, None)
             self.load_specs.pop(finished_req_id, None)
             self._pending_sharded_sync_req_ids.discard(finished_req_id)
             self._request_trackers.pop(finished_req_id, None)
@@ -325,6 +366,8 @@ class MooncakeStoreScheduler:
 
         preempted_ids = scheduler_output.preempted_req_ids or set()
         for req_id in preempted_ids:
+            if hasattr(self, "_lookup_cache"):
+                self._lookup_cache.pop(req_id, None)
             self.load_specs.pop(req_id, None)
             self._pending_sharded_sync_req_ids.discard(req_id)
             if request_tracker := self._request_trackers.get(req_id):
@@ -794,6 +837,8 @@ class MooncakeStoreScheduler:
 
         Returns True on ACK from worker, False on NACK or RPC error.
         """
+        if hasattr(self, "_lookup_cache"):
+            self._lookup_cache.clear()
         try:
             ok = self.client.reset()
             if ok:

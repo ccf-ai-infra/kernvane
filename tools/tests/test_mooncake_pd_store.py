@@ -102,10 +102,22 @@ class MooncakePDStoreTest(unittest.TestCase):
                 "-rpc_port=50151",
                 "-metrics_port=19003",
                 "-eviction_high_watermark_ratio=0.90",
+                "-default_kv_lease_ttl=60000",
             ],
         )
+        custom_cmd = master_command(
+            50151,
+            19003,
+            default_kv_lease_ttl_ms=120000,
+            master_bin="/opt/conda/bin/mooncake_master",
+        )
+        self.assertIn("-default_kv_lease_ttl=120000", custom_cmd)
         with self.assertRaises(ValueError):
             master_command(80, 19003, master_bin="/bin/true")
+        with self.assertRaises(ValueError):
+            master_command(
+                50151, 19003, default_kv_lease_ttl_ms=500, master_bin="/bin/true"
+            )
 
         with patch.object(mcs.importlib.util, "find_spec", return_value=None):
             with self.assertRaisesRegex(ValueError, "Python package 'mooncake'"):
