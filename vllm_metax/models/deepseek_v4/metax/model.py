@@ -665,6 +665,83 @@ class DeepseekV4MegaMoEExperts(nn.Module):
 DeepseekV4MegaMoEExperts.weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
 
 
+from vllm_metax.ops import c550_decode_ops as _c550_decode_ops
+
+
+class _C550GateLinear(GateLinear):
+    """GateLinear subclass routing small-M BF16->FP32 GEMMs to C550 MMA/GEMV."""
+
+    def forward(self, x: torch.Tensor):
+        max_m = 64 if self.weight.shape[0] >= 256 else 32
+        if (
+            self.allow_cublas_router_gemm
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and self.out_dtype == torch.float32
+            and 1 <= x.shape[0] <= max_m
+            and x.shape[1] % 256 == 0
+            and _c550_decode_ops.is_c550_fast_decode_ops_enabled()
+        ):
+            ext = _c550_decode_ops.get_decode_ops_ext()
+            if ext is not None:
+                out = _c550_decode_ops.fused_gate_linear_fp32(x, self.weight)
+                return self._return(out)
+        return super().forward(x)
+
+
+def _install_c550_dsv4_router(experts: nn.Module) -> None:
+    """Upgrade a FusedTopKBiasRouter on DeepseekV4MoE to C550 Wave64 top-k."""
+    router = getattr(experts, "router", None)
+    if router is None:
+        return
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+        FusedTopKBiasRouter,
+        _get_padding_mask,
+    )
+
+    if not isinstance(router, FusedTopKBiasRouter):
+        return
+    if (
+        router.scoring_func != "sqrtsoftplus"
+        or router._hash_indices_table is not None
+        or router.num_fused_shared_experts != 0
+    ):
+        return
+
+    class _C550FusedTopKBiasRouter(FusedTopKBiasRouter):
+        def _compute_routing(
+            self,
+            hidden_states: torch.Tensor,
+            router_logits: torch.Tensor,
+            indices_type: torch.dtype | None,
+            *,
+            input_ids: torch.Tensor | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out_id_dtype = torch.int32 if indices_type is None else indices_type
+            res = _c550_decode_ops.try_fast_dsv4_topk_softplus_sqrt(
+                router_logits,
+                self.e_score_correction_bias.data
+                if self.e_score_correction_bias is not None
+                else None,
+                self.top_k,
+                self.renormalize,
+                out_id_dtype,
+                self.routed_scaling_factor,
+                is_padding=_get_padding_mask(router_logits.shape[0]),
+                input_ids=input_ids,
+                bias_vl=self.bias_vl.data if self.bias_vl is not None else None,
+                image_sentinel_lo=self.image_sentinel_lo,
+            )
+            if res is not None:
+                return res
+            return super()._compute_routing(
+                hidden_states, router_logits, indices_type, input_ids=input_ids
+            )
+
+    router.__class__ = _C550FusedTopKBiasRouter
+
+
 class DeepseekV4MoE(nn.Module):
     def __init__(
         self,
@@ -738,7 +815,7 @@ class DeepseekV4MoE(nn.Module):
                 f"{moe_backend} for this checkpoint."
             )
 
-        self.gate = GateLinear(
+        self.gate = _C550GateLinear(
             input_size=config.hidden_size,
             output_size=self.n_routed_experts,
             bias=False,
@@ -911,6 +988,7 @@ class DeepseekV4MoE(nn.Module):
             num_redundant_experts=eplb_config.num_redundant_experts,
             is_sequence_parallel=self.use_sequence_parallel,
         )
+        _install_c550_dsv4_router(self.experts)
 
     def forward(
         self,

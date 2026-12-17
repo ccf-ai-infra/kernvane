@@ -369,6 +369,25 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # stream
     ]
     lib.launch_c550_unpack_int8_moe.restype = ctypes.c_int
+
+    if hasattr(lib, "launch_c550_gather_int8_576_bf16"):
+        lib.launch_c550_gather_int8_576_bf16.argtypes = [
+            ctypes.c_void_p,  # out
+            ctypes.c_void_p,  # k_cache
+            ctypes.c_void_p,  # seq_lens
+            ctypes.c_void_p,  # gather_lens (nullable)
+            ctypes.c_void_p,  # block_table
+            ctypes.c_int64,  # out_stride0
+            ctypes.c_int64,  # out_stride1
+            ctypes.c_int64,  # block_stride_bytes
+            ctypes.c_int64,  # bt_stride0
+            ctypes.c_int32,  # bt_cols
+            ctypes.c_int32,  # cache_block_size
+            ctypes.c_int32,  # offset
+            ctypes.c_int32,  # num_reqs
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_c550_gather_int8_576_bf16.restype = ctypes.c_int
     return lib
 
 
@@ -1036,3 +1055,68 @@ def sp_reduce_scatter_bf16(x_full: torch.Tensor, tp_group: Any) -> torch.Tensor:
     out = torch.empty((shard_rows, x_c.shape[1]), dtype=x_c.dtype, device=x_c.device)
     torch.distributed.reduce_scatter_tensor(out, x_c, group=tp_group.device_group)
     return out
+
+
+def try_gather_int8_576_bf16_c550(
+    out: torch.Tensor,
+    k_cache: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor | None,
+    block_table: torch.Tensor,
+    block_size: int,
+    offset: int,
+) -> bool:
+    """Run native Wave64 576B INT8 KV gather+dequant for DeepSeek-V4(.1) prefill."""
+    if not is_c550_fast_prefill_ops_enabled():
+        return False
+    if (
+        not out.is_cuda
+        or out.dtype != torch.bfloat16
+        or out.dim() != 3
+        or out.shape[2] != 512
+        or out.stride(2) != 1
+        or (out.stride(1) & 7) != 0
+        or (out.stride(0) & 7) != 0
+        or not k_cache.is_cuda
+        or k_cache.element_size() != 1
+        or (k_cache.stride(0) & 7) != 0
+        or not seq_lens.is_cuda
+        or seq_lens.dtype != torch.int32
+        or not seq_lens.is_contiguous()
+        or not block_table.is_cuda
+        or block_table.dtype != torch.int32
+        or block_table.dim() != 2
+        or block_table.stride(1) != 1
+        or block_size <= 0
+    ):
+        return False
+    if gather_lens is not None and (
+        not gather_lens.is_cuda
+        or gather_lens.dtype != torch.int32
+        or not gather_lens.is_contiguous()
+    ):
+        return False
+    num_reqs = int(seq_lens.shape[0])
+    if num_reqs == 0:
+        return True
+    lib = get_prefill_ops_lib()
+    if lib is None or not hasattr(lib, "launch_c550_gather_int8_576_bf16"):
+        return False
+    stream_ptr = int(torch.cuda.current_stream(out.device).cuda_stream)
+    rc = lib.launch_c550_gather_int8_576_bf16(
+        out.data_ptr(),
+        k_cache.data_ptr(),
+        seq_lens.data_ptr(),
+        gather_lens.data_ptr() if gather_lens is not None else 0,
+        block_table.data_ptr(),
+        int(out.stride(0)),
+        int(out.stride(1)),
+        int(k_cache.stride(0)),
+        int(block_table.stride(0)),
+        int(block_table.shape[1]),
+        int(block_size),
+        int(offset),
+        num_reqs,
+        stream_ptr,
+    )
+    return rc == 0

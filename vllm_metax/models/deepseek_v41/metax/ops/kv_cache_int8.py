@@ -953,6 +953,18 @@ def dequantize_and_gather_k_cache_int8(
     block_size: int,
     offset: int,
 ) -> None:
+    from vllm_metax.ops.c550_prefill_ops import try_gather_int8_576_bf16_c550
+
+    if try_gather_int8_576_bf16_c550(
+        out,
+        k_cache,
+        seq_lens,
+        gather_lens,
+        block_table,
+        block_size,
+        offset,
+    ):
+        return
     dequantize_and_gather_k_cache_triton_int8(
         out,
         k_cache,

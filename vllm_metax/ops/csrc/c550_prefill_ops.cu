@@ -1240,3 +1240,91 @@ extern "C" int launch_c550_unpack_int8_moe(
       reinterpret_cast<int32_t*>(topk_ids_out), rows, H, topk);
   return 0;
 }
+
+// ---------------------------------------------------------------------------
+// Native Wave64 576B INT8 KV Dequantize + Gather for DeepSeek-V4(.1) Prefill
+// Block layout: [block_size * 512 int8 values] + [block_size * 16 fp32 scales]
+// One Wave64 per token: 64 lanes x 8 int8 (uint2 load) -> 8 bf16 (uint4 store).
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) c550_gather_int8_576_bf16_kernel(
+    __maca_bfloat16* __restrict__ out, const int8_t* __restrict__ k_cache,
+    const int32_t* __restrict__ seq_lens,
+    const int32_t* __restrict__ gather_lens,
+    const int32_t* __restrict__ block_table, int64_t out_stride0,
+    int64_t out_stride1, int64_t block_stride_bytes, int64_t bt_stride0,
+    int32_t bt_cols, int32_t cache_block_size, int32_t offset,
+    int32_t num_reqs) {
+  const int batch_idx = blockIdx.y;
+  if (batch_idx >= num_reqs) return;
+
+  const int wave_id = threadIdx.x >> 6;
+  const int lane = threadIdx.x & 63;
+  const int worker_id = blockIdx.x * 4 + wave_id;
+  const int num_workers = gridDim.x * 4;
+
+  const int seq_len = seq_lens[batch_idx];
+  const int gather_len =
+      (gather_lens != nullptr) ? gather_lens[batch_idx] : seq_len;
+  if (gather_len <= 0) return;
+  const int start_pos = seq_len - gather_len;
+
+  const int32_t* bt_row = block_table + batch_idx * bt_stride0;
+  __maca_bfloat16* out_batch = out + batch_idx * out_stride0;
+  const int64_t scale_region_off = static_cast<int64_t>(cache_block_size) * 512;
+  const int qblock_idx = lane >> 2;  // 0..15 (32 dims / group)
+
+  for (int i = worker_id; i < gather_len; i += num_workers) {
+    const int pos = start_pos + i;
+    const int block_in_seq = pos / cache_block_size;
+    const int pos_in_block = pos - block_in_seq * cache_block_size;
+    if (block_in_seq < 0 || block_in_seq >= bt_cols) continue;
+
+    const int64_t phys_blk = static_cast<int64_t>(bt_row[block_in_seq]);
+    if (phys_blk < 0) continue;
+
+    const int8_t* blk_ptr = k_cache + phys_blk * block_stride_bytes;
+    const int8_t* tok_data = blk_ptr + static_cast<int64_t>(pos_in_block) * 512;
+    const float* tok_scales = reinterpret_cast<const float*>(
+        blk_ptr + scale_region_off + static_cast<int64_t>(pos_in_block) * 64);
+
+    const float sc = tok_scales[qblock_idx];
+    const uint2 raw = *reinterpret_cast<const uint2*>(
+        tok_data + static_cast<int64_t>(lane) * 8);
+    const int8_t* i8 = reinterpret_cast<const int8_t*>(&raw);
+
+    uint4 out_u;
+    __maca_bfloat16* ob = reinterpret_cast<__maca_bfloat16*>(&out_u);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      ob[k] = __float2bfloat16(static_cast<float>(i8[k]) * sc);
+    }
+
+    __maca_bfloat16* dst =
+        out_batch + static_cast<int64_t>(offset + i) * out_stride1 + lane * 8;
+    *reinterpret_cast<uint4*>(dst) = out_u;
+  }
+}
+
+extern "C" int launch_c550_gather_int8_576_bf16(
+    void* out, const void* k_cache, const void* seq_lens,
+    const void* gather_lens, const void* block_table, int64_t out_stride0,
+    int64_t out_stride1, int64_t block_stride_bytes, int64_t bt_stride0,
+    int32_t bt_cols, int32_t cache_block_size, int32_t offset, int32_t num_reqs,
+    void* stream) {
+  if (num_reqs <= 0 || cache_block_size <= 0 || bt_cols <= 0 ||
+      (block_stride_bytes & 7) != 0 || (out_stride1 & 7) != 0) {
+    return -1;
+  }
+  mcStream_t st = reinterpret_cast<mcStream_t>(stream);
+  const int ctas_per_req = (num_reqs <= 2) ? 208 : ((num_reqs <= 4) ? 104 : 64);
+  dim3 grid(ctas_per_req, num_reqs);
+  c550_gather_int8_576_bf16_kernel<<<grid, 256, 0, st>>>(
+      reinterpret_cast<__maca_bfloat16*>(out),
+      reinterpret_cast<const int8_t*>(k_cache),
+      reinterpret_cast<const int32_t*>(seq_lens),
+      reinterpret_cast<const int32_t*>(gather_lens),
+      reinterpret_cast<const int32_t*>(block_table), out_stride0, out_stride1,
+      block_stride_bytes, bt_stride0, bt_cols, cache_block_size, offset,
+      num_reqs);
+  return (mcGetLastError() == mcSuccess) ? 0 : -2;
+}

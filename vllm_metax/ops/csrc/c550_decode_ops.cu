@@ -937,7 +937,7 @@ torch::Tensor fused_gate_linear_fp32(torch::Tensor x, torch::Tensor weight,
   const auto* wp = reinterpret_cast<const __maca_bfloat16*>(weight.data_ptr());
   auto* op = out.data_ptr<float>();
 
-  if (M >= 8 && (K % 256 == 0) && (K >= 2048)) {
+  if (M >= 4 && (K % 256 == 0) && (K >= 2048)) {
     constexpr int SK = 8;
     auto partial = torch::empty({SK, M, N}, x.options().dtype(torch::kFloat32));
     auto* pp = partial.data_ptr<float>();
@@ -2276,6 +2276,197 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
                              fn);
 }
 
+// ---------------------------------------------------------------------------
+// Wave64 Native DeepSeek-V4(.1) sqrtsoftplus + bias Top-K Router
+// Single Wave64 per token, zero LDS, zero __syncthreads(), exact tie-breaking
+// (smallest expert id wins). Supports E in {128, 256, 384}, topk in {3, 6}.
+// ---------------------------------------------------------------------------
+namespace {
+
+template <int NUM_EXPERTS, int TOPK, typename IdType>
+__global__ void __launch_bounds__(64) fast_dsv4_topk_softplus_sqrt_kernel(
+    const float* __restrict__ gating_output,
+    const float* __restrict__ correction_bias,
+    const bool* __restrict__ is_padding,
+    const int64_t* __restrict__ input_ids_i64,
+    const int32_t* __restrict__ input_ids_i32,
+    const float* __restrict__ bias_vl, float* __restrict__ topk_weights,
+    IdType* __restrict__ topk_ids, int num_tokens, float routed_scaling_factor,
+    int64_t image_sentinel_lo) {
+  constexpr int PER_LANE = NUM_EXPERTS / 64;
+  const int row = blockIdx.x;
+  if (row >= num_tokens) return;
+  const int lane = threadIdx.x;
+
+  if (is_padding != nullptr && is_padding[row]) {
+    if (lane < TOPK) {
+      topk_weights[row * TOPK + lane] = 0.0f;
+      topk_ids[row * TOPK + lane] = static_cast<IdType>(-1);
+    }
+    return;
+  }
+
+  bool use_vl = false;
+  if (bias_vl != nullptr && image_sentinel_lo > 0) {
+    int64_t tok = (input_ids_i64 != nullptr)
+                      ? input_ids_i64[row]
+                      : static_cast<int64_t>(input_ids_i32[row]);
+    use_vl = (tok >= image_sentinel_lo && tok < image_sentinel_lo + 5);
+  }
+  const float* bptr = use_vl ? bias_vl : correction_bias;
+  const float* gptr = gating_output + static_cast<int64_t>(row) * NUM_EXPERTS;
+
+  float w_reg[PER_LANE];
+  float cur_reg[PER_LANE];
+#pragma unroll
+  for (int j = 0; j < PER_LANE; ++j) {
+    const int e = j * 64 + lane;
+    const float lg = gptr[e];
+    const float sp = (lg > 20.0f) ? lg : log1pf(expf(lg));
+    const float w = sqrtf(sp);
+    float c = w + bptr[e];
+    if (isnan(c)) c = -1e30f;
+    w_reg[j] = w;
+    cur_reg[j] = c;
+  }
+
+  float sel_w[TOPK];
+  int sel_id[TOPK];
+  float w_sum = 0.0f;
+
+#pragma unroll
+  for (int slot = 0; slot < TOPK; ++slot) {
+    float best_v = -INFINITY;
+    int best_e = NUM_EXPERTS;
+    float best_w = 0.0f;
+#pragma unroll
+    for (int j = 0; j < PER_LANE; ++j) {
+      const int e = j * 64 + lane;
+      const float v = cur_reg[j];
+      if (v > best_v || (v == best_v && e < best_e)) {
+        best_v = v;
+        best_e = e;
+        best_w = w_reg[j];
+      }
+    }
+#pragma unroll
+    for (int offset = 32; offset > 0; offset >>= 1) {
+      const float ov = __shfl_xor_sync(~0ULL, best_v, offset);
+      const int oe = __shfl_xor_sync(~0ULL, best_e, offset);
+      const float ow = __shfl_xor_sync(~0ULL, best_w, offset);
+      if (ov > best_v || (ov == best_v && oe < best_e)) {
+        best_v = ov;
+        best_e = oe;
+        best_w = ow;
+      }
+    }
+    sel_id[slot] = best_e;
+    sel_w[slot] = best_w;
+    w_sum += best_w;
+#pragma unroll
+    for (int j = 0; j < PER_LANE; ++j) {
+      if (j * 64 + lane == best_e) {
+        cur_reg[j] = -INFINITY;
+      }
+    }
+  }
+
+  if (lane == 0) {
+    const float scale = routed_scaling_factor / ((w_sum > 0.0f) ? w_sum : 1.0f);
+    float* wp = topk_weights + static_cast<int64_t>(row) * TOPK;
+    IdType* ip = topk_ids + static_cast<int64_t>(row) * TOPK;
+#pragma unroll
+    for (int slot = 0; slot < TOPK; ++slot) {
+      wp[slot] = sel_w[slot] * scale;
+      ip[slot] = static_cast<IdType>(sel_id[slot]);
+    }
+  }
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor> fast_dsv4_topk_softplus_sqrt(
+    torch::Tensor gating_output, torch::Tensor correction_bias, int topk,
+    float routed_scaling_factor, bool indices_int64,
+    c10::optional<torch::Tensor> is_padding,
+    c10::optional<torch::Tensor> input_ids,
+    c10::optional<torch::Tensor> bias_vl, int64_t image_sentinel_lo) {
+  TORCH_CHECK(gating_output.is_cuda() && correction_bias.is_cuda(),
+              "inputs must be CUDA");
+  TORCH_CHECK(gating_output.dim() == 2 && gating_output.is_contiguous(),
+              "gating_output must be contiguous 2D");
+  TORCH_CHECK(gating_output.dtype() == torch::kFloat32 &&
+                  correction_bias.dtype() == torch::kFloat32,
+              "fp32 required");
+  const int num_tokens = gating_output.size(0);
+  const int num_experts = gating_output.size(1);
+  TORCH_CHECK(
+      correction_bias.size(0) == num_experts && correction_bias.is_contiguous(),
+      "correction_bias shape mismatch");
+
+  auto id_dtype = indices_int64 ? torch::kInt64 : torch::kInt32;
+  auto topk_weights = torch::empty({num_tokens, topk}, gating_output.options());
+  auto topk_ids =
+      torch::empty({num_tokens, topk}, gating_output.options().dtype(id_dtype));
+  if (num_tokens == 0) {
+    return {topk_weights, topk_ids};
+  }
+
+  const bool* pad_ptr =
+      is_padding.has_value() ? is_padding->data_ptr<bool>() : nullptr;
+  const float* bvl_ptr = (bias_vl.has_value() && image_sentinel_lo > 0)
+                             ? bias_vl->data_ptr<float>()
+                             : nullptr;
+  const int64_t* ids64_ptr = nullptr;
+  const int32_t* ids32_ptr = nullptr;
+  if (bvl_ptr != nullptr) {
+    TORCH_CHECK(input_ids.has_value() && input_ids->is_contiguous(),
+                "bias_vl requires contiguous input_ids");
+    if (input_ids->dtype() == torch::kInt64) {
+      ids64_ptr = input_ids->data_ptr<int64_t>();
+    } else {
+      ids32_ptr = input_ids->data_ptr<int32_t>();
+    }
+  }
+
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  auto launch = [&](auto e_tag, auto k_tag) {
+    constexpr int E = decltype(e_tag)::value;
+    constexpr int K = decltype(k_tag)::value;
+    if (indices_int64) {
+      fast_dsv4_topk_softplus_sqrt_kernel<E, K, int64_t>
+          <<<num_tokens, 64, 0, stream>>>(
+              gating_output.data_ptr<float>(),
+              correction_bias.data_ptr<float>(), pad_ptr, ids64_ptr, ids32_ptr,
+              bvl_ptr, topk_weights.data_ptr<float>(),
+              topk_ids.data_ptr<int64_t>(), num_tokens, routed_scaling_factor,
+              image_sentinel_lo);
+    } else {
+      fast_dsv4_topk_softplus_sqrt_kernel<E, K, int32_t>
+          <<<num_tokens, 64, 0, stream>>>(
+              gating_output.data_ptr<float>(),
+              correction_bias.data_ptr<float>(), pad_ptr, ids64_ptr, ids32_ptr,
+              bvl_ptr, topk_weights.data_ptr<float>(),
+              topk_ids.data_ptr<int32_t>(), num_tokens, routed_scaling_factor,
+              image_sentinel_lo);
+    }
+  };
+
+  if (num_experts == 384 && topk == 6) {
+    launch(std::integral_constant<int, 384>{},
+           std::integral_constant<int, 6>{});
+  } else if (num_experts == 256 && topk == 6) {
+    launch(std::integral_constant<int, 256>{},
+           std::integral_constant<int, 6>{});
+  } else if (num_experts == 128 && topk == 3) {
+    launch(std::integral_constant<int, 128>{},
+           std::integral_constant<int, 3>{});
+  } else {
+    TORCH_CHECK(false, "unsupported (num_experts, topk)");
+  }
+  return {topk_weights, topk_ids};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fused_gate_linear_fp32", &fused_gate_linear_fp32,
         "Fused BF16->FP32 GateLinear GEMV", py::arg("x"), py::arg("weight"),
@@ -2327,4 +2518,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Fused mHC Post+Sqrsum+MMA Prenorm (H=4096 SK=64 / H=5120 SK=80)",
         py::arg("comb_res_mix"), py::arg("residual_in"),
         py::arg("post_layer_mix"), py::arg("x_in"), py::arg("fn"));
+  m.def("fast_dsv4_topk_softplus_sqrt", &fast_dsv4_topk_softplus_sqrt,
+        "Wave64 DeepSeek-V4(.1) sqrtsoftplus+bias Top-K Router",
+        py::arg("gating_output"), py::arg("correction_bias"), py::arg("topk"),
+        py::arg("routed_scaling_factor"), py::arg("indices_int64"),
+        py::arg("is_padding") = py::none(), py::arg("input_ids") = py::none(),
+        py::arg("bias_vl") = py::none(), py::arg("image_sentinel_lo") = 0);
 }

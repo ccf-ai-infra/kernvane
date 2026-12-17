@@ -802,3 +802,69 @@ def try_fast_mhc_post_mma_sk64(
         x_in.contiguous(),
         fn.contiguous(),
     )
+
+
+def try_fast_dsv4_topk_softplus_sqrt(
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor | None,
+    topk: int,
+    renormalize: bool,
+    indices_dtype: torch.dtype,
+    routed_scaling_factor: float,
+    *,
+    is_padding: torch.Tensor | None = None,
+    input_ids: torch.Tensor | None = None,
+    bias_vl: torch.Tensor | None = None,
+    image_sentinel_lo: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run native Wave64 DeepSeek-V4(.1) sqrtsoftplus+bias Top-K router if eligible."""
+    if not is_c550_fast_decode_ops_enabled():
+        return None
+    if (
+        not renormalize
+        or correction_bias is None
+        or not gating_output.is_cuda
+        or gating_output.dim() != 2
+        or gating_output.dtype != torch.float32
+        or correction_bias.dtype != torch.float32
+        or indices_dtype not in (torch.int32, torch.int64)
+        or (gating_output.shape[1], topk) not in ((384, 6), (256, 6), (128, 3))
+        or correction_bias.shape != (gating_output.shape[1],)
+    ):
+        return None
+    if is_padding is not None and (
+        not is_padding.is_cuda
+        or is_padding.dtype != torch.bool
+        or is_padding.shape != (gating_output.shape[0],)
+    ):
+        return None
+    if (
+        bias_vl is not None
+        and image_sentinel_lo > 0
+        and (
+            input_ids is None
+            or not input_ids.is_cuda
+            or input_ids.dtype not in (torch.int32, torch.int64)
+            or not bias_vl.is_cuda
+            or bias_vl.dtype != torch.float32
+            or bias_vl.shape != (gating_output.shape[1],)
+        )
+    ):
+        return None
+    ext = get_decode_ops_ext()
+    if ext is None:
+        return None
+    fn = getattr(ext, "fast_dsv4_topk_softplus_sqrt", None)
+    if fn is None:
+        return None
+    return fn(
+        gating_output.contiguous(),
+        correction_bias.contiguous(),
+        int(topk),
+        float(routed_scaling_factor),
+        indices_dtype == torch.int64,
+        is_padding.contiguous() if is_padding is not None else None,
+        input_ids.contiguous() if input_ids is not None else None,
+        bias_vl.contiguous() if bias_vl is not None else None,
+        int(image_sentinel_lo),
+    )
