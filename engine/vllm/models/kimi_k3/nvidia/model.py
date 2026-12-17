@@ -174,6 +174,8 @@ def can_shard_sequence_parallel_shared_expert(vllm_config: VllmConfig) -> bool:
 
 
 def maybe_init_gemm_rs_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) -> bool:
+    if current_platform.device_name == "maca":
+        return False
     # Both feature flags may be enabled; the worker's static SP topology binds
     # its singleton to exactly one mode.
     all_reduce = not use_sequence_parallel

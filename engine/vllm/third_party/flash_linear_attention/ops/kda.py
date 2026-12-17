@@ -25,10 +25,16 @@ from .index import prepare_chunk_indices
 from .l2norm import l2norm_fwd
 from .op import exp2, log
 from .solve_tril import solve_tril
+from vllm.platforms import current_platform
 from .utils import FLA_CHUNK_SIZE, is_amd
 
 BT_LIST_AUTOTUNE = [32, 64, 128]
-NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if is_amd else [4, 8, 16, 32]
+# MACA does not support 32-warp Triton configurations.
+NUM_WARPS_AUTOTUNE = (
+    [2, 4, 8, 16]
+    if (is_amd or current_platform.device_name == "maca")
+    else [4, 8, 16, 32]
+)
 
 
 def fused_recurrent_kda_fwd(

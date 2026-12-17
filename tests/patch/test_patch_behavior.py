@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_metax.patch.enhancement.performance import pp_batch_balance
-from vllm_metax.patch.models.kimi_k3 import disable_gemm_rs_ar
 
 
 def test_pp_balance_transforms_target_schedule():
@@ -67,9 +66,7 @@ def test_pp_balance_defers_excess_decodes_without_starvation():
         (None, "use_v2_model_runner", False),
     ],
 )
-def test_pp_balance_scope_rejects_incompatible_configuration(
-    section, attribute, value
-):
+def test_pp_balance_scope_rejects_incompatible_configuration(section, attribute, value):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=2,
@@ -103,7 +100,6 @@ def test_kimi_gemm_rs_ar_is_disabled_on_maca(
         "vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar",
         None,
     )
-    assert model.maybe_init_gemm_rs_ar is disable_gemm_rs_ar._maybe_init_gemm_rs_ar
     assert (
         model.maybe_init_gemm_rs_ar(None, use_sequence_parallel=sequence_parallel)
         is False

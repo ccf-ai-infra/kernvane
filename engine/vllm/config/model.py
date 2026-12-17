@@ -2617,6 +2617,7 @@ def _get_and_verify_max_len(
                 "yarn",
                 "deepseek_yarn",
                 "deepseek_llama_scaling",
+                "telechat3-yarn",
             ):
                 # NOTE: rope_type == "default" does not define factor https://github.com/huggingface/transformers/blob/v4.45.2/src/transformers/modeling_rope_utils.py
                 # NOTE: This assumes all layer types have the same scaling factor.

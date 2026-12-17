@@ -89,28 +89,14 @@ def test_mtp_zero_init_bugfix_persisted() -> None:
     ).read_text(encoding="utf-8")
     assert "topk_indices_buffer = torch.zeros(" in mtp_src
 
-    patch_init = (
-        REPO_ROOT / "vllm_metax/patch/bugfix/__init__.py"
+    speculator_src = (
+        REPO_ROOT
+        / "engine/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py"
     ).read_text(encoding="utf-8")
-    assert "from . import mtp_speculator_zero_init" in patch_init
-
-    import torch
-
-    patch_path = REPO_ROOT / "vllm_metax/patch/bugfix/mtp_speculator_zero_init.py"
-    spec = importlib.util.spec_from_file_location("mtp_spec_patch", patch_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    class _DummySpec:
-        def __init__(self) -> None:
-            self.hidden_states = torch.ones(4, 8)
-            self.draft_tokens = torch.ones(4, 2, dtype=torch.int32)
-
-    s = _DummySpec()
-    mod._zero_speculator_buffers(s)
-    assert s.hidden_states.abs().sum().item() == 0.0
-    assert s.draft_tokens.abs().sum().item() == 0
+    assert "def _zero_speculator_buffers(self)" in speculator_src
+    assert "self._zero_speculator_buffers()" in speculator_src
+    assert "finally:" in speculator_src
+    assert not (REPO_ROOT / "vllm_metax/patch/bugfix/mtp_speculator_zero_init.py").exists()
 
 
 def test_kpool_dcp_default_disabled_and_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:

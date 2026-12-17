@@ -383,6 +383,8 @@ def _get_kv_b_proj_input_dtype(
     weight_dtype = weight.dtype if weight is not None else kv_b_proj.params_dtype
     if weight_dtype == torch.int32:
         return kv_b_proj.params_dtype
+    if weight is not None and weight.dtype == torch.int8:
+        return None
     if weight_dtype == torch.uint8:
         return None
     if weight_dtype == current_platform.fp8_dtype():

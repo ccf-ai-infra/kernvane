@@ -832,6 +832,19 @@ class MossAudioModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return max_position_embeddings, "language_config.max_position_embeddings"
 
 
+class JoyAIModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    """JoyAI LLM Flash (modified DeepSeek V3/V4 MLA architecture)."""
+
+    def is_deepseek_mla(self) -> bool:
+        if not hasattr(self.hf_text_config, "model_type"):
+            return False
+        if self.hf_text_config.model_type in ("joyai_llm_flash",):
+            if hasattr(self.hf_text_config, "compress_ratios"):
+                return getattr(self.hf_text_config, "head_dim", None) is not None
+            return getattr(self.hf_text_config, "kv_lora_rank", None) is not None
+        return False
+
+
 # hf_config.model_type -> convertor class
 MODEL_ARCH_CONFIG_CONVERTORS = {
     "bailing_hybrid_mtp": BailingHybridMTPModelArchConfigConvertor,
@@ -851,6 +864,7 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "gemma4_unified_text": Gemma4ModelArchConfigConvertor,
     "glm4_moe_mtp": GLM4MoeMTPModelArchConfigConvertor,
     "glm_ocr_mtp": GLM4MoeMTPModelArchConfigConvertor,
+    "joyai_llm_flash": JoyAIModelArchConfigConvertor,
     "longcat_flash": LongCatFlashModelArchConfigConvertor,
     "longcat_flash_mtp": LongCatFlashMTPModelArchConfigConvertor,
     "mamba": MambaModelArchConfigConvertor,

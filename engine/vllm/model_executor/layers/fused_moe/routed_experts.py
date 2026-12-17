@@ -1001,9 +1001,35 @@ class RoutedExperts(PluggableLayer):
 
         return False if return_success else None
 
+    def _normalize_channel_scales(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        """Normalize per-channel weight scales in transposed fused MoE checkpoints."""
+        expert_mapping = self.get_expert_mapping(include_fused=True)
+        for name, tensor in weights:
+            if tensor.ndim == 3 and tensor.shape[-2] == 1 and tensor.shape[-1] != 1:
+                qual_name = f"{self.layer_name}.{name}"
+                for param_name, weight_name, _, _ in expert_mapping:
+                    if weight_name not in qual_name:
+                        continue
+                    destination = qual_name.replace(weight_name, param_name)
+                    param = getattr(
+                        self, destination.removeprefix(f"{self.layer_name}."), None
+                    )
+                    if (
+                        "scale" in destination
+                        and getattr(param, "quant_method", None)
+                        == FusedMoeWeightScaleSupported.CHANNEL.value
+                    ):
+                        tensor = tensor.transpose(-1, -2)
+                    break
+            yield name, tensor
+
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
+        if self.is_fused_checkpoint_transposed:
+            weights = self._normalize_channel_scales(weights)
         expert_mapping = self.get_expert_mapping(include_fused=True)
         mapping_by_expert = _index_expert_mapping(expert_mapping)
 

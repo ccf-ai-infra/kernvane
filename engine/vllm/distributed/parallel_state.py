@@ -1073,6 +1073,11 @@ class GroupCoordinator:
         all_gather_group: "GroupCoordinator | None",
         all_gather_tensors: dict[str, bool] | None,
     ) -> bool:
+        from vllm.platforms import current_platform
+
+        # MACA PP send/recv does not safely support the all-gather optimization.
+        if current_platform.device_name == "maca":
+            return False
         if all_gather_group is None:
             return False
         use_all_gather = numel % all_gather_group.world_size == 0

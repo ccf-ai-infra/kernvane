@@ -3,6 +3,7 @@
 
 import copy
 import functools
+import os
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
@@ -34,6 +35,46 @@ else:
     )
 
 logger = init_logger(__name__)
+
+
+def _update_nested_hf_config(target: Any, updates: Mapping[str, Any]) -> None:
+    from transformers import PretrainedConfig
+
+    for key, value in updates.items():
+        nested = (
+            target.get(key) if isinstance(target, dict) else getattr(target, key, None)
+        )
+        if isinstance(value, dict) and isinstance(nested, (dict, PretrainedConfig)):
+            _update_nested_hf_config(nested, value)
+        elif isinstance(target, dict):
+            target[key] = copy.deepcopy(value)
+        else:
+            setattr(target, key, copy.deepcopy(value))
+
+
+class _DraftHfOverrides:
+    """Picklable dictionary overrides followed by SpeculativeConfig.hf_config_override."""
+
+    def __init__(
+        self,
+        target_hf_overrides: Mapping[str, Any],
+        transformers_mtp_overrides: dict[str, Any] | None = None,
+    ) -> None:
+        self.target_hf_overrides = copy.deepcopy(dict(target_hf_overrides))
+        self.transformers_mtp_overrides = copy.deepcopy(transformers_mtp_overrides)
+
+    def __call__(self, hf_config: PreTrainedConfig) -> PreTrainedConfig:
+        from transformers import PretrainedConfig
+
+        for key, value in self.target_hf_overrides.items():
+            nested = getattr(hf_config, key, None)
+            if isinstance(nested, PretrainedConfig) and isinstance(value, dict):
+                _update_nested_hf_config(nested, value)
+            else:
+                setattr(hf_config, key, copy.deepcopy(value))
+        return SpeculativeConfig.hf_config_override(
+            hf_config, self.transformers_mtp_overrides
+        )
 
 MTPModelTypes = Literal[
     "deepseek_mtp",
@@ -717,6 +758,29 @@ class SpeculativeConfig:
             # target's config, so it needs none of the rewrites below
             hf_config.update(transformers_mtp_overrides)
             return hf_config
+        if "DSparkMiniMaxDraftModel" in (getattr(hf_config, "architectures", None) or []):
+            quantization = getattr(hf_config, "quantization_config", None)
+            hf_config = getattr(hf_config, "text_config", hf_config)
+            if (
+                quantization is not None
+                and getattr(hf_config, "quantization_config", None) is None
+            ):
+                hf_config.quantization_config = copy.deepcopy(quantization)
+            dflash = dict(getattr(hf_config, "dflash_config", None) or {})
+            dflash.setdefault("causal", False)
+            hf_config.model_type = "minimax_m3_dspark"
+            hf_config.update(
+                {
+                    "architectures": ["DSparkMiniMaxDraftModel"],
+                    "dflash_config": dflash,
+                    "markov_rank": hf_config.dspark_markov_rank,
+                }
+            )
+            return hf_config
+        if hf_config.model_type == "joyai_llm_flash":
+            # Preserve JoyAI's dense MTP identity across the deepseek_mtp rewrite.
+            hf_config.joyai_dense_mtp = True
+            hf_config.model_type = "deepseek_mtp"
         initial_architecture = hf_config.architectures[0]
         if initial_architecture == "RadioMBartPrefixForCausalLM" and getattr(
             getattr(hf_config, "decoder", None), "causal_vision_prefix", False
@@ -1199,10 +1263,10 @@ class SpeculativeConfig:
         target via ``functools.partial`` over a module-referenceable static
         method instead.
         """
-        if not callable(target_hf_overrides):
-            return functools.partial(
-                SpeculativeConfig.hf_config_override,
-                transformers_mtp_overrides=transformers_mtp_overrides,
+        if target_hf_overrides is None or isinstance(target_hf_overrides, Mapping):
+            return _DraftHfOverrides(
+                target_hf_overrides or {},
+                transformers_mtp_overrides,
             )
 
         return functools.partial(
@@ -1223,7 +1287,112 @@ class SpeculativeConfig:
         parts = model.split(".")
         return len(parts) >= 2 and all(part.isidentifier() for part in parts)
 
+    def _init_minimax_dspark(self) -> "SpeculativeConfig":
+        """Initialize standalone MiniMax M3 DSpark checkpoint without target quant."""
+        arch = "DSparkMiniMaxDraftModel"
+        target = self.target_model_config
+        assert target is not None
+        if self.model is None:
+            self.model = os.path.join(target.model, "dspark")
+            if not os.path.isfile(os.path.join(self.model, "config.json")):
+                raise ValueError(
+                    f"MiniMax DSpark checkpoint not found in {self.model}; "
+                    "set speculative_config.model to a standalone DSpark checkpoint"
+                )
+
+        self.prompt_lookup_max = 0
+        self.prompt_lookup_min = 0
+        draft = ModelConfig(
+            model=self.model,
+            runner="draft",
+            tokenizer=self.model if self.use_heterogeneous_vocab else target.tokenizer,
+            tokenizer_mode=target.tokenizer_mode,
+            trust_remote_code=target.trust_remote_code,
+            allowed_local_media_path=target.allowed_local_media_path,
+            allowed_media_domains=target.allowed_media_domains,
+            dtype=target.dtype,
+            seed=target.seed,
+            revision=self.revision,
+            code_revision=self.code_revision,
+            tokenizer_revision=target.tokenizer_revision,
+            max_model_len=self.max_model_len,  # type: ignore[arg-type]
+            spec_target_max_model_len=target.max_model_len,
+            quantization=self.quantization,
+            enforce_eager=target.enforce_eager,
+            max_logprobs=target.max_logprobs,
+            hf_overrides=SpeculativeConfig.compose_draft_hf_overrides(
+                target.hf_overrides, None
+            ),
+            config_format=target.config_format,
+        )
+        if arch not in draft.architectures:
+            raise ValueError(
+                f"MiniMax DSpark requires a {arch} checkpoint; "
+                f"got {draft.architectures} from {self.model}"
+            )
+        self.draft_model_config = draft
+        self.parallel_drafting = True
+        hf_config = draft.hf_config
+        if self.num_speculative_tokens is not None and hasattr(
+            hf_config, "num_lookahead_tokens"
+        ):
+            hf_config.num_lookahead_tokens = self.num_speculative_tokens
+        if self.num_speculative_tokens is None:
+            block_size = getattr(hf_config, "block_size", None)
+            if block_size is None:
+                block_size = getattr(hf_config, "dspark_block_size", None)
+            self.num_speculative_tokens = block_size
+        if self.num_speculative_tokens is None:
+            raise ValueError(
+                "A speculative model was provided, but "
+                "`num_speculative_tokens` was not provided"
+            )
+
+        dspark_draft_topk = self.dspark_draft_topk
+        if dspark_draft_topk is None:
+            dspark_draft_topk = getattr(hf_config, "dspark_draft_topk", None)
+        if dspark_draft_topk is not None:
+            draft_vocab_size = (
+                getattr(hf_config, "draft_vocab_size", None) or hf_config.vocab_size
+            )
+            if not 1 <= dspark_draft_topk <= draft_vocab_size:
+                raise ValueError(
+                    "dspark_draft_topk must be between 1 and the "
+                    f"draft vocabulary size ({draft_vocab_size})"
+                )
+            raise ValueError(
+                "dspark_draft_topk is only supported by "
+                "Qwen3DSparkModel and Qwen3OmniDSparkModel"
+            )
+
+        self.draft_tensor_parallel_size = SpeculativeConfig._verify_and_get_draft_tp(
+            self.target_parallel_config, self.draft_tensor_parallel_size
+        )
+        SpeculativeConfig._maybe_override_draft_max_position_embeddings(
+            draft.hf_config, target.max_model_len
+        )
+        draft.max_model_len = SpeculativeConfig._maybe_override_draft_max_model_len(
+            self.max_model_len, draft.max_model_len, target.max_model_len
+        )
+        self.draft_parallel_config = SpeculativeConfig.create_draft_parallel_config(
+            self.target_parallel_config,
+            self.draft_tensor_parallel_size,
+            draft_model_config=draft,
+        )
+        if self.index_share_for_mtp_iteration is not None:
+            raise ValueError(
+                "index_share_for_mtp_iteration is only supported with method='mtp'"
+            )
+        return self
+
     def __post_init__(self):
+        target = self.target_model_config
+        if (
+            self.method == "dspark"
+            and target is not None
+            and target.hf_config.model_type in ("minimax_m3_vl", "minimax_m3_text")
+        ):
+            return self._init_minimax_dspark()
         # Note: "method" is a new parameter that helps to extend the
         # configuration of non-model-based proposers, and the "model" parameter
         # will be used to set the draft model, eagle head, or additional weight

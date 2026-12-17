@@ -107,60 +107,72 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             self.vllm_config, self.device, cudagraph_mode, decode_query_len=1
         )
 
+    def _zero_speculator_buffers(self) -> None:
+        hs = getattr(self, "hidden_states", None)
+        if hs is not None and hasattr(hs, "zero_"):
+            hs.zero_()
+        dt = getattr(self, "draft_tokens", None)
+        if dt is not None and hasattr(dt, "zero_"):
+            dt.zero_()
+
     def capture(self) -> None:
         logger.info("Capturing model for speculator...")
-        # Reset indices to zeros to prevent stale values from prior
-        # dummy runs to cause out-of-bounds indexing during capture.
+        # Reset indices and draft buffers to zeros to prevent stale values from
+        # prior dummy runs or uninitialized memory poisoning the draft head.
+        self._zero_speculator_buffers()
         self.last_token_indices.zero_()
         self.idx_mapping.zero_()
 
-        # Capture the prefill routine (model forward + compute_logits +
-        # sample).
-        # For FULL graphs, the entire routine is recorded as one graph.
-        # For PIECEWISE, only the model's compiled regions are captured
-        # and the rest (compute_logits, gumbel_sample) runs eagerly.
-        # Draft prefill reuses the target model's attention metadata at
-        # runtime, so capture builds its dummy metadata through the target
-        # model runner's builders and buffers.
-        assert self.prefill_cudagraph_manager is not None
-        if self.prefill_cudagraph_manager.use_breakable_cg:
-            self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
+        try:
+            # Capture the prefill routine (model forward + compute_logits +
+            # sample).
+            # For FULL graphs, the entire routine is recorded as one graph.
+            # For PIECEWISE, only the model's compiled regions are captured
+            # and the rest (compute_logits, gumbel_sample) runs eagerly.
+            # Draft prefill reuses the target model's attention metadata at
+            # runtime, so capture builds its dummy metadata through the target
+            # model runner's builders and buffers.
+            assert self.prefill_cudagraph_manager is not None
+            if self.prefill_cudagraph_manager.use_breakable_cg:
+                self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
 
-        self.on_prefill_begin(self.max_num_reqs)
-        self.prefill_cudagraph_manager.capture(
-            self._prefill,
-            self.model_state,
-            self.target_input_buffers,
-            self.block_tables,
-            self.target_attn_groups,
-            self.kv_cache_config,
-            progress_bar_desc="Capturing prefill CUDA graphs",
-        )
-        self.on_prefill_end(self.max_num_reqs)
+            self.on_prefill_begin(self.max_num_reqs)
+            self.prefill_cudagraph_manager.capture(
+                self._prefill,
+                self.model_state,
+                self.target_input_buffers,
+                self.block_tables,
+                self.target_attn_groups,
+                self.kv_cache_config,
+                progress_bar_desc="Capturing prefill CUDA graphs",
+            )
+            self.on_prefill_end(self.max_num_reqs)
 
-        if self.num_speculative_steps == 1:
-            return
+            if self.num_speculative_steps == 1:
+                return
 
-        self.on_multi_step_decode_begin(self.max_num_reqs)
-        # Capture either the fused decode loop or one decode step per graph.
-        assert self.decode_cudagraph_manager is not None
-        decode_fn = (
-            self._generate_fused_drafts
-            if self.supports_decode_metadata_update
-            else self._generate_draft
-        )
-        self.decode_cudagraph_manager.capture(
-            decode_fn,
-            self.model_state,
-            self.input_buffers,
-            self.block_tables,
-            self.attn_groups,
-            self.kv_cache_config,
-            progress_bar_desc="Capturing decode CUDA graphs",
-            specialize_spec_tokens=self.supports_decode_metadata_update
-            and self.speculative_config.uses_dynamic_speculative_decoding(),
-        )
-        self.on_multi_step_decode_end(self.max_num_reqs)
+            self.on_multi_step_decode_begin(self.max_num_reqs)
+            # Capture either the fused decode loop or one decode step per graph.
+            assert self.decode_cudagraph_manager is not None
+            decode_fn = (
+                self._generate_fused_drafts
+                if self.supports_decode_metadata_update
+                else self._generate_draft
+            )
+            self.decode_cudagraph_manager.capture(
+                decode_fn,
+                self.model_state,
+                self.input_buffers,
+                self.block_tables,
+                self.attn_groups,
+                self.kv_cache_config,
+                progress_bar_desc="Capturing decode CUDA graphs",
+                specialize_spec_tokens=self.supports_decode_metadata_update
+                and self.speculative_config.uses_dynamic_speculative_decoding(),
+            )
+            self.on_multi_step_decode_end(self.max_num_reqs)
+        finally:
+            self._zero_speculator_buffers()
 
     @torch.inference_mode()
     def propose(
