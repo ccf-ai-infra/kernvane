@@ -80,8 +80,7 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
     int clean_logits) {
   static_assert(NUM_HEADS == 32 || NUM_HEADS == 64,
                 "NUM_HEADS must be 32 or 64");
-  static_assert(BLOCK_KV == 32 || BLOCK_KV == 64,
-                "BLOCK_KV must be 32 or 64");
+  static_assert(BLOCK_KV == 32 || BLOCK_KV == 64, "BLOCK_KV must be 32 or 64");
   constexpr int KV_TILES = BLOCK_KV / 16;
   constexpr int H_TILES = NUM_HEADS / 16;
   constexpr int THREADS = WAVES_PER_CTA * 64;
@@ -506,32 +505,32 @@ int launch_fast_int8_paged_mqa_logits_v4_bs(
     const int num_ctas = num_sms * 2;
     if (block_kv == 64) {
       fast_int8_paged_mqa_logits_v4_kernel<32, 4, 64>
-          <<<num_ctas, 256, 0, stream>>>(
-              q, kv, w, cl, bt, ri, lo, B, next_n, num_kv_blocks, bt_stride_0,
-              weights_stride_0, kv_stride_0_bytes, max_context_len, ctx_2d,
-              clean_logits);
+          <<<num_ctas, 256, 0, stream>>>(q, kv, w, cl, bt, ri, lo, B, next_n,
+                                         num_kv_blocks, bt_stride_0,
+                                         weights_stride_0, kv_stride_0_bytes,
+                                         max_context_len, ctx_2d, clean_logits);
     } else {
       fast_int8_paged_mqa_logits_v4_kernel<32, 4, 32>
-          <<<num_ctas, 256, 0, stream>>>(
-              q, kv, w, cl, bt, ri, lo, B, next_n, num_kv_blocks, bt_stride_0,
-              weights_stride_0, kv_stride_0_bytes, max_context_len, ctx_2d,
-              clean_logits);
+          <<<num_ctas, 256, 0, stream>>>(q, kv, w, cl, bt, ri, lo, B, next_n,
+                                         num_kv_blocks, bt_stride_0,
+                                         weights_stride_0, kv_stride_0_bytes,
+                                         max_context_len, ctx_2d, clean_logits);
     }
   } else if (num_heads == 64) {
     // 8 waves/CTA x 1 CTA/AP = 8 waves/AP (62.7 KB LDS <= 64 KB)
     const int num_ctas = num_sms;
     if (block_kv == 64) {
       fast_int8_paged_mqa_logits_v4_kernel<64, 8, 64>
-          <<<num_ctas, 512, 0, stream>>>(
-              q, kv, w, cl, bt, ri, lo, B, next_n, num_kv_blocks, bt_stride_0,
-              weights_stride_0, kv_stride_0_bytes, max_context_len, ctx_2d,
-              clean_logits);
+          <<<num_ctas, 512, 0, stream>>>(q, kv, w, cl, bt, ri, lo, B, next_n,
+                                         num_kv_blocks, bt_stride_0,
+                                         weights_stride_0, kv_stride_0_bytes,
+                                         max_context_len, ctx_2d, clean_logits);
     } else {
       fast_int8_paged_mqa_logits_v4_kernel<64, 8, 32>
-          <<<num_ctas, 512, 0, stream>>>(
-              q, kv, w, cl, bt, ri, lo, B, next_n, num_kv_blocks, bt_stride_0,
-              weights_stride_0, kv_stride_0_bytes, max_context_len, ctx_2d,
-              clean_logits);
+          <<<num_ctas, 512, 0, stream>>>(q, kv, w, cl, bt, ri, lo, B, next_n,
+                                         num_kv_blocks, bt_stride_0,
+                                         weights_stride_0, kv_stride_0_bytes,
+                                         max_context_len, ctx_2d, clean_logits);
     }
   } else {
     return -2;

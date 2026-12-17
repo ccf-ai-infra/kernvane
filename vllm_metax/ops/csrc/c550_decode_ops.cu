@@ -1885,8 +1885,8 @@ __global__ void fast_moe_align_block_size_1cta_kernel(
 
 // ===========================================================================
 // Kernel 6 (#4): Native mxcc SK-MMA Fused mHC Post + Sqrsum + BF16 MMA Prenorm
-// Drop-in replacement for _MHC_FUSED_TILELANG_KERNEL for hc=4, H in {4096, 5120},
-// M<=64 (SK=64 for H=4096, SK=80 for H=5120; H_SLICE=64 in both cases).
+// Drop-in replacement for _MHC_FUSED_TILELANG_KERNEL for hc=4, H in {4096,
+// 5120}, M<=64 (SK=64 for H=4096, SK=80 for H=5120; H_SLICE=64 in both cases).
 // ===========================================================================
 template <int H, int SK>
 __global__ void fast_mhc_fused_post_mma_sk64_dropin_kernel(
