@@ -144,6 +144,10 @@ def mhc_fused_post_pre_splits(hidden_size: int, hc_mult: int) -> tuple[int, ...]
     splits = {config[1] for config in configs if config is not None}
     if hidden_size == 4096 and hc_mult == 4:
         splits.add(64)
+        splits.add(1)
+    elif hidden_size == 5120 and hc_mult == 4:
+        splits.add(80)
+        splits.add(1)
     return tuple(sorted(splits))
 
 

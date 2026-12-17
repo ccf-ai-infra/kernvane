@@ -402,18 +402,26 @@ def mhc_fused_post_pre_delayed_tilelang(
         is_fast_mhc_prefill_enabled()
         and num_tokens >= 1024
         and hc_mult == 4
-        and hidden_size == 4096
+        and hidden_size in (4096, 5120)
         and mix_size == 24
         and x.dtype == torch.bfloat16
         and fn.dtype == torch.float32
     ):
-        from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
-            fast_mhc_post_and_prenorm,
-        )
+        from vllm_metax.ops.c550_prefill_ops import try_mhc_post_and_prenorm_c550
 
-        residual_cur, mixes, sqrsum = fast_mhc_post_and_prenorm(
+        c550_fused = try_mhc_post_and_prenorm_c550(
             comb_res_mix, residual, post_layer_mix, x, fn
         )
+        if c550_fused is not None:
+            residual_cur, mixes, sqrsum = c550_fused
+        else:
+            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+                fast_mhc_post_and_prenorm,
+            )
+
+            residual_cur, mixes, sqrsum = fast_mhc_post_and_prenorm(
+                comb_res_mix, residual, post_layer_mix, x, fn
+            )
     else:
         residual_cur = torch.empty_like(residual)
         _MHC_POST_TILELANG_KERNEL(

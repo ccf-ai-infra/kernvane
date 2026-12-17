@@ -238,6 +238,22 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.launch_c550_mhc_prefill_fused.restype = ctypes.c_int
 
+    lib.launch_c550_mhc_prefill_fused_h.argtypes = [
+        ctypes.c_void_p,  # comb
+        ctypes.c_void_p,  # res_in
+        ctypes.c_void_p,  # post
+        ctypes.c_void_p,  # x
+        ctypes.c_void_p,  # fn_packed
+        ctypes.c_void_p,  # res_out
+        ctypes.c_void_p,  # mixes
+        ctypes.c_void_p,  # sqr
+        ctypes.c_int,  # M
+        ctypes.c_int,  # H
+        ctypes.c_int,  # sk
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_mhc_prefill_fused_h.restype = ctypes.c_int
+
     lib.launch_c550_bitmap_plan.argtypes = [
         ctypes.c_void_p,  # refs
         ctypes.c_void_p,  # bitmap
@@ -468,10 +484,10 @@ def get_prefill_ops_lib() -> ctypes.CDLL | None:
 
 
 def pack_mhc_fn_bf16_mma(fn: torch.Tensor) -> torch.Tensor:
-    """Pre-pack FP32 ``fn [24, 16384]`` into L2-coalesced MMA-B BF16 layout.
+    """Pre-pack FP32 ``fn [24, 4*H]`` (``H in {4096, 5120}``) into MMA-B BF16 layout.
 
-    Result shape: ``[32_it, 2_kh, 2_nh, 2_sloc, 8_kt, 4_grp, 16_row, 4_v]``
-    (1.0 MiB contiguous BF16, cached per layer by weakref).
+    Result shape: ``[total_iters, 2_kh, 2_nh, 2_sloc, 8_kt, 4_grp, 16_row, 4_v]``
+    (1.0 MiB for H=4096 / 1.25 MiB for H=5120, cached per layer by weakref).
     """
     hit = _FN_PACKED_CACHE.get(id(fn))
     if hit is not None:
@@ -484,10 +500,12 @@ def pack_mhc_fn_bf16_mma(fn: torch.Tensor) -> torch.Tensor:
             del _FN_PACKED_CACHE[key]
         while len(_FN_PACKED_CACHE) >= _FN_PACKED_CACHE_LIMIT:
             del _FN_PACKED_CACHE[next(iter(_FN_PACKED_CACHE))]
-    fn_pad = torch.zeros((32, 4 * 4096), device=fn.device, dtype=torch.bfloat16)
+    hidden_size = fn.shape[1] // 4
+    total_iters = hidden_size // 128
+    fn_pad = torch.zeros((32, 4 * hidden_size), device=fn.device, dtype=torch.bfloat16)
     fn_pad[:24].copy_(fn.to(torch.bfloat16))
     packed = (
-        fn_pad.view(2, 16, 2, 2, 32, 8, 4, 4)
+        fn_pad.view(2, 16, 2, 2, total_iters, 8, 4, 4)
         .permute(4, 2, 0, 3, 5, 6, 1, 7)
         .contiguous()
     )
@@ -495,8 +513,16 @@ def pack_mhc_fn_bf16_mma(fn: torch.Tensor) -> torch.Tensor:
     return packed
 
 
-def select_mhc_prefill_sk(num_tokens: int) -> int:
+def select_mhc_prefill_sk(num_tokens: int, hidden_size: int = 4096) -> int:
     """Select empirically optimal Split-K factor for C550 (104 APs)."""
+    if hidden_size == 5120:
+        if num_tokens <= 1024:
+            return 20
+        if num_tokens <= 2048:
+            return 8
+        if num_tokens <= 4096:
+            return 4
+        return 1
     if num_tokens <= 1024:
         return 16
     if num_tokens <= 2048:
@@ -519,8 +545,8 @@ def try_mhc_post_and_prenorm_c550(
     if (
         residual.ndim != 3
         or residual.shape[1] != 4
-        or residual.shape[2] != 4096
-        or fn.shape != (24, 16384)
+        or residual.shape[2] not in (4096, 5120)
+        or fn.shape != (24, 4 * residual.shape[2])
         or residual.dtype != torch.bfloat16
         or x.dtype != torch.bfloat16
         or comb_res_mix.dtype != torch.float32
@@ -531,6 +557,7 @@ def try_mhc_post_and_prenorm_c550(
     ):
         return None
     num_tokens = residual.shape[0]
+    hidden_size = residual.shape[2]
     if num_tokens <= 0:
         return None
     lib = get_prefill_ops_lib()
@@ -547,9 +574,9 @@ def try_mhc_post_and_prenorm_c550(
     sqrsum = torch.empty((1, num_tokens), dtype=torch.float32, device=res_c.device)
     mixes = torch.empty((1, num_tokens, 24), dtype=torch.float32, device=res_c.device)
 
-    sk = select_mhc_prefill_sk(num_tokens)
+    sk = select_mhc_prefill_sk(num_tokens, hidden_size)
     stream = torch.cuda.current_stream(res_c.device).cuda_stream
-    rc = lib.launch_c550_mhc_prefill_fused(
+    rc = lib.launch_c550_mhc_prefill_fused_h(
         comb_c.data_ptr(),
         res_c.data_ptr(),
         post_c.data_ptr(),
@@ -559,6 +586,7 @@ def try_mhc_post_and_prenorm_c550(
         mixes.data_ptr(),
         sqrsum.data_ptr(),
         num_tokens,
+        hidden_size,
         sk,
         stream,
     )

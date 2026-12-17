@@ -743,7 +743,7 @@ def can_use_fast_mhc_post_mma_sk64(
     return (
         1 <= num_tokens <= MAX_FAST_MHC_DECODE_M
         and hc_mult == 4
-        and hidden_size == 4096
+        and hidden_size in (4096, 5120)
         and mix_size == 24
         and comb_res_mix.is_cuda
         and residual_in.is_cuda
