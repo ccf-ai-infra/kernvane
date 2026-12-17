@@ -47,6 +47,20 @@ from vllm_metax.models.glm5next.common.quantization import (
 
 logger = init_logger(__name__)
 
+
+def _register_glm5next_indexer_warmup(vllm_config: VllmConfig) -> None:
+    """Register the VLLM-metax indexer kernels launched by GLM5Next."""
+    if not vllm_config.kernel_config.enable_jit_warmup:
+        return
+    from vllm_metax.v1.attention.backends.mla.indexer import (
+        _BUILD_PREFILL_CHUNK_METADATA_KERNEL,
+        _PREPARE_UNIFORM_DECODE_KERNEL,
+    )
+
+    _PREPARE_UNIFORM_DECODE_KERNEL.register_warmup()
+    _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup()
+
+
 # Shared torch.compile config for the indexer's small-kernel leaves. The MLA
 # indexer runs under breakable-CG (CompilationMode.NONE), which blocks FX-graph
 # fusion of the surrounding eager ops; carving each cluster into its own
@@ -669,6 +683,13 @@ class Glm5NextMLAAttention(nn.Module):
             mla_layer.impl, "enable_kpool_paged_decode", False
         ):
             self.indexer.indexer_op.paged_decode_mla_layer = mla_layer.layer_name
+
+        # MetaX's GLM5Next indexer backend uses the VLLM-metax copies of the
+        # prefill/decode metadata kernels.  The generic MLAAttention wrapper
+        # registers the upstream vllm copies, so register the kernels that this
+        # backend actually launches as well.
+        if self.is_v32:
+            _register_glm5next_indexer_warmup(vllm_config)
 
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
