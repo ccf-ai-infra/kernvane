@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-// Minimal Layer-0 Wave64 MMA atoms and PaddedTile LDS primitives for MetaX
-// C550 (xcore1000) and C600 (xcore1500).
+// 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights
+// Reserved. Minimal Layer-0 Wave64 MMA atoms and PaddedTile LDS primitives for
+// MetaX C550 (xcore1000) and C600 (xcore1500).
 //
 // Design note (empirically verified on MetaX C550):
 //   MetaX C550 issues LDS transactions per 16-lane group across 32 4-byte
