@@ -1199,7 +1199,9 @@ def _should_unfuse_qkv_indexer(vllm_config: VllmConfig) -> bool:
     layer_types = getattr(hf_cfg, "layer_types", None)
     if layer_types:
         qsa_indices = [
-            i for i, lt in enumerate(layer_types) if "full_attention" in str(lt)
+            index
+            for index, layer_type in enumerate(layer_types)
+            if layer_type in _QSA_LAYER_TYPES or "full_attention" in str(layer_type)
         ] or [0]
     else:
         qsa_indices = list(range(min(num_layers, 8)))
