@@ -102,6 +102,9 @@ NON_PRECISION_FLAGS: dict[str, str] = {
         "Allow JIT compilation of _c550_prefill_ops."
     ),
     "KERNVANE_C550_PREFILL_OPS_SO": ("Explicit path to prebuilt _c550_prefill_ops.so."),
+    "KERNVANE_C550_PREFILL_SP_MIN_TOKENS": (
+        "Minimum prefill token count to activate Prefill-only Sequence Parallelism."
+    ),
     "KERNVANE_C550_QWEN4_AUTO_BUILD": (
         "Allow on-demand compilation of C550 Qwen4/QSA/GDN native extensions."
     ),
@@ -557,6 +560,36 @@ PRECISION_POINTS: tuple[PrecisionPoint, ...] = (
         ),
         min_cos=0.9999,
         max_abs_tol=5e-2,
+    ),
+    PrecisionPoint(
+        point_id="comm.prefill_sp",
+        env_flag="KERNVANE_C550_PREFILL_SP",
+        group="prefill",
+        risk_level="fp_reassoc",
+        default_enabled=True,
+        master_flags=_PREFILL_MASTERS,
+        fallback="Replicated TP8 AllReduce across mHC/RMSNorm layers",
+        summary=(
+            "Prefill-only Sequence Parallelism (RS+AG around Attention/FFN so "
+            "mHC and RMSNorm run on 1/TP token shards; bypassed on Decode/CG)."
+        ),
+        min_cos=0.99999,
+        max_abs_tol=5e-3,
+    ),
+    PrecisionPoint(
+        point_id="comm.prefill_sp_int8_ag",
+        env_flag="KERNVANE_C550_PREFILL_SP_INT8_AG",
+        group="prefill",
+        risk_level="quantization",
+        default_enabled=True,
+        master_flags=_PREFILL_MASTERS + ("KERNVANE_C550_PREFILL_SP",),
+        fallback="BF16 sp_all_gather before KDA in_proj and Dense MLP gate_up",
+        summary=(
+            "Native C550 per-token symmetric INT8+scale packed AllGather "
+            "feeding W8A8 prequantized Linear kernels directly (zero extra quant)."
+        ),
+        min_cos=0.99999,
+        max_abs_tol=5e-3,
     ),
     PrecisionPoint(
         point_id="spec_decode.mtp_local_argmax",

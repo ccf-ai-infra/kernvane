@@ -77,6 +77,8 @@ def test_pack_mhc_fn_bf16_mma_layout() -> None:
 def test_new_flags_registered_in_precision_registry() -> None:
     assert "mhc.prefill_fused_mma" in PRECISION_REGISTRY
     assert "mla.int8_prefill_nope_fast" in PRECISION_REGISTRY
+    assert "comm.prefill_sp" in PRECISION_REGISTRY
+    assert "comm.prefill_sp_int8_ag" in PRECISION_REGISTRY
     registered = all_registered_env_flags()
     for flag in (
         "KERNVANE_C550_MHC_PREFILL_MMA",
@@ -85,5 +87,36 @@ def test_new_flags_registered_in_precision_registry() -> None:
         "KERNVANE_C550_PREFILL_OPS_AUTO_BUILD",
         "KERNVANE_PREFILL_MASKED_INT8_SEG_K",
         "KERNVANE_PREFILL_MASKED_INT8_MAX_UNIQ",
+        "KERNVANE_C550_PREFILL_SP",
+        "KERNVANE_C550_PREFILL_SP_INT8_AG",
+        "KERNVANE_C550_PREFILL_SP_MIN_TOKENS",
     ):
         assert flag in registered
+
+
+def test_prefill_sp_flag_hierarchy(monkeypatch) -> None:
+    for key in (
+        "KERNVANE_C550_FAST_PREFILL_OPS",
+        "KERNVANE_C550_PREFILL_SP",
+        "KERNVANE_C550_PREFILL_SP_INT8_AG",
+        "KERNVANE_C550_PREFILL_SP_MIN_TOKENS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    assert c550_prefill_ops.is_c550_prefill_sp_enabled() is True
+    assert c550_prefill_ops.is_c550_prefill_sp_int8_ag_enabled() is True
+    assert c550_prefill_ops.get_c550_prefill_sp_min_tokens() == 1024
+
+    monkeypatch.setenv("KERNVANE_C550_PREFILL_SP_INT8_AG", "0")
+    assert c550_prefill_ops.is_c550_prefill_sp_enabled() is True
+    assert c550_prefill_ops.is_c550_prefill_sp_int8_ag_enabled() is False
+
+    monkeypatch.delenv("KERNVANE_C550_PREFILL_SP_INT8_AG", raising=False)
+    monkeypatch.setenv("KERNVANE_C550_PREFILL_SP", "0")
+    assert c550_prefill_ops.is_c550_prefill_sp_enabled() is False
+    assert c550_prefill_ops.is_c550_prefill_sp_int8_ag_enabled() is False
+
+    monkeypatch.setenv("KERNVANE_C550_PREFILL_SP", "1")
+    monkeypatch.setenv("KERNVANE_C550_FAST_PREFILL_OPS", "0")
+    assert c550_prefill_ops.is_c550_prefill_sp_enabled() is False
+    assert c550_prefill_ops.is_c550_prefill_sp_int8_ag_enabled() is False

@@ -457,14 +457,40 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
         return out, final_state
 
+    def can_use_prequantized_in_proj(self) -> bool:
+        """Return True when ``in_proj_qkvbfg_a`` accepts symmetric dynamic INT8."""
+        cached = getattr(self, "_can_use_prequantized_in_proj", None)
+        if cached is not None:
+            return cached
+        scheme = getattr(self.in_proj_qkvbfg_a, "scheme", None)
+        kernel = getattr(scheme, "kernel", None)
+        ok = (
+            getattr(self.in_proj_qkvbfg_a, "bias", None) is None
+            and kernel is not None
+            and hasattr(kernel, "can_use_prequantized_symmetric_dynamic")
+            and hasattr(kernel, "apply_prequantized_weights")
+            and kernel.can_use_prequantized_symmetric_dynamic(self.in_proj_qkvbfg_a)
+        )
+        self._can_use_prequantized_in_proj = ok
+        return ok
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
+        prequantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+        skip_o_proj_reduce: bool = False,
     ) -> torch.Tensor:
-        num_tokens = hidden_states.size(0)
-        # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
-        projected = self.in_proj_qkvbfg_a(hidden_states)[0]
+        if prequantized_input is not None:
+            q_in, s_in = prequantized_input
+            num_tokens = q_in.size(0)
+            projected = self.in_proj_qkvbfg_a.scheme.kernel.apply_prequantized_weights(
+                self.in_proj_qkvbfg_a, q_in, s_in, hidden_states.dtype, None
+            )
+        else:
+            num_tokens = hidden_states.size(0)
+            # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
+            projected = self.in_proj_qkvbfg_a(hidden_states)[0]
         qkv, beta_raw, f_a, g_a = projected.split(
             [
                 3 * self.local_projection_size,
@@ -544,6 +570,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             core_attn_out=core_attn_out,
         )
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
+        if skip_o_proj_reduce and self.o_proj.reduce_results:
+            self.o_proj.reduce_results = False
+            try:
+                return self.o_proj(core_attn_out)[0]
+            finally:
+                self.o_proj.reduce_results = True
         return self.o_proj(core_attn_out)[0]
 
     @eager_break_during_capture
