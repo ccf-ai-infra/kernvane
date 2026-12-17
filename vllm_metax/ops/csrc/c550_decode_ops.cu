@@ -2362,9 +2362,9 @@ __global__ void __launch_bounds__(64) fast_dsv4_topk_softplus_sqrt_kernel(
         lg += gptr[s * sk_stride + e];
       }
     }
-    const float sp = (lg > 20.0f)
-                         ? lg
-                         : ((lg < -20.0f) ? __expf(lg) : __logf(1.0f + __expf(lg)));
+    const float sp =
+        (lg > 20.0f) ? lg
+                     : ((lg < -20.0f) ? __expf(lg) : __logf(1.0f + __expf(lg)));
     const float w = sqrtf(sp);
     float c = w + bptr[e];
     if (isnan(c)) c = -1e30f;

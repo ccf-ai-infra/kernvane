@@ -1510,9 +1510,11 @@ __device__ __forceinline__ void fwht_wave64_inplace(float v[ELEMS], int lane) {
 }
 
 template <int P, bool INVERSE>
-__global__ void __launch_bounds__(64) c550_hadamard_k1_bf16_kernel(
-    const __maca_bfloat16* __restrict__ x, const int8_t* __restrict__ sign,
-    __maca_bfloat16* __restrict__ out, int64_t num_rows) {
+__global__ void __launch_bounds__(64)
+    c550_hadamard_k1_bf16_kernel(const __maca_bfloat16* __restrict__ x,
+                                 const int8_t* __restrict__ sign,
+                                 __maca_bfloat16* __restrict__ out,
+                                 int64_t num_rows) {
   constexpr int ELEMS = P / 64;
   const int64_t row = blockIdx.x;
   if (row >= num_rows) return;
@@ -1543,15 +1545,19 @@ __global__ void __launch_bounds__(64) c550_hadamard_k1_bf16_kernel(
 }
 
 template <int P, bool INVERSE>
-__global__ void __launch_bounds__(256) c550_composite_hadamard_bf16_kernel(
-    const __maca_bfloat16* __restrict__ x, const int8_t* __restrict__ sign,
-    const float* __restrict__ hk, __maca_bfloat16* __restrict__ out,
-    int64_t num_rows, int32_t K, int32_t rows_per_cta) {
+__global__ void __launch_bounds__(256)
+    c550_composite_hadamard_bf16_kernel(const __maca_bfloat16* __restrict__ x,
+                                        const int8_t* __restrict__ sign,
+                                        const float* __restrict__ hk,
+                                        __maca_bfloat16* __restrict__ out,
+                                        int64_t num_rows, int32_t K,
+                                        int32_t rows_per_cta) {
   constexpr int ELEMS = P / 64;
   const int64_t row_start = static_cast<int64_t>(blockIdx.x) * rows_per_cta;
   if (row_start >= num_rows) return;
-  const int64_t row_end =
-      (row_start + rows_per_cta < num_rows) ? (row_start + rows_per_cta) : num_rows;
+  const int64_t row_end = (row_start + rows_per_cta < num_rows)
+                              ? (row_start + rows_per_cta)
+                              : num_rows;
   const int tid = threadIdx.x;
   const int wid = tid >> 6;
   const int lane = tid & 63;
@@ -1698,15 +1704,15 @@ __global__ void __launch_bounds__(64) c550_kv_rope_quant_insert_int8_kernel(
   const int token_idx = blockIdx.x;
   if (token_idx >= num_tokens) return;
   const int64_t slot_id =
-      SLOT_I32
-          ? static_cast<int64_t>(
-                reinterpret_cast<const int32_t*>(slot_mapping)[token_idx])
-          : reinterpret_cast<const int64_t*>(slot_mapping)[token_idx];
+      SLOT_I32 ? static_cast<int64_t>(
+                     reinterpret_cast<const int32_t*>(slot_mapping)[token_idx])
+               : reinterpret_cast<const int64_t*>(slot_mapping)[token_idx];
   if (slot_id < 0) return;
 
   const int lane = threadIdx.x;  // 0..63, 8 dims per lane -> 512 dims total
   const int64_t block_idx = slot_id / block_size;
-  const int32_t pos_in_block = static_cast<int32_t>(slot_id - block_idx * block_size);
+  const int32_t pos_in_block =
+      static_cast<int32_t>(slot_id - block_idx * block_size);
 
   const uint4 raw = *reinterpret_cast<const uint4*>(
       kv + static_cast<int64_t>(token_idx) * kv_stride0 + lane * 8);
@@ -1720,10 +1726,9 @@ __global__ void __launch_bounds__(64) c550_kv_rope_quant_insert_int8_kernel(
   // Last 64 dims (lanes 56..63, 4 GPT-J pairs per lane) receive RoPE.
   if (lane >= 56) {
     int64_t pos =
-        POS_I32
-            ? static_cast<int64_t>(
-                  reinterpret_cast<const int32_t*>(positions)[token_idx])
-            : reinterpret_cast<const int64_t*>(positions)[token_idx];
+        POS_I32 ? static_cast<int64_t>(
+                      reinterpret_cast<const int32_t*>(positions)[token_idx])
+                : reinterpret_cast<const int64_t*>(positions)[token_idx];
     if (compress_ratio > 1) {
       pos = (pos / compress_ratio) * compress_ratio;
     }
@@ -1800,22 +1805,30 @@ extern "C" int launch_c550_composite_hadamard_bf16(
   if (K == 1) {
     if (inverse) {
       if (P == 64)
-        c550_hadamard_k1_bf16_kernel<64, true><<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+        c550_hadamard_k1_bf16_kernel<64, true>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
       else if (P == 128)
-        c550_hadamard_k1_bf16_kernel<128, true><<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+        c550_hadamard_k1_bf16_kernel<128, true>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
       else if (P == 256)
-        c550_hadamard_k1_bf16_kernel<256, true><<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+        c550_hadamard_k1_bf16_kernel<256, true>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
       else
-        c550_hadamard_k1_bf16_kernel<512, true><<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+        c550_hadamard_k1_bf16_kernel<512, true>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
     } else {
       if (P == 64)
-        c550_hadamard_k1_bf16_kernel<64, false><<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+        c550_hadamard_k1_bf16_kernel<64, false>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
       else if (P == 128)
-        c550_hadamard_k1_bf16_kernel<128, false><<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+        c550_hadamard_k1_bf16_kernel<128, false>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
       else if (P == 256)
-        c550_hadamard_k1_bf16_kernel<256, false><<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+        c550_hadamard_k1_bf16_kernel<256, false>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
       else
-        c550_hadamard_k1_bf16_kernel<512, false><<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+        c550_hadamard_k1_bf16_kernel<512, false>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
     }
     return (mcGetLastError() == mcSuccess) ? 0 : -2;
   }
@@ -1826,35 +1839,44 @@ extern "C" int launch_c550_composite_hadamard_bf16(
       static_cast<size_t>(P + k_pad) * k_stride * sizeof(uint16_t);
   if (smem_bytes > 48 * 1024) return -1;
 
-  const int32_t rows_per_cta = (num_rows >= 2048) ? 8 : ((num_rows >= 512) ? 4 : 1);
+  const int32_t rows_per_cta =
+      (num_rows >= 2048) ? 8 : ((num_rows >= 512) ? 4 : 1);
   const uint32_t grid_k =
       static_cast<uint32_t>((num_rows + rows_per_cta - 1) / rows_per_cta);
   if (inverse) {
     if (P == 64)
-      c550_composite_hadamard_bf16_kernel<64, true><<<grid_k, 256, smem_bytes, st>>>(
-          xp, sp, hkp, op, num_rows, K, rows_per_cta);
+      c550_composite_hadamard_bf16_kernel<64, true>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
     else if (P == 128)
-      c550_composite_hadamard_bf16_kernel<128, true><<<grid_k, 256, smem_bytes, st>>>(
-          xp, sp, hkp, op, num_rows, K, rows_per_cta);
+      c550_composite_hadamard_bf16_kernel<128, true>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
     else if (P == 256)
-      c550_composite_hadamard_bf16_kernel<256, true><<<grid_k, 256, smem_bytes, st>>>(
-          xp, sp, hkp, op, num_rows, K, rows_per_cta);
+      c550_composite_hadamard_bf16_kernel<256, true>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
     else
-      c550_composite_hadamard_bf16_kernel<512, true><<<grid_k, 256, smem_bytes, st>>>(
-          xp, sp, hkp, op, num_rows, K, rows_per_cta);
+      c550_composite_hadamard_bf16_kernel<512, true>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
   } else {
     if (P == 64)
-      c550_composite_hadamard_bf16_kernel<64, false><<<grid_k, 256, smem_bytes, st>>>(
-          xp, sp, hkp, op, num_rows, K, rows_per_cta);
+      c550_composite_hadamard_bf16_kernel<64, false>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
     else if (P == 128)
-      c550_composite_hadamard_bf16_kernel<128, false><<<grid_k, 256, smem_bytes, st>>>(
-          xp, sp, hkp, op, num_rows, K, rows_per_cta);
+      c550_composite_hadamard_bf16_kernel<128, false>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
     else if (P == 256)
-      c550_composite_hadamard_bf16_kernel<256, false><<<grid_k, 256, smem_bytes, st>>>(
-          xp, sp, hkp, op, num_rows, K, rows_per_cta);
+      c550_composite_hadamard_bf16_kernel<256, false>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
     else
-      c550_composite_hadamard_bf16_kernel<512, false><<<grid_k, 256, smem_bytes, st>>>(
-          xp, sp, hkp, op, num_rows, K, rows_per_cta);
+      c550_composite_hadamard_bf16_kernel<512, false>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
   }
   return (mcGetLastError() == mcSuccess) ? 0 : -2;
 }
@@ -1872,48 +1894,64 @@ extern "C" int launch_c550_kv_rope_quant_insert_int8(
   mcStream_t st = reinterpret_cast<mcStream_t>(stream);
   const auto* kvp = reinterpret_cast<const __maca_bfloat16*>(kv);
   auto* kcp = reinterpret_cast<int8_t*>(k_cache);
-  const int mode = (cs_is_bf16 ? 4 : 0) | (pos_is_i32 ? 2 : 0) |
-                   (slot_is_i32 ? 1 : 0);
+  const int mode =
+      (cs_is_bf16 ? 4 : 0) | (pos_is_i32 ? 2 : 0) | (slot_is_i32 ? 1 : 0);
   switch (mode) {
     case 0:
-      c550_kv_rope_quant_insert_int8_kernel<false, false, false><<<num_tokens, 64, 0, st>>>(
-          kvp, kv_stride0, positions, cos_sin_cache, cs_stride0, kcp,
-          slot_mapping, kv_block_stride, block_size, compress_ratio, num_tokens);
+      c550_kv_rope_quant_insert_int8_kernel<false, false, false>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
       break;
     case 1:
-      c550_kv_rope_quant_insert_int8_kernel<false, false, true><<<num_tokens, 64, 0, st>>>(
-          kvp, kv_stride0, positions, cos_sin_cache, cs_stride0, kcp,
-          slot_mapping, kv_block_stride, block_size, compress_ratio, num_tokens);
+      c550_kv_rope_quant_insert_int8_kernel<false, false, true>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
       break;
     case 2:
-      c550_kv_rope_quant_insert_int8_kernel<false, true, false><<<num_tokens, 64, 0, st>>>(
-          kvp, kv_stride0, positions, cos_sin_cache, cs_stride0, kcp,
-          slot_mapping, kv_block_stride, block_size, compress_ratio, num_tokens);
+      c550_kv_rope_quant_insert_int8_kernel<false, true, false>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
       break;
     case 3:
-      c550_kv_rope_quant_insert_int8_kernel<false, true, true><<<num_tokens, 64, 0, st>>>(
-          kvp, kv_stride0, positions, cos_sin_cache, cs_stride0, kcp,
-          slot_mapping, kv_block_stride, block_size, compress_ratio, num_tokens);
+      c550_kv_rope_quant_insert_int8_kernel<false, true, true>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
       break;
     case 4:
-      c550_kv_rope_quant_insert_int8_kernel<true, false, false><<<num_tokens, 64, 0, st>>>(
-          kvp, kv_stride0, positions, cos_sin_cache, cs_stride0, kcp,
-          slot_mapping, kv_block_stride, block_size, compress_ratio, num_tokens);
+      c550_kv_rope_quant_insert_int8_kernel<true, false, false>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
       break;
     case 5:
-      c550_kv_rope_quant_insert_int8_kernel<true, false, true><<<num_tokens, 64, 0, st>>>(
-          kvp, kv_stride0, positions, cos_sin_cache, cs_stride0, kcp,
-          slot_mapping, kv_block_stride, block_size, compress_ratio, num_tokens);
+      c550_kv_rope_quant_insert_int8_kernel<true, false, true>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
       break;
     case 6:
-      c550_kv_rope_quant_insert_int8_kernel<true, true, false><<<num_tokens, 64, 0, st>>>(
-          kvp, kv_stride0, positions, cos_sin_cache, cs_stride0, kcp,
-          slot_mapping, kv_block_stride, block_size, compress_ratio, num_tokens);
+      c550_kv_rope_quant_insert_int8_kernel<true, true, false>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
       break;
     case 7:
-      c550_kv_rope_quant_insert_int8_kernel<true, true, true><<<num_tokens, 64, 0, st>>>(
-          kvp, kv_stride0, positions, cos_sin_cache, cs_stride0, kcp,
-          slot_mapping, kv_block_stride, block_size, compress_ratio, num_tokens);
+      c550_kv_rope_quant_insert_int8_kernel<true, true, true>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
       break;
     default:
       return -1;
