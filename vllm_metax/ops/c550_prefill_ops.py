@@ -54,7 +54,7 @@ _LIB: ctypes.CDLL | None = None
 _LIB_TRIED: bool = False
 _DEVICE_IS_C550: dict[int, bool] = {}
 _FN_PACKED_CACHE: dict[int, tuple[weakref.ref, int, torch.Tensor]] = {}
-_FN_PACKED_CACHE_LIMIT = 128
+_FN_PACKED_CACHE_LIMIT = 256
 _BITMAP_SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
 _SP_PACKED_SCRATCH: dict[int, torch.Tensor] = {}
 
@@ -238,21 +238,22 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.launch_c550_mhc_prefill_fused.restype = ctypes.c_int
 
-    lib.launch_c550_mhc_prefill_fused_h.argtypes = [
-        ctypes.c_void_p,  # comb
-        ctypes.c_void_p,  # res_in
-        ctypes.c_void_p,  # post
-        ctypes.c_void_p,  # x
-        ctypes.c_void_p,  # fn_packed
-        ctypes.c_void_p,  # res_out
-        ctypes.c_void_p,  # mixes
-        ctypes.c_void_p,  # sqr
-        ctypes.c_int,  # M
-        ctypes.c_int,  # H
-        ctypes.c_int,  # sk
-        ctypes.c_void_p,  # stream
-    ]
-    lib.launch_c550_mhc_prefill_fused_h.restype = ctypes.c_int
+    if hasattr(lib, "launch_c550_mhc_prefill_fused_h"):
+        lib.launch_c550_mhc_prefill_fused_h.argtypes = [
+            ctypes.c_void_p,  # comb
+            ctypes.c_void_p,  # res_in
+            ctypes.c_void_p,  # post
+            ctypes.c_void_p,  # x
+            ctypes.c_void_p,  # fn_packed
+            ctypes.c_void_p,  # res_out
+            ctypes.c_void_p,  # mixes
+            ctypes.c_void_p,  # sqr
+            ctypes.c_int,  # M
+            ctypes.c_int,  # H
+            ctypes.c_int,  # sk
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_c550_mhc_prefill_fused_h.restype = ctypes.c_int
 
     lib.launch_c550_bitmap_plan.argtypes = [
         ctypes.c_void_p,  # refs
@@ -576,20 +577,37 @@ def try_mhc_post_and_prenorm_c550(
 
     sk = select_mhc_prefill_sk(num_tokens, hidden_size)
     stream = torch.cuda.current_stream(res_c.device).cuda_stream
-    rc = lib.launch_c550_mhc_prefill_fused_h(
-        comb_c.data_ptr(),
-        res_c.data_ptr(),
-        post_c.data_ptr(),
-        x_c.data_ptr(),
-        fn_packed.data_ptr(),
-        residual_cur.data_ptr(),
-        mixes.data_ptr(),
-        sqrsum.data_ptr(),
-        num_tokens,
-        hidden_size,
-        sk,
-        stream,
-    )
+    if hasattr(lib, "launch_c550_mhc_prefill_fused_h"):
+        rc = lib.launch_c550_mhc_prefill_fused_h(
+            comb_c.data_ptr(),
+            res_c.data_ptr(),
+            post_c.data_ptr(),
+            x_c.data_ptr(),
+            fn_packed.data_ptr(),
+            residual_cur.data_ptr(),
+            mixes.data_ptr(),
+            sqrsum.data_ptr(),
+            num_tokens,
+            hidden_size,
+            sk,
+            stream,
+        )
+    elif hidden_size == 4096:
+        rc = lib.launch_c550_mhc_prefill_fused(
+            comb_c.data_ptr(),
+            res_c.data_ptr(),
+            post_c.data_ptr(),
+            x_c.data_ptr(),
+            fn_packed.data_ptr(),
+            residual_cur.data_ptr(),
+            mixes.data_ptr(),
+            sqrsum.data_ptr(),
+            num_tokens,
+            sk,
+            stream,
+        )
+    else:
+        return None
     if rc != 0:
         return None
     return residual_cur, mixes, sqrsum

@@ -436,12 +436,17 @@ def fast_mhc_post_and_prenorm(
     post_layer_mix: torch.Tensor,
     x: torch.Tensor,
     fn: torch.Tensor,
+    *,
+    try_c550_mma: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    from vllm_metax.ops.c550_prefill_ops import try_mhc_post_and_prenorm_c550
+    if try_c550_mma:
+        from vllm_metax.ops.c550_prefill_ops import try_mhc_post_and_prenorm_c550
 
-    fused = try_mhc_post_and_prenorm_c550(comb_res_mix, residual, post_layer_mix, x, fn)
-    if fused is not None:
-        return fused
+        fused = try_mhc_post_and_prenorm_c550(
+            comb_res_mix, residual, post_layer_mix, x, fn
+        )
+        if fused is not None:
+            return fused
 
     num_tokens, hc_mult, hidden_size = residual.shape
     mix_size = fn.shape[0]

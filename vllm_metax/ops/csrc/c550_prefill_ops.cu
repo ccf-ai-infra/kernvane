@@ -125,7 +125,7 @@ __global__ void mhc_prefill_fused_h128_sk_kernel(
   float32x4 acc = {0.f, 0.f, 0.f, 0.f};
   float sq = 0.f;
 
-  // fn_packed layout: [32_it, 2_kh, 2_nh, 16_kt, 64_lane] of uint2 (4 bf16)
+  // fn_packed layout: [TOTAL_ITERS, 2_kh, 2_nh, 16_kt, 64_lane] of uint2 (4 bf16)
   const uint2* fn_warp = fn_packed + ((k_half * 2 + n_half) * 16) * 64 + lane;
   constexpr int FN_ITER_STRIDE = 2 * 2 * 16 * 64;
 
@@ -736,6 +736,13 @@ extern "C" int launch_c550_mhc_prefill_fused_h(
     const void* fn_packed, void* res_out, void* mixes, void* sqr, int M, int H,
     int sk, void* stream) {
   if (M <= 0) return 0;
+  const bool valid_h4096 =
+      (H == 4096) && (sk == 1 || sk == 2 || sk == 4 || sk == 8 || sk == 16);
+  const bool valid_h5120 =
+      (H == 5120) && (sk == 1 || sk == 2 || sk == 4 || sk == 8 || sk == 20);
+  if (H != 4096 && H != 5120) return -2;
+  if (!valid_h4096 && !valid_h5120) return -1;
+
   int gx = (M + 15) / 16;
   mcStream_t st = reinterpret_cast<mcStream_t>(stream);
   if (sk > 1) {
@@ -764,15 +771,11 @@ extern "C" int launch_c550_mhc_prefill_fused_h(
     } else if (sk == 8) {
       mhc_prefill_fused_h128_sk_kernel<4096, 8>
           <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
-    } else if (sk == 16) {
+    } else {
       mhc_prefill_fused_h128_sk_kernel<4096, 16>
           <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
-    } else {
-      return -1;
     }
-    return 0;
-  }
-  if (H == 5120) {
+  } else {
     if (sk == 1) {
       mhc_prefill_fused_h128_sk_kernel<5120, 1>
           <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
@@ -785,15 +788,12 @@ extern "C" int launch_c550_mhc_prefill_fused_h(
     } else if (sk == 8) {
       mhc_prefill_fused_h128_sk_kernel<5120, 8>
           <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
-    } else if (sk == 20) {
+    } else {
       mhc_prefill_fused_h128_sk_kernel<5120, 20>
           <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
-    } else {
-      return -1;
     }
-    return 0;
   }
-  return -2;
+  return (mcGetLastError() == mcSuccess) ? 0 : -3;
 }
 
 extern "C" int launch_c550_mhc_prefill_fused(

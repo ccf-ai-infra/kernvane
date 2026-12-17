@@ -788,7 +788,11 @@ def try_fast_mhc_post_mma_sk64(
     ext = get_decode_ops_ext()
     if ext is None:
         return None
-    kernel_fn = getattr(ext, "fast_mhc_post_mma_sk64", None)
+    kernel_fn = getattr(ext, "fast_mhc_post_mma_h", None)
+    if kernel_fn is None:
+        if hidden_size != 4096:
+            return None
+        kernel_fn = getattr(ext, "fast_mhc_post_mma_sk64", None)
     if kernel_fn is None:
         return None
     return kernel_fn(

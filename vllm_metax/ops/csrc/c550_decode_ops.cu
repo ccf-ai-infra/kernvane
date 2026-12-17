@@ -2210,7 +2210,7 @@ void fast_moe_align_block_size(torch::Tensor topk_ids, int64_t num_experts,
   }
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_h(
     torch::Tensor comb_res_mix, torch::Tensor residual_in,
     torch::Tensor post_layer_mix, torch::Tensor x_in, torch::Tensor fn) {
   TORCH_CHECK(comb_res_mix.is_cuda() && comb_res_mix.is_contiguous() &&
@@ -2223,13 +2223,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
               x_in.scalar_type() == torch::kBFloat16);
   TORCH_CHECK(fn.is_cuda() && fn.is_contiguous() &&
               fn.scalar_type() == torch::kFloat32);
+  TORCH_CHECK(residual_in.dim() == 3,
+              "fast_mhc_post_mma_h expects 3D residual_in [M, 4, 4096|5120]");
   const int M = static_cast<int>(residual_in.size(0));
   const int H = static_cast<int>(residual_in.size(2));
-  TORCH_CHECK(residual_in.dim() == 3 && residual_in.size(1) == 4 &&
-                  (H == 4096 || H == 5120),
-              "fast_mhc_post_mma_sk64 expects residual_in [M, 4, 4096|5120]");
+  TORCH_CHECK(residual_in.size(1) == 4 && (H == 4096 || H == 5120),
+              "fast_mhc_post_mma_h expects residual_in [M, 4, 4096|5120]");
   TORCH_CHECK(fn.dim() == 2 && fn.size(0) == 24 && fn.size(1) == 4 * H,
-              "fast_mhc_post_mma_sk64 expects fn [24, 4 * H]");
+              "fast_mhc_post_mma_h expects fn [24, 4 * H]");
   const int sk = (H == 4096) ? 64 : 80;
   auto res_out = torch::empty_like(residual_in);
   auto yp =
@@ -2263,6 +2264,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
             yp.data_ptr<float>(), rp.data_ptr<float>(), M);
   }
   return {yp, rp, res_out};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
+    torch::Tensor comb_res_mix, torch::Tensor residual_in,
+    torch::Tensor post_layer_mix, torch::Tensor x_in, torch::Tensor fn) {
+  TORCH_CHECK(residual_in.dim() == 3 && residual_in.size(2) == 4096,
+              "fast_mhc_post_mma_sk64 expects H=4096 (use fast_mhc_post_mma_h "
+              "for H=5120)");
+  return fast_mhc_post_mma_h(comb_res_mix, residual_in, post_layer_mix, x_in,
+                             fn);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -2309,7 +2320,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("sorted_token_ids"), py::arg("expert_ids"),
         py::arg("num_tokens_post_pad"));
   m.def("fast_mhc_post_mma_sk64", &fast_mhc_post_mma_sk64,
-        "Fused mHC Post+Sqrsum+MMA Prenorm (SK=64)", py::arg("comb_res_mix"),
-        py::arg("residual_in"), py::arg("post_layer_mix"), py::arg("x_in"),
-        py::arg("fn"));
+        "Fused mHC Post+Sqrsum+MMA Prenorm (H=4096, SK=64)",
+        py::arg("comb_res_mix"), py::arg("residual_in"),
+        py::arg("post_layer_mix"), py::arg("x_in"), py::arg("fn"));
+  m.def("fast_mhc_post_mma_h", &fast_mhc_post_mma_h,
+        "Fused mHC Post+Sqrsum+MMA Prenorm (H=4096 SK=64 / H=5120 SK=80)",
+        py::arg("comb_res_mix"), py::arg("residual_in"),
+        py::arg("post_layer_mix"), py::arg("x_in"), py::arg("fn"));
 }

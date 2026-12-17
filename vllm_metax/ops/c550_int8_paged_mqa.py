@@ -4,10 +4,11 @@
 # Reserved.
 """Native MetaX C550 (xcore1000 / wave64) INT8 Paged MQA Logits kernel.
 
-Accelerates DSA sparse-indexer decode under speculative decoding (MTP / DFlash
-/ Eagle) by reading each 64-token INT8 KV page once per request group (up to 5
-speculative query rows) using C550's native ``__builtin_mxc_mma_16x16x16i8``
-INT8 Matrix Core instruction and ``__builtin_mxc_pk_fma_f32`` packed epilogue.
+Accelerates DSA sparse-indexer decode (including speculative decoding MTP /
+DFlash / Eagle and 32-state compressed pages) by reading each 32- or 64-token
+INT8 KV page once per request group (up to 5 speculative query rows) using
+C550's native ``__builtin_mxc_mma_16x16x16i8`` INT8 Matrix Core instruction and
+``__builtin_mxc_pk_fma_f32`` packed epilogue.
 
 Works in two modes via a single unified CUDAGraph-safe kernel:
 - **Varlen indices-grouped mode** (``q [M, 1, H, 128]`` + ``indices [M]``):
@@ -126,6 +127,7 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
             ctypes.c_int,  # num_heads
             ctypes.c_int,  # num_kv_blocks
             ctypes.c_int,  # block_kv (32 or 64)
+            ctypes.c_int,  # bt_cols
             ctypes.c_int,  # bt_stride_0
             ctypes.c_int,  # weights_stride_0
             ctypes.c_int64,  # kv_stride_0_bytes
@@ -366,6 +368,7 @@ def can_use_fast_int8_paged_mqa_logits(
         or kv_cache.shape[3] != 132
         or kv_cache.stride(-1) != 1
         or kv_cache.stride(1) != 132
+        or (kv_cache.stride(0) & 15) != 0
         or weights.ndim != 2
         or weights.stride(-1) != 1
         or weights.dtype not in (torch.float32, torch.bfloat16)
@@ -485,6 +488,7 @@ def try_fast_int8_paged_mqa_logits(
             num_heads,
             kv_i8.shape[0],
             block_kv,
+            block_tables.shape[1],
             block_tables.stride(0),
             weights_f32.stride(0),
             kv_i8.stride(0),

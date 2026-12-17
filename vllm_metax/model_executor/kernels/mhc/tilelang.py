@@ -254,6 +254,30 @@ def _mhc_pre_delayed_tilelang_fake(
     )
 
 
+def _run_fast_mhc_post_and_prenorm(
+    comb_res_mix: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    x: torch.Tensor,
+    fn: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run C550 native Split-K MMA mHC prefill first, falling back to Triton+GEMM."""
+    from vllm_metax.ops.c550_prefill_ops import try_mhc_post_and_prenorm_c550
+
+    c550_fused = try_mhc_post_and_prenorm_c550(
+        comb_res_mix, residual, post_layer_mix, x, fn
+    )
+    if c550_fused is not None:
+        return c550_fused
+    from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+        fast_mhc_post_and_prenorm,
+    )
+
+    return fast_mhc_post_and_prenorm(
+        comb_res_mix, residual, post_layer_mix, x, fn, try_c550_mma=False
+    )
+
+
 def mhc_fused_post_pre_delayed_tilelang(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -400,28 +424,16 @@ def mhc_fused_post_pre_delayed_tilelang(
         )
     elif (
         is_fast_mhc_prefill_enabled()
-        and num_tokens >= 1024
+        and num_tokens >= 256
         and hc_mult == 4
         and hidden_size in (4096, 5120)
         and mix_size == 24
         and x.dtype == torch.bfloat16
         and fn.dtype == torch.float32
     ):
-        from vllm_metax.ops.c550_prefill_ops import try_mhc_post_and_prenorm_c550
-
-        c550_fused = try_mhc_post_and_prenorm_c550(
+        residual_cur, mixes, sqrsum = _run_fast_mhc_post_and_prenorm(
             comb_res_mix, residual, post_layer_mix, x, fn
         )
-        if c550_fused is not None:
-            residual_cur, mixes, sqrsum = c550_fused
-        else:
-            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
-                fast_mhc_post_and_prenorm,
-            )
-
-            residual_cur, mixes, sqrsum = fast_mhc_post_and_prenorm(
-                comb_res_mix, residual, post_layer_mix, x, fn
-            )
     else:
         residual_cur = torch.empty_like(residual)
         _MHC_POST_TILELANG_KERNEL(
@@ -993,16 +1005,14 @@ def mhc_fused_post_pre_tilelang(
             and x_flat.dtype == torch.bfloat16
             and fn.dtype == torch.float32
         ):
-            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
-                fast_mhc_post_and_prenorm,
-            )
-
-            residual_cur, gemm_out_mul, gemm_out_sqrsum = fast_mhc_post_and_prenorm(
-                comb_res_mix_flat,
-                residual_flat,
-                post_layer_mix_flat,
-                x_flat,
-                fn,
+            residual_cur, gemm_out_mul, gemm_out_sqrsum = (
+                _run_fast_mhc_post_and_prenorm(
+                    comb_res_mix_flat,
+                    residual_flat,
+                    post_layer_mix_flat,
+                    x_flat,
+                    fn,
+                )
             )
         else:
             residual_cur = torch.empty_like(residual_flat)
