@@ -98,8 +98,21 @@ NON_PRECISION_FLAGS: dict[str, str] = {
     "KERNVANE_C550_PAGED_MQA_DEBUG": (
         "Enable one-shot debug logging for C550 INT8 paged MQA dispatch fallbacks."
     ),
+    "KERNVANE_C550_PREFILL_OPS_AUTO_BUILD": (
+        "Allow JIT compilation of _c550_prefill_ops."
+    ),
+    "KERNVANE_C550_PREFILL_OPS_SO": ("Explicit path to prebuilt _c550_prefill_ops.so."),
     "KERNVANE_C550_QWEN4_AUTO_BUILD": (
         "Allow on-demand compilation of C550 Qwen4/QSA/GDN native extensions."
+    ),
+    "KERNVANE_KERNELS_ENABLE": (
+        "Enable optional bridge loader for standalone kernvane-kernels package."
+    ),
+    "KERNVANE_PREFILL_MASKED_INT8_SEG_K": (
+        "KV segment length for native C550 segmented Masked MHA prefill."
+    ),
+    "KERNVANE_PREFILL_MASKED_INT8_MAX_UNIQ": (
+        "Max compacted unique KV count before falling back to absorbed MQA."
     ),
     "KERNVANE_PRECISION_AUDIT": (
         "Enable precision diagnostics (manifest, layer_hash, shadow:<id|all>)."
@@ -514,6 +527,36 @@ PRECISION_POINTS: tuple[PrecisionPoint, ...] = (
         summary="Native C550 GDN prefill chunk16 / F2 / WY fused kernels.",
         min_cos=0.9999,
         max_abs_tol=0.01,
+    ),
+    PrecisionPoint(
+        point_id="mhc.prefill_fused_mma",
+        env_flag="KERNVANE_C550_MHC_PREFILL_MMA",
+        group="mhc",
+        risk_level="fp_reassoc",
+        default_enabled=True,
+        master_flags=_PREFILL_MASTERS + ("KERNVANE_SAGE21_FAST_MHC",),
+        fallback="Triton _mhc_post_sqrsum_kernel + BF16 torch.matmul",
+        summary=(
+            "Native C550 wave64 Split-K MMA fused mHC post + sqrsum + prenorm "
+            "GEMM (bit-exact residual_out, FP32 mixes)."
+        ),
+        min_cos=0.999999,
+        max_abs_tol=1e-3,
+    ),
+    PrecisionPoint(
+        point_id="mla.int8_prefill_nope_fast",
+        env_flag="KERNVANE_C550_MLA_PREFILL_NOPE_FAST",
+        group="mla",
+        risk_level="quantization",
+        default_enabled=True,
+        master_flags=_PREFILL_MASTERS,
+        fallback="sparse_mla_int8_656_decode_kernel (num_splits runtime path)",
+        summary=(
+            "Dedicated num_splits=1 NoPE INT8-QKt Sparse MLA prefill kernel "
+            "(bit-exact vs sparse_mla_int8_decode I8_QKT, ~1.10x faster)."
+        ),
+        min_cos=0.9999,
+        max_abs_tol=5e-2,
     ),
     PrecisionPoint(
         point_id="spec_decode.mtp_local_argmax",

@@ -437,6 +437,12 @@ def fast_mhc_post_and_prenorm(
     x: torch.Tensor,
     fn: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from vllm_metax.ops.c550_prefill_ops import try_mhc_post_and_prenorm_c550
+
+    fused = try_mhc_post_and_prenorm_c550(comb_res_mix, residual, post_layer_mix, x, fn)
+    if fused is not None:
+        return fused
+
     num_tokens, hc_mult, hidden_size = residual.shape
     mix_size = fn.shape[0]
     residual_cur = torch.empty_like(residual)

@@ -2073,15 +2073,39 @@ class FlashMLASparseImpl(
         shadow_point_id: str | None = None
         if is_int8_kv_656_enabled():
             from vllm_metax.diagnostics.precision_audit import is_shadow_enabled
-            from vllm_metax.ops.c550_decode_ops import try_sparse_mla_int8_decode
-
-            fast_out = try_sparse_mla_int8_decode(
-                q,
-                kv_c_and_k_pe_cache,
-                topk_indices,
-                self.softmax_scale,
-                has_rope=self.qk_rope_head_dim > 0,
+            from vllm_metax.ops.c550_decode_ops import (
+                is_c550_mla_int8_decode_enabled,
+                is_c550_mla_int8_q_mma_enabled,
+                try_sparse_mla_int8_decode,
             )
+
+            fast_out = None
+            if (
+                self.qk_rope_head_dim == 0
+                and not self.need_to_return_lse_for_decode
+                and is_c550_mla_int8_decode_enabled()
+                and is_c550_mla_int8_q_mma_enabled()
+                and q.size(0) * q.size(1) >= 64
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from vllm_metax.ops.c550_prefill_ops import (
+                    try_sparse_mla_int8_prefill_nope,
+                )
+
+                fast_out = try_sparse_mla_int8_prefill_nope(
+                    q,
+                    kv_c_and_k_pe_cache,
+                    topk_indices,
+                    self.softmax_scale,
+                )
+            if fast_out is None:
+                fast_out = try_sparse_mla_int8_decode(
+                    q,
+                    kv_c_and_k_pe_cache,
+                    topk_indices,
+                    self.softmax_scale,
+                    has_rope=self.qk_rope_head_dim > 0,
+                )
             if fast_out is not None:
                 if is_shadow_enabled("mla.int8_q_mma"):
                     shadow_fast_out = fast_out
