@@ -97,6 +97,40 @@ class KernvaneTest(unittest.TestCase):
         self.assertEqual(cmd[-2:], ["--max-num-seqs", "1"])
         self.assertEqual(env["USE_PRECOMPILED_KERNEL"], "1")
 
+    def test_serve_defaults_maca_clang_path(self):
+        args = argparse.Namespace(
+            model="local-model",
+            host="127.0.0.1",
+            port=8000,
+            provider=None,
+            extra=[],
+        )
+        info = kernvane.plan()
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "mxgpu_llvm", "bin").mkdir(parents=True)
+            with (
+                patch.object(kernvane, "plan", return_value=info),
+                patch.object(
+                    kernvane,
+                    "version",
+                    side_effect=[
+                        info["engine_version"],
+                        info["backend_version_base"] + ".maca3.10.1.3.torch2.13.0",
+                    ],
+                ),
+                patch.object(kernvane.os, "execve") as execve,
+                patch.dict(
+                    os.environ,
+                    {"MACA_PATH": tmp, "MACA_CLANG_PATH": ""},
+                    clear=False,
+                ),
+            ):
+                kernvane.serve(args)
+        _, _, env = execve.call_args.args
+        self.assertEqual(
+            env["MACA_CLANG_PATH"], str(Path(tmp) / "mxgpu_llvm" / "bin")
+        )
+
     def test_source_profile_is_distinct(self):
         precompiled = kernvane.plan("precompiled")
         source = kernvane.plan("source")

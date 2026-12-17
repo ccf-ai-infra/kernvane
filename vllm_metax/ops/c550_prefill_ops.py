@@ -154,7 +154,7 @@ def is_prefill_masked_int8_bitmap_enabled() -> bool:
 
 
 def get_prefill_masked_int8_max_ctx() -> int:
-    """Return max context length for INT8 Masked MHA prefill (default 524288)."""
+    """Return max context length for INT8 Masked MHA prefill (default 32768)."""
     return _env_int(
         "KERNVANE_PREFILL_MASKED_INT8_MAX_CTX",
         DEFAULT_PREFILL_MASKED_INT8_MAX_CTX,

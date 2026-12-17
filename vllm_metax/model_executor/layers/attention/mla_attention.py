@@ -669,7 +669,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 from vllm.v1.attention.backends.mla.compressor_utils import (
                     _COMPRESSED_SLOT_MAPPING_KERNEL,
                 )
-                from vllm.v1.attention.backends.mla.indexer import (
+                from vllm_metax.v1.attention.backends.mla.indexer import (
                     _BUILD_PREFILL_CHUNK_METADATA_KERNEL,
                     _PREPARE_UNIFORM_DECODE_KERNEL,
                 )
@@ -679,7 +679,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup()
 
                 if backend_name != "DEEPSEEK_V32_INDEXER":
-                    from vllm.v1.attention.backends.mla.sparse_swa import (
+                    from vllm_metax.v1.attention.backends.mla.sparse_swa import (
                         _COMPUTE_PREFILL_METADATA_KERNEL,
                     )
 
