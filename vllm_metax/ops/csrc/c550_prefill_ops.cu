@@ -64,9 +64,10 @@ __device__ __forceinline__ int32_t wave64_inc_scan(int32_t val, int lane) {
 }
 
 // ============================================================================
-// Kernel 1: Fused mHC Post + Sqrsum + BF16 MMA Prenorm (hc=4, H=4096, N=24)
+// Kernel 1: Fused mHC Post + Sqrsum + BF16 MMA Prenorm
+//           (hc=4, H in {4096, 5120}, N=24)
 // ============================================================================
-template <int SK>
+template <int H, int SK>
 __global__ void mhc_prefill_fused_h128_sk_kernel(
     const float* __restrict__ comb_res_mix,
     const __maca_bfloat16* __restrict__ residual_in,
@@ -75,9 +76,10 @@ __global__ void mhc_prefill_fused_h128_sk_kernel(
     const uint2* __restrict__ fn_packed,
     __maca_bfloat16* __restrict__ residual_out, float* __restrict__ mixes_out,
     float* __restrict__ sqrsum_out, int M) {
-  constexpr int H = 4096;
   constexpr int H_SLICE = 128;
-  constexpr int TOTAL_ITERS = H / H_SLICE;  // 32
+  static_assert(H % H_SLICE == 0, "H must be a multiple of 128");
+  constexpr int TOTAL_ITERS = H / H_SLICE;  // 32 for H=4096, 40 for H=5120
+  static_assert(TOTAL_ITERS % SK == 0, "TOTAL_ITERS must be divisible by SK");
   constexpr int ITERS_PER_SK = TOTAL_ITERS / SK;
   constexpr int SX_STRIDE = 132;  // 33 uint2s (odd -> 0 bank conflicts)
 
@@ -123,7 +125,8 @@ __global__ void mhc_prefill_fused_h128_sk_kernel(
   float32x4 acc = {0.f, 0.f, 0.f, 0.f};
   float sq = 0.f;
 
-  // fn_packed layout: [32_it, 2_kh, 2_nh, 16_kt, 64_lane] of uint2 (4 bf16)
+  // fn_packed layout: [TOTAL_ITERS, 2_kh, 2_nh, 16_kt, 64_lane] of uint2 (4
+  // bf16)
   const uint2* fn_warp = fn_packed + ((k_half * 2 + n_half) * 16) * 64 + lane;
   constexpr int FN_ITER_STRIDE = 2 * 2 * 16 * 64;
 
@@ -729,11 +732,18 @@ __global__ void sparse_mla_int8_656_prefill_nope_kernel(
 
 }  // namespace
 
-extern "C" int launch_c550_mhc_prefill_fused(
+extern "C" int launch_c550_mhc_prefill_fused_h(
     const void* comb, const void* res_in, const void* post, const void* x,
-    const void* fn_packed, void* res_out, void* mixes, void* sqr, int M, int sk,
-    void* stream) {
+    const void* fn_packed, void* res_out, void* mixes, void* sqr, int M, int H,
+    int sk, void* stream) {
   if (M <= 0) return 0;
+  const bool valid_h4096 =
+      (H == 4096) && (sk == 1 || sk == 2 || sk == 4 || sk == 8 || sk == 16);
+  const bool valid_h5120 =
+      (H == 5120) && (sk == 1 || sk == 2 || sk == 4 || sk == 8 || sk == 20);
+  if (H != 4096 && H != 5120) return -2;
+  if (!valid_h4096 && !valid_h5120) return -1;
+
   int gx = (M + 15) / 16;
   mcStream_t st = reinterpret_cast<mcStream_t>(stream);
   if (sk > 1) {
@@ -749,25 +759,51 @@ extern "C" int launch_c550_mhc_prefill_fused(
   auto* ro = reinterpret_cast<__maca_bfloat16*>(res_out);
   auto* mo = reinterpret_cast<float*>(mixes);
   auto* so = reinterpret_cast<float*>(sqr);
-  if (sk == 1) {
-    mhc_prefill_fused_h128_sk_kernel<1>
-        <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
-  } else if (sk == 2) {
-    mhc_prefill_fused_h128_sk_kernel<2>
-        <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
-  } else if (sk == 4) {
-    mhc_prefill_fused_h128_sk_kernel<4>
-        <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
-  } else if (sk == 8) {
-    mhc_prefill_fused_h128_sk_kernel<8>
-        <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
-  } else if (sk == 16) {
-    mhc_prefill_fused_h128_sk_kernel<16>
-        <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+  if (H == 4096) {
+    if (sk == 1) {
+      mhc_prefill_fused_h128_sk_kernel<4096, 1>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    } else if (sk == 2) {
+      mhc_prefill_fused_h128_sk_kernel<4096, 2>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    } else if (sk == 4) {
+      mhc_prefill_fused_h128_sk_kernel<4096, 4>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    } else if (sk == 8) {
+      mhc_prefill_fused_h128_sk_kernel<4096, 8>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    } else {
+      mhc_prefill_fused_h128_sk_kernel<4096, 16>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    }
   } else {
-    return -1;
+    if (sk == 1) {
+      mhc_prefill_fused_h128_sk_kernel<5120, 1>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    } else if (sk == 2) {
+      mhc_prefill_fused_h128_sk_kernel<5120, 2>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    } else if (sk == 4) {
+      mhc_prefill_fused_h128_sk_kernel<5120, 4>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    } else if (sk == 8) {
+      mhc_prefill_fused_h128_sk_kernel<5120, 8>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    } else {
+      mhc_prefill_fused_h128_sk_kernel<5120, 20>
+          <<<grid, 256, 0, st>>>(c, ri, p, xi, fp, ro, mo, so, M);
+    }
   }
-  return 0;
+  return (mcGetLastError() == mcSuccess) ? 0 : -3;
+}
+
+extern "C" int launch_c550_mhc_prefill_fused(
+    const void* comb, const void* res_in, const void* post, const void* x,
+    const void* fn_packed, void* res_out, void* mixes, void* sqr, int M, int sk,
+    void* stream) {
+  return launch_c550_mhc_prefill_fused_h(comb, res_in, post, x, fn_packed,
+                                         res_out, mixes, sqr, M, 4096, sk,
+                                         stream);
 }
 
 extern "C" int launch_c550_bitmap_plan(const void* refs, void* bitmap,

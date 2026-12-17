@@ -743,7 +743,7 @@ def can_use_fast_mhc_post_mma_sk64(
     return (
         1 <= num_tokens <= MAX_FAST_MHC_DECODE_M
         and hc_mult == 4
-        and hidden_size == 4096
+        and hidden_size in (4096, 5120)
         and mix_size == 24
         and comb_res_mix.is_cuda
         and residual_in.is_cuda
@@ -788,7 +788,11 @@ def try_fast_mhc_post_mma_sk64(
     ext = get_decode_ops_ext()
     if ext is None:
         return None
-    kernel_fn = getattr(ext, "fast_mhc_post_mma_sk64", None)
+    kernel_fn = getattr(ext, "fast_mhc_post_mma_h", None)
+    if kernel_fn is None:
+        if hidden_size != 4096:
+            return None
+        kernel_fn = getattr(ext, "fast_mhc_post_mma_sk64", None)
     if kernel_fn is None:
         return None
     return kernel_fn(

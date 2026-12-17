@@ -1884,20 +1884,22 @@ __global__ void fast_moe_align_block_size_1cta_kernel(
 }
 
 // ===========================================================================
-// Kernel 6 (#4): Native mxcc SK=64 Fused mHC Post + Sqrsum + BF16 MMA Prenorm
-// Drop-in replacement for _MHC_FUSED_TILELANG_KERNEL for hc=4, H=4096, M<=64.
+// Kernel 6 (#4): Native mxcc SK-MMA Fused mHC Post + Sqrsum + BF16 MMA Prenorm
+// Drop-in replacement for _MHC_FUSED_TILELANG_KERNEL for hc=4, H in {4096,
+// 5120}, M<=64 (SK=64 for H=4096, SK=80 for H=5120; H_SLICE=64 in both cases).
 // ===========================================================================
+template <int H, int SK>
 __global__ void fast_mhc_fused_post_mma_sk64_dropin_kernel(
     const float* __restrict__ comb_res_mix,
     const __maca_bfloat16* __restrict__ residual_in,
     const float* __restrict__ post_layer_mix,
     const __maca_bfloat16* __restrict__ x_in, const float* __restrict__ W,
     __maca_bfloat16* __restrict__ residual_out,
-    float* __restrict__ Yp,  // [64, M, 24]
-    float* __restrict__ Rp,  // [64, M]
+    float* __restrict__ Yp,  // [SK, M, 24]
+    float* __restrict__ Rp,  // [SK, M]
     int M) {
-  constexpr int H = 4096;
-  constexpr int SK = 64;
+  static_assert(H % SK == 0 && (H / SK) == 64,
+                "H / SK must equal 64 for fast_mhc_fused_post_mma_sk_dropin");
   constexpr int H_SLICE = H / SK;  // 64
   constexpr int STRIDE = 256 + 8;  // 264
 
@@ -2208,7 +2210,7 @@ void fast_moe_align_block_size(torch::Tensor topk_ids, int64_t num_experts,
   }
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_h(
     torch::Tensor comb_res_mix, torch::Tensor residual_in,
     torch::Tensor post_layer_mix, torch::Tensor x_in, torch::Tensor fn) {
   TORCH_CHECK(comb_res_mix.is_cuda() && comb_res_mix.is_contiguous() &&
@@ -2221,28 +2223,57 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
               x_in.scalar_type() == torch::kBFloat16);
   TORCH_CHECK(fn.is_cuda() && fn.is_contiguous() &&
               fn.scalar_type() == torch::kFloat32);
+  TORCH_CHECK(residual_in.dim() == 3,
+              "fast_mhc_post_mma_h expects 3D residual_in [M, 4, 4096|5120]");
   const int M = static_cast<int>(residual_in.size(0));
-  constexpr int SK = 64;
+  const int H = static_cast<int>(residual_in.size(2));
+  TORCH_CHECK(residual_in.size(1) == 4 && (H == 4096 || H == 5120),
+              "fast_mhc_post_mma_h expects residual_in [M, 4, 4096|5120]");
+  TORCH_CHECK(fn.dim() == 2 && fn.size(0) == 24 && fn.size(1) == 4 * H,
+              "fast_mhc_post_mma_h expects fn [24, 4 * H]");
+  const int sk = (H == 4096) ? 64 : 80;
   auto res_out = torch::empty_like(residual_in);
   auto yp =
-      torch::empty({SK, M, 24}, comb_res_mix.options().dtype(torch::kFloat32));
+      torch::empty({sk, M, 24}, comb_res_mix.options().dtype(torch::kFloat32));
   auto rp =
-      torch::empty({SK, M}, comb_res_mix.options().dtype(torch::kFloat32));
+      torch::empty({sk, M}, comb_res_mix.options().dtype(torch::kFloat32));
   if (M == 0) {
     return {yp, rp, res_out};
   }
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   int m_tiles = (M + 15) / 16;
-  fast_mhc_fused_post_mma_sk64_dropin_kernel<<<dim3(SK, m_tiles), 256, 0,
-                                               stream>>>(
-      comb_res_mix.data_ptr<float>(),
-      reinterpret_cast<const __maca_bfloat16*>(residual_in.data_ptr()),
-      post_layer_mix.data_ptr<float>(),
-      reinterpret_cast<const __maca_bfloat16*>(x_in.data_ptr()),
-      fn.data_ptr<float>(),
-      reinterpret_cast<__maca_bfloat16*>(res_out.data_ptr()),
-      yp.data_ptr<float>(), rp.data_ptr<float>(), M);
+  if (H == 4096) {
+    fast_mhc_fused_post_mma_sk64_dropin_kernel<4096, 64>
+        <<<dim3(64, m_tiles), 256, 0, stream>>>(
+            comb_res_mix.data_ptr<float>(),
+            reinterpret_cast<const __maca_bfloat16*>(residual_in.data_ptr()),
+            post_layer_mix.data_ptr<float>(),
+            reinterpret_cast<const __maca_bfloat16*>(x_in.data_ptr()),
+            fn.data_ptr<float>(),
+            reinterpret_cast<__maca_bfloat16*>(res_out.data_ptr()),
+            yp.data_ptr<float>(), rp.data_ptr<float>(), M);
+  } else {
+    fast_mhc_fused_post_mma_sk64_dropin_kernel<5120, 80>
+        <<<dim3(80, m_tiles), 256, 0, stream>>>(
+            comb_res_mix.data_ptr<float>(),
+            reinterpret_cast<const __maca_bfloat16*>(residual_in.data_ptr()),
+            post_layer_mix.data_ptr<float>(),
+            reinterpret_cast<const __maca_bfloat16*>(x_in.data_ptr()),
+            fn.data_ptr<float>(),
+            reinterpret_cast<__maca_bfloat16*>(res_out.data_ptr()),
+            yp.data_ptr<float>(), rp.data_ptr<float>(), M);
+  }
   return {yp, rp, res_out};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
+    torch::Tensor comb_res_mix, torch::Tensor residual_in,
+    torch::Tensor post_layer_mix, torch::Tensor x_in, torch::Tensor fn) {
+  TORCH_CHECK(residual_in.dim() == 3 && residual_in.size(2) == 4096,
+              "fast_mhc_post_mma_sk64 expects H=4096 (use fast_mhc_post_mma_h "
+              "for H=5120)");
+  return fast_mhc_post_mma_h(comb_res_mix, residual_in, post_layer_mix, x_in,
+                             fn);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -2289,7 +2320,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("sorted_token_ids"), py::arg("expert_ids"),
         py::arg("num_tokens_post_pad"));
   m.def("fast_mhc_post_mma_sk64", &fast_mhc_post_mma_sk64,
-        "Fused mHC Post+Sqrsum+MMA Prenorm (SK=64)", py::arg("comb_res_mix"),
-        py::arg("residual_in"), py::arg("post_layer_mix"), py::arg("x_in"),
-        py::arg("fn"));
+        "Fused mHC Post+Sqrsum+MMA Prenorm (H=4096, SK=64)",
+        py::arg("comb_res_mix"), py::arg("residual_in"),
+        py::arg("post_layer_mix"), py::arg("x_in"), py::arg("fn"));
+  m.def("fast_mhc_post_mma_h", &fast_mhc_post_mma_h,
+        "Fused mHC Post+Sqrsum+MMA Prenorm (H=4096 SK=64 / H=5120 SK=80)",
+        py::arg("comb_res_mix"), py::arg("residual_in"),
+        py::arg("post_layer_mix"), py::arg("x_in"), py::arg("fn"));
 }

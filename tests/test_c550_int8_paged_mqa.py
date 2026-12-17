@@ -185,7 +185,12 @@ def test_can_use_guards_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
         q_nc, kv, w, ctx, bt, 131072, indices=idx
     )
 
-    kv_bad_blk = _FakeCudaTensor((128, 32, 1, 132), torch.uint8)
+    kv_blk32 = _FakeCudaTensor((128, 32, 1, 132), torch.uint8)
+    assert mqa_mod.can_use_fast_int8_paged_mqa_logits(
+        q, kv_blk32, w, ctx, bt, 131072, indices=idx
+    )
+
+    kv_bad_blk = _FakeCudaTensor((128, 16, 1, 132), torch.uint8)
     assert not mqa_mod.can_use_fast_int8_paged_mqa_logits(
         q, kv_bad_blk, w, ctx, bt, 131072, indices=idx
     )
