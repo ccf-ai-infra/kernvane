@@ -15,6 +15,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
@@ -216,8 +217,35 @@ class Glm5NextMLP(nn.Module):
         else:
             self.act_fn = SiluAndMul()
 
-    def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
+    def can_use_prequantized_gate_up(self) -> bool:
+        cached = getattr(self, "_can_use_prequantized_gate_up", None)
+        if cached is not None:
+            return cached
+        scheme = getattr(self.gate_up_proj, "scheme", None)
+        kernel = getattr(scheme, "kernel", None)
+        ok = (
+            getattr(self.gate_up_proj, "bias", None) is None
+            and kernel is not None
+            and hasattr(kernel, "can_use_prequantized_symmetric_dynamic")
+            and hasattr(kernel, "apply_prequantized_weights")
+            and kernel.can_use_prequantized_symmetric_dynamic(self.gate_up_proj)
+        )
+        self._can_use_prequantized_gate_up = ok
+        return ok
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        prequantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+        skip_down_proj_reduce: bool = False,
+    ):
+        if prequantized_input is not None:
+            q_in, s_in = prequantized_input
+            gate_up = self.gate_up_proj.scheme.kernel.apply_prequantized_weights(
+                self.gate_up_proj, q_in, s_in, x.dtype, None
+            )
+        else:
+            gate_up, _ = self.gate_up_proj(x)
         from vllm_metax.models.glm5next.metax import sage21_decode_ops as dop
 
         if (
@@ -255,12 +283,23 @@ class Glm5NextMLP(nn.Module):
                     out = self.down_proj.scheme.kernel.apply_prequantized_weights(
                         self.down_proj, q_act, s_act, gate_up.dtype, None
                     )
-                    if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+                    if (
+                        not skip_down_proj_reduce
+                        and self.down_proj.reduce_results
+                        and self.down_proj.tp_size > 1
+                    ):
                         from vllm.distributed import tensor_model_parallel_all_reduce
 
                         out = tensor_model_parallel_all_reduce(out)
                     return out
         x = self.act_fn(gate_up)
+        if skip_down_proj_reduce and self.down_proj.reduce_results:
+            self.down_proj.reduce_results = False
+            try:
+                x, _ = self.down_proj(x)
+            finally:
+                self.down_proj.reduce_results = True
+            return x
         x, _ = self.down_proj(x)
         return x
 
@@ -400,6 +439,7 @@ class Glm5NextMoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
+        skip_final_all_reduce: bool = False,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
 
@@ -411,9 +451,22 @@ class Glm5NextMoE(nn.Module):
         # MoERunner holds the gate (passed to FusedMoEFactory) and computes
         # the router logits itself, so nothing is precomputed here (matches
         # DeepseekV2MoE; `router_logits` is a placeholder).
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=hidden_states
-        )
+        if (
+            skip_final_all_reduce
+            and not self.experts.moe_config.skip_final_all_reduce
+            and not self.experts._fused_output_is_reduced
+        ):
+            self.experts.moe_config.skip_final_all_reduce = True
+            try:
+                final_hidden_states = self.experts(
+                    hidden_states=hidden_states, router_logits=hidden_states
+                )
+            finally:
+                self.experts.moe_config.skip_final_all_reduce = False
+        else:
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states, router_logits=hidden_states
+            )
 
         if self.is_sequence_parallel and not already_sequence_parallel:
             final_hidden_states = tensor_model_parallel_all_gather(
@@ -422,6 +475,102 @@ class Glm5NextMoE(nn.Module):
             final_hidden_states = final_hidden_states[:num_tokens]
 
         return final_hidden_states.view(num_tokens, hidden_dim)
+
+    def can_use_prefill_sp_int8_ag(self) -> bool:
+        """Return True when Prefill SP can pre-route on shard and share INT8 AG."""
+        cached = getattr(self, "_can_use_prefill_sp_int8_ag", None)
+        if cached is not None:
+            return cached
+        ok = False
+        try:
+            from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
+                MoEPrepareAndFinalizeNoDPEPModular,
+                _quantize_input,
+            )
+
+            qm = self.experts.routed_experts.quant_method
+            mk = getattr(qm, "moe_kernel", None)
+            qcfg = getattr(qm, "moe_quant_config", None)
+            has_prequant_hook = (
+                "pop_pending_moe_prequant_a1" in _quantize_input.__code__.co_names
+                or "pop_pending_moe_prequant_a1" in _quantize_input.__code__.co_consts
+            )
+            ok = (
+                has_prequant_hook
+                and not self.is_sequence_parallel
+                and not self.is_fused_shared_expert_enabled
+                and not self.experts._fused_output_is_reduced
+                and not qm.is_monolithic
+                and self.experts.routed_input_transform is None
+                and self.experts.routed_output_transform is None
+                and self.experts.shared_expert_gate is None
+                and self.experts.routed_scaling_factor == 1.0
+                and mk is not None
+                and isinstance(mk.prepare_finalize, MoEPrepareAndFinalizeNoDPEPModular)
+                and qcfg is not None
+                and qcfg.use_int8_w8a8
+                and qcfg.per_act_token_quant
+                and qcfg.block_shape is None
+                and qcfg.a1_scale is None
+                and (
+                    self.shared_experts is None
+                    or self.shared_experts.can_use_prequantized_gate_up()
+                )
+            )
+        except Exception:
+            ok = False
+        self._can_use_prefill_sp_int8_ag = ok
+        return ok
+
+    def forward_prefill_sp_int8_ag(
+        self, x_shard: torch.Tensor, tp_group: object
+    ) -> torch.Tensor | None:
+        """Route on BF16 shard, pack (INT8 x, scale, topk), 1 AG, run MoE unreduced."""
+        from vllm_metax.models.qwen4_exp.metax.ops.moe_fuse import (
+            clear_pending_moe_prequant_a1,
+            set_pending_moe_prequant_a1,
+        )
+        from vllm_metax.ops import c550_prefill_ops as prefill_ops
+
+        router_logits_shard, _ = self.gate(x_shard)
+        topk_w_shard, topk_id_shard = self.experts.router.select_experts(
+            hidden_states=x_shard,
+            router_logits=router_logits_shard,
+            topk_indices_dtype=self.experts._quant_method.topk_indices_dtype,
+        )
+        packed = prefill_ops.sp_all_gather_int8_moe_packed(
+            x_shard, topk_w_shard, topk_id_shard, tp_group
+        )
+        if packed is None:
+            return None
+        q_full, s_full, topk_w_full, topk_id_full = packed
+
+        shared_out = None
+        if self.shared_experts is not None:
+            shared_out = self.shared_experts(
+                x_shard,
+                prequantized_input=(q_full, s_full),
+                skip_down_proj_reduce=True,
+            )
+
+        dummy_x = torch.empty(
+            (q_full.shape[0], q_full.shape[1]),
+            dtype=x_shard.dtype,
+            device=x_shard.device,
+        )
+        set_pending_moe_prequant_a1(dummy_x, q_full, s_full)
+        try:
+            routed_out = self.experts.routed_experts.forward_modular(
+                x=dummy_x,
+                topk_weights=topk_w_full,
+                topk_ids=topk_id_full,
+            )
+        finally:
+            clear_pending_moe_prequant_a1()
+
+        if shared_out is not None:
+            routed_out.add_(shared_out)
+        return routed_out
 
 
 class Glm5NextDecoderLayer(nn.Module):
@@ -604,6 +753,7 @@ class Glm5NextDecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         post: torch.Tensor | None = None,
         comb: torch.Tensor | None = None,
+        prefill_sp: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -664,16 +814,53 @@ class Glm5NextDecoderLayer(nn.Module):
 
         # Attention needs the full token sequence; mHC above ran on the SP
         # shard. Gather for attention, scatter back afterward (DSv4 pattern).
-        if self.is_sequence_parallel:
-            x = sp_all_gather(x)[: positions.shape[0]]
+        if prefill_sp:
+            from vllm_metax.ops import c550_prefill_ops as prefill_ops
 
-        x = self.self_attn(
-            hidden_states=x,
-            positions=positions,
-        )
+            tp_group = get_tp_group()
+            if (
+                isinstance(self.self_attn, Glm5NextLinearAttention)
+                and prefill_ops.is_c550_prefill_sp_int8_ag_enabled()
+                and self.self_attn.can_use_prequantized_in_proj()
+            ):
+                pq = prefill_ops.sp_all_gather_int8_packed(x, tp_group)
+                if pq is not None:
+                    x = self.self_attn(
+                        hidden_states=x,
+                        positions=positions,
+                        prequantized_input=pq,
+                        skip_o_proj_reduce=True,
+                    )
+                else:
+                    x_full = prefill_ops.sp_all_gather_bf16(x, tp_group)
+                    x = self.self_attn(
+                        hidden_states=x_full,
+                        positions=positions,
+                        skip_o_proj_reduce=True,
+                    )
+            else:
+                x_full = prefill_ops.sp_all_gather_bf16(x, tp_group)
+                prev_reduce = self.self_attn.o_proj.reduce_results
+                self.self_attn.o_proj.reduce_results = False
+                try:
+                    x = self.self_attn(
+                        hidden_states=x_full,
+                        positions=positions,
+                    )
+                finally:
+                    self.self_attn.o_proj.reduce_results = prev_reduce
+            x = prefill_ops.sp_reduce_scatter_bf16(x, tp_group)
+        else:
+            if self.is_sequence_parallel:
+                x = sp_all_gather(x)[: positions.shape[0]]
 
-        if self.is_sequence_parallel:
-            x = sp_reduce_scatter(x)
+            x = self.self_attn(
+                hidden_states=x,
+                positions=positions,
+            )
+
+            if self.is_sequence_parallel:
+                x = sp_reduce_scatter(x)
 
         # Fuse post-attn hc_post + pre-FFN hc_pre (+ RMSNorm) into one kernel.
         residual, post, comb, x = self.hc_fused_post_pre(
@@ -689,7 +876,46 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
         # Fully Connected
-        if self._mlp_is_moe:
+        if prefill_sp:
+            from vllm_metax.ops import c550_prefill_ops as prefill_ops
+
+            tp_group = get_tp_group()
+            if self._mlp_is_moe:
+                used_moe_int8_ag = False
+                if (
+                    prefill_ops.is_c550_prefill_sp_int8_ag_enabled()
+                    and self.mlp.can_use_prefill_sp_int8_ag()
+                ):
+                    moe_out = self.mlp.forward_prefill_sp_int8_ag(x, tp_group)
+                    if moe_out is not None:
+                        x = prefill_ops.sp_reduce_scatter_bf16(moe_out, tp_group)
+                        used_moe_int8_ag = True
+                if not used_moe_int8_ag:
+                    x_full = prefill_ops.sp_all_gather_bf16(x, tp_group)
+                    can_skip_ar = not self.mlp.experts._fused_output_is_reduced
+                    x = self.mlp(x_full, skip_final_all_reduce=can_skip_ar)
+                    if can_skip_ar:
+                        x = prefill_ops.sp_reduce_scatter_bf16(x, tp_group)
+                    else:
+                        shard_rows = x.shape[0] // tp_group.world_size
+                        rank = tp_group.rank_in_group
+                        x = x[rank * shard_rows : (rank + 1) * shard_rows].contiguous()
+            elif (
+                prefill_ops.is_c550_prefill_sp_int8_ag_enabled()
+                and self.mlp.can_use_prequantized_gate_up()
+            ):
+                pq = prefill_ops.sp_all_gather_int8_packed(x, tp_group)
+                if pq is not None:
+                    x = self.mlp(x, prequantized_input=pq, skip_down_proj_reduce=True)
+                else:
+                    x_full = prefill_ops.sp_all_gather_bf16(x, tp_group)
+                    x = self.mlp(x_full, skip_down_proj_reduce=True)
+                x = prefill_ops.sp_reduce_scatter_bf16(x, tp_group)
+            else:
+                x_full = prefill_ops.sp_all_gather_bf16(x, tp_group)
+                x = self.mlp(x_full, skip_down_proj_reduce=True)
+                x = prefill_ops.sp_reduce_scatter_bf16(x, tp_group)
+        elif self._mlp_is_moe:
             x = self.mlp(x, already_sequence_parallel=self.is_sequence_parallel)
         else:
             x = self.mlp(x)
@@ -842,6 +1068,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         )
 
         world_size = get_tensor_model_parallel_world_size()
+        self._tp_size = world_size
+        self._tp_rank = get_tensor_model_parallel_rank()
+        self._has_mhc_layers = bool(config.mhc)
         assert config.num_attention_heads % world_size == 0, (
             "num_attention_heads must be divisible by world_size"
         )
@@ -895,8 +1124,30 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             comb = None
 
         full_num_tokens = positions.shape[0]
+        prefill_sp = False
+        if (
+            not self.is_sequence_parallel
+            and self._tp_size > 1
+            and self._has_mhc_layers
+            and get_pp_group().world_size == 1
+            and (full_num_tokens % self._tp_size == 0)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from vllm_metax.ops import c550_prefill_ops as prefill_ops
+
+            if (
+                full_num_tokens >= prefill_ops.get_c550_prefill_sp_min_tokens()
+                and prefill_ops.is_c550_prefill_sp_enabled()
+            ):
+                prefill_sp = True
+
         if self.is_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
+        elif prefill_sp:
+            shard_rows = full_num_tokens // self._tp_size
+            hidden_states = hidden_states[
+                self._tp_rank * shard_rows : (self._tp_rank + 1) * shard_rows
+            ].contiguous()
 
         aux_hidden_states: list[torch.Tensor] = []
         for idx, layer in enumerate(self._active_layers, start=self.start_layer):
@@ -906,9 +1157,15 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 )
                 if self.is_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
+                elif prefill_sp:
+                    from vllm_metax.ops import c550_prefill_ops as prefill_ops
+
+                    aux_hidden_state = prefill_ops.sp_all_gather_bf16(
+                        aux_hidden_state, get_tp_group()
+                    )
                 aux_hidden_states.append(aux_hidden_state)
             hidden_states, residual, post, comb = layer(
-                positions, hidden_states, residual, post, comb
+                positions, hidden_states, residual, post, comb, prefill_sp=prefill_sp
             )
 
         if not get_pp_group().is_last_rank:
@@ -925,10 +1182,20 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             final_aux = self._aux_hidden_state(hidden_states, residual, post, comb)
             if self.is_sequence_parallel:
                 final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+            elif prefill_sp:
+                from vllm_metax.ops import c550_prefill_ops as prefill_ops
+
+                final_aux = prefill_ops.sp_all_gather_bf16(final_aux, get_tp_group())
             aux_hidden_states.append(final_aux)
 
         if self.is_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+        elif prefill_sp:
+            from vllm_metax.ops import c550_prefill_ops as prefill_ops
+
+            hidden_states = prefill_ops.sp_all_gather_bf16(
+                hidden_states, get_tp_group()
+            )
 
         if self.prenorm_hadamard_rotation is not None:
             hidden_states = self.prenorm_hadamard_rotation(hidden_states)

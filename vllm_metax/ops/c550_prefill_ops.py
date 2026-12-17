@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import weakref
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -45,6 +46,7 @@ DEFAULT_PREFILL_MASKED_INT8_MAX_CTX = 32768
 DEFAULT_PREFILL_MASKED_INT8_LEGACY_MAX_CTX = 32768
 DEFAULT_PREFILL_MASKED_INT8_SEG_K = 49152
 DEFAULT_PREFILL_MASKED_INT8_MAX_UNIQ = 196608
+DEFAULT_PREFILL_SP_MIN_TOKENS = 1024
 DEFAULT_INDEXER_TP_SHARD_MIN_WORK_PAIRS = 4_000_000
 DEFAULT_INDEXER_TP_SHARD_MIN_ROWS_WORK_GATED = 64
 
@@ -54,6 +56,7 @@ _DEVICE_IS_C550: dict[int, bool] = {}
 _FN_PACKED_CACHE: dict[int, tuple[weakref.ref, int, torch.Tensor]] = {}
 _FN_PACKED_CACHE_LIMIT = 128
 _BITMAP_SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
+_SP_PACKED_SCRATCH: dict[int, torch.Tensor] = {}
 
 
 def _env_flag_enabled(name: str, default: str = "1") -> bool:
@@ -110,6 +113,29 @@ def is_c550_mla_prefill_nope_fast_enabled() -> bool:
     """Return True when dedicated num_splits=1 NoPE INT8 Sparse MLA prefill is enabled."""
     return is_c550_fast_prefill_ops_enabled() and _env_flag_enabled(
         "KERNVANE_C550_MLA_PREFILL_NOPE_FAST", "1"
+    )
+
+
+def is_c550_prefill_sp_enabled() -> bool:
+    """Return True when Prefill-only Sequence Parallelism is enabled."""
+    return is_c550_fast_prefill_ops_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_PREFILL_SP", "1"
+    )
+
+
+def is_c550_prefill_sp_int8_ag_enabled() -> bool:
+    """Return True when Prefill-only SP uses INT8+scale packed AllGather."""
+    return is_c550_prefill_sp_enabled() and _env_flag_enabled(
+        "KERNVANE_C550_PREFILL_SP_INT8_AG", "1"
+    )
+
+
+def get_c550_prefill_sp_min_tokens() -> int:
+    """Minimum prefill token count to activate Prefill-only SP."""
+    return _env_int(
+        "KERNVANE_C550_PREFILL_SP_MIN_TOKENS",
+        DEFAULT_PREFILL_SP_MIN_TOKENS,
+        minimum=8,
     )
 
 
@@ -282,6 +308,50 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # stream
     ]
     lib.launch_c550_sparse_mla_prefill_int8_nope.restype = ctypes.c_int
+
+    lib.launch_c550_quant_pack_int8_scale.argtypes = [
+        ctypes.c_void_p,  # x_in
+        ctypes.c_void_p,  # packed_out
+        ctypes.c_int32,  # rows
+        ctypes.c_int32,  # H
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_quant_pack_int8_scale.restype = ctypes.c_int
+
+    lib.launch_c550_unpack_int8_scale.argtypes = [
+        ctypes.c_void_p,  # packed_in
+        ctypes.c_void_p,  # q_out
+        ctypes.c_void_p,  # scale_out
+        ctypes.c_int32,  # rows
+        ctypes.c_int32,  # H
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_unpack_int8_scale.restype = ctypes.c_int
+
+    lib.launch_c550_quant_pack_int8_moe.argtypes = [
+        ctypes.c_void_p,  # x_in
+        ctypes.c_void_p,  # topk_weights_in
+        ctypes.c_void_p,  # topk_ids_in
+        ctypes.c_void_p,  # packed_out
+        ctypes.c_int32,  # rows
+        ctypes.c_int32,  # H
+        ctypes.c_int32,  # topk
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_quant_pack_int8_moe.restype = ctypes.c_int
+
+    lib.launch_c550_unpack_int8_moe.argtypes = [
+        ctypes.c_void_p,  # packed_in
+        ctypes.c_void_p,  # q_out
+        ctypes.c_void_p,  # scale_out
+        ctypes.c_void_p,  # topk_weights_out
+        ctypes.c_void_p,  # topk_ids_out
+        ctypes.c_int32,  # rows
+        ctypes.c_int32,  # H
+        ctypes.c_int32,  # topk
+        ctypes.c_void_p,  # stream
+    ]
+    lib.launch_c550_unpack_int8_moe.restype = ctypes.c_int
     return lib
 
 
@@ -712,3 +782,211 @@ def try_sparse_mla_int8_prefill_nope(
         return None
     lse = torch.empty((0,), dtype=torch.float32, device=q_c.device)
     return out, lse
+
+
+def c550_quant_pack_int8_scale(x: torch.Tensor) -> torch.Tensor | None:
+    """Quantize BF16 ``[rows, H]`` to symmetric INT8 + FP32 scale packed in ``[rows, H+16]``."""
+    if (
+        not x.is_cuda
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or (x.shape[1] & 15) != 0
+        or x.shape[0] <= 0
+        or not _is_c550_device(x.device)
+    ):
+        return None
+    lib = get_prefill_ops_lib()
+    if lib is None:
+        return None
+    x_c = x if x.is_contiguous() else x.contiguous()
+    rows, hidden = x_c.shape
+    packed = torch.empty((rows, hidden + 16), dtype=torch.int8, device=x_c.device)
+    stream = torch.cuda.current_stream(x_c.device).cuda_stream
+    rc = lib.launch_c550_quant_pack_int8_scale(
+        x_c.data_ptr(), packed.data_ptr(), rows, hidden, stream
+    )
+    if rc != 0:
+        return None
+    return packed
+
+
+def c550_unpack_int8_scale(
+    packed: torch.Tensor, hidden_size: int
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Unpack ``[rows, H+16]`` int8 into contiguous ``(q_int8 [rows, H], scale [rows, 1])``."""
+    if (
+        not packed.is_cuda
+        or packed.ndim != 2
+        or packed.dtype != torch.int8
+        or packed.shape[1] != hidden_size + 16
+        or (hidden_size & 15) != 0
+        or packed.shape[0] <= 0
+    ):
+        return None
+    lib = get_prefill_ops_lib()
+    if lib is None:
+        return None
+    packed_c = packed if packed.is_contiguous() else packed.contiguous()
+    rows = packed_c.shape[0]
+    q_out = torch.empty((rows, hidden_size), dtype=torch.int8, device=packed_c.device)
+    scale_out = torch.empty((rows, 1), dtype=torch.float32, device=packed_c.device)
+    stream = torch.cuda.current_stream(packed_c.device).cuda_stream
+    rc = lib.launch_c550_unpack_int8_scale(
+        packed_c.data_ptr(),
+        q_out.data_ptr(),
+        scale_out.data_ptr(),
+        rows,
+        hidden_size,
+        stream,
+    )
+    if rc != 0:
+        return None
+    return q_out, scale_out
+
+
+def sp_all_gather_int8_packed(
+    x_shard: torch.Tensor, tp_group: Any
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Quantize shard ``[S, H]`` -> pack INT8+scale -> single AllGather -> unpack ``(q, scale)``."""
+    packed_shard = c550_quant_pack_int8_scale(x_shard)
+    if packed_shard is None:
+        return None
+    shard_rows, packed_cols = packed_shard.shape
+    hidden_size = packed_cols - 16
+    world_size = tp_group.world_size
+    full_rows = shard_rows * world_size
+    dev_idx = (
+        x_shard.device.index
+        if x_shard.device.index is not None
+        else torch.cuda.current_device()
+    )
+    scratch = _SP_PACKED_SCRATCH.get(dev_idx)
+    needed = full_rows * packed_cols
+    if scratch is None or scratch.numel() < needed:
+        scratch = torch.empty((needed,), dtype=torch.int8, device=x_shard.device)
+        _SP_PACKED_SCRATCH[dev_idx] = scratch
+    packed_full = scratch[:needed].view(full_rows, packed_cols)
+    torch.distributed.all_gather_into_tensor(
+        packed_full, packed_shard, group=tp_group.device_group
+    )
+    return c550_unpack_int8_scale(packed_full, hidden_size)
+
+
+def sp_all_gather_int8_moe_packed(
+    x_shard: torch.Tensor,
+    topk_weights_shard: torch.Tensor,
+    topk_ids_shard: torch.Tensor,
+    tp_group: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Pack ``(INT8 x, scale, topk_weights, topk_ids)`` -> 1 AllGather -> unpack."""
+    if (
+        not x_shard.is_cuda
+        or x_shard.ndim != 2
+        or x_shard.dtype != torch.bfloat16
+        or x_shard.shape[1] != 4096
+        or topk_weights_shard.ndim != 2
+        or topk_ids_shard.ndim != 2
+        or topk_weights_shard.shape != topk_ids_shard.shape
+        or topk_weights_shard.shape[0] != x_shard.shape[0]
+        or not _is_c550_device(x_shard.device)
+    ):
+        return None
+    topk = topk_ids_shard.shape[1]
+    if topk <= 0 or (topk & 1) != 0 or topk > 64:
+        return None
+    lib = get_prefill_ops_lib()
+    if lib is None:
+        return None
+
+    orig_w_dtype = topk_weights_shard.dtype
+    orig_id_dtype = topk_ids_shard.dtype
+    x_c = x_shard if x_shard.is_contiguous() else x_shard.contiguous()
+    w_c = (
+        topk_weights_shard.contiguous()
+        if orig_w_dtype == torch.float32
+        else topk_weights_shard.to(torch.float32).contiguous()
+    )
+    id_c = (
+        topk_ids_shard.contiguous()
+        if orig_id_dtype == torch.int32
+        else topk_ids_shard.to(torch.int32).contiguous()
+    )
+
+    shard_rows, hidden_size = x_c.shape
+    packed_cols = hidden_size + 16 + topk * 8
+    packed_shard = torch.empty(
+        (shard_rows, packed_cols), dtype=torch.int8, device=x_c.device
+    )
+    stream = torch.cuda.current_stream(x_c.device).cuda_stream
+    rc = lib.launch_c550_quant_pack_int8_moe(
+        x_c.data_ptr(),
+        w_c.data_ptr(),
+        id_c.data_ptr(),
+        packed_shard.data_ptr(),
+        shard_rows,
+        hidden_size,
+        topk,
+        stream,
+    )
+    if rc != 0:
+        return None
+
+    full_rows = shard_rows * tp_group.world_size
+    dev_idx = (
+        x_c.device.index
+        if x_c.device.index is not None
+        else torch.cuda.current_device()
+    )
+    scratch = _SP_PACKED_SCRATCH.get(dev_idx)
+    needed = full_rows * packed_cols
+    if scratch is None or scratch.numel() < needed:
+        scratch = torch.empty((needed,), dtype=torch.int8, device=x_c.device)
+        _SP_PACKED_SCRATCH[dev_idx] = scratch
+    packed_full = scratch[:needed].view(full_rows, packed_cols)
+    torch.distributed.all_gather_into_tensor(
+        packed_full, packed_shard, group=tp_group.device_group
+    )
+
+    q_out = torch.empty((full_rows, hidden_size), dtype=torch.int8, device=x_c.device)
+    s_out = torch.empty((full_rows, 1), dtype=torch.float32, device=x_c.device)
+    w_out = torch.empty((full_rows, topk), dtype=torch.float32, device=x_c.device)
+    id_out = torch.empty((full_rows, topk), dtype=torch.int32, device=x_c.device)
+    rc = lib.launch_c550_unpack_int8_moe(
+        packed_full.data_ptr(),
+        q_out.data_ptr(),
+        s_out.data_ptr(),
+        w_out.data_ptr(),
+        id_out.data_ptr(),
+        full_rows,
+        hidden_size,
+        topk,
+        stream,
+    )
+    if rc != 0:
+        return None
+    if orig_w_dtype != torch.float32:
+        w_out = w_out.to(orig_w_dtype)
+    if orig_id_dtype != torch.int32:
+        id_out = id_out.to(orig_id_dtype)
+    return q_out, s_out, w_out, id_out
+
+
+def sp_all_gather_bf16(x_shard: torch.Tensor, tp_group: Any) -> torch.Tensor:
+    """Fast direct ``all_gather_into_tensor`` along dim 0 on ``tp_group.device_group``."""
+    x_c = x_shard if x_shard.is_contiguous() else x_shard.contiguous()
+    out = torch.empty(
+        (x_c.shape[0] * tp_group.world_size, x_c.shape[1]),
+        dtype=x_c.dtype,
+        device=x_c.device,
+    )
+    torch.distributed.all_gather_into_tensor(out, x_c, group=tp_group.device_group)
+    return out
+
+
+def sp_reduce_scatter_bf16(x_full: torch.Tensor, tp_group: Any) -> torch.Tensor:
+    """Fast direct ``reduce_scatter_tensor`` along dim 0 on ``tp_group.device_group``."""
+    x_c = x_full if x_full.is_contiguous() else x_full.contiguous()
+    shard_rows = x_c.shape[0] // tp_group.world_size
+    out = torch.empty((shard_rows, x_c.shape[1]), dtype=x_c.dtype, device=x_c.device)
+    torch.distributed.reduce_scatter_tensor(out, x_c, group=tp_group.device_group)
+    return out

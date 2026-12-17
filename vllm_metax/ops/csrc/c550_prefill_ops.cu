@@ -880,3 +880,327 @@ extern "C" int launch_c550_sparse_mla_prefill_int8_nope(
   }
   return 0;
 }
+
+// ============================================================================
+// Kernel 5: Native C550 Per-Token Symmetric INT8 Quant + 16B-Aligned Pack /
+// Unpack for Sequence-Parallel AllGather (row stride = H + 16 bytes)
+// ============================================================================
+
+__device__ __forceinline__ float warp64_max_f32(float v) {
+#pragma unroll
+  for (int off = 32; off > 0; off >>= 1) {
+    float other = __shfl_xor_sync(0xffffffffffffffffULL, v, off);
+    v = fmaxf(v, other);
+  }
+  return v;
+}
+
+__global__ void c550_quant_pack_int8_scale_h4096_kernel(
+    const __maca_bfloat16* __restrict__ x_in, int8_t* __restrict__ packed_out,
+    int32_t rows) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 6;
+  const int lane = tid & 63;
+
+  constexpr int H = 4096;
+  constexpr int PACKED_STRIDE = H + 16;
+
+  const __maca_bfloat16* src = x_in + static_cast<size_t>(row) * H;
+  int8_t* dst = packed_out + static_cast<size_t>(row) * PACKED_STRIDE;
+
+  // Each of 256 threads loads 16 BF16 values (2 x uint4) into registers.
+  const int base = tid * 16;
+  uint4 u0 = *reinterpret_cast<const uint4*>(src + base);
+  uint4 u1 = *reinterpret_cast<const uint4*>(src + base + 8);
+  const __maca_bfloat16* b0 = reinterpret_cast<const __maca_bfloat16*>(&u0);
+  const __maca_bfloat16* b1 = reinterpret_cast<const __maca_bfloat16*>(&u1);
+
+  float vals[16];
+  float local_max = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float v = __bfloat162float(b0[i]);
+    vals[i] = v;
+    local_max = fmaxf(local_max, fabsf(v));
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float v = __bfloat162float(b1[i]);
+    vals[8 + i] = v;
+    local_max = fmaxf(local_max, fabsf(v));
+  }
+
+  float wmax = warp64_max_f32(local_max);
+  __shared__ float s_max[4];
+  if (lane == 0) s_max[wid] = wmax;
+  __syncthreads();
+
+  float row_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+  float scale = fmaxf(row_max * (1.0f / 127.0f), 1e-10f);
+  float inv_scale = 1.0f / scale;
+
+  uint4 q16;
+  q16.x = pack_i8x4(
+      f32_to_i8_sat(vals[0] * inv_scale), f32_to_i8_sat(vals[1] * inv_scale),
+      f32_to_i8_sat(vals[2] * inv_scale), f32_to_i8_sat(vals[3] * inv_scale));
+  q16.y = pack_i8x4(
+      f32_to_i8_sat(vals[4] * inv_scale), f32_to_i8_sat(vals[5] * inv_scale),
+      f32_to_i8_sat(vals[6] * inv_scale), f32_to_i8_sat(vals[7] * inv_scale));
+  q16.z = pack_i8x4(
+      f32_to_i8_sat(vals[8] * inv_scale), f32_to_i8_sat(vals[9] * inv_scale),
+      f32_to_i8_sat(vals[10] * inv_scale), f32_to_i8_sat(vals[11] * inv_scale));
+  q16.w = pack_i8x4(
+      f32_to_i8_sat(vals[12] * inv_scale), f32_to_i8_sat(vals[13] * inv_scale),
+      f32_to_i8_sat(vals[14] * inv_scale), f32_to_i8_sat(vals[15] * inv_scale));
+  *reinterpret_cast<uint4*>(dst + base) = q16;
+
+  if (tid == 0) {
+    *reinterpret_cast<float*>(dst + H) = scale;
+  }
+}
+
+__global__ void c550_quant_pack_int8_scale_generic_kernel(
+    const __maca_bfloat16* __restrict__ x_in, int8_t* __restrict__ packed_out,
+    int32_t rows, int32_t H) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 6;
+  const int lane = tid & 63;
+  const int packed_stride = H + 16;
+
+  const __maca_bfloat16* src = x_in + static_cast<size_t>(row) * H;
+  int8_t* dst = packed_out + static_cast<size_t>(row) * packed_stride;
+
+  float local_max = 0.0f;
+  for (int col = tid * 16; col < H; col += 256 * 16) {
+    uint4 u0 = *reinterpret_cast<const uint4*>(src + col);
+    uint4 u1 = *reinterpret_cast<const uint4*>(src + col + 8);
+    const __maca_bfloat16* b0 = reinterpret_cast<const __maca_bfloat16*>(&u0);
+    const __maca_bfloat16* b1 = reinterpret_cast<const __maca_bfloat16*>(&u1);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      local_max = fmaxf(local_max, fabsf(__bfloat162float(b0[i])));
+      local_max = fmaxf(local_max, fabsf(__bfloat162float(b1[i])));
+    }
+  }
+
+  float wmax = warp64_max_f32(local_max);
+  __shared__ float s_max[4];
+  if (lane == 0) s_max[wid] = wmax;
+  __syncthreads();
+
+  float row_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+  float scale = fmaxf(row_max * (1.0f / 127.0f), 1e-10f);
+  float inv_scale = 1.0f / scale;
+
+  for (int col = tid * 16; col < H; col += 256 * 16) {
+    uint4 u0 = *reinterpret_cast<const uint4*>(src + col);
+    uint4 u1 = *reinterpret_cast<const uint4*>(src + col + 8);
+    const __maca_bfloat16* b0 = reinterpret_cast<const __maca_bfloat16*>(&u0);
+    const __maca_bfloat16* b1 = reinterpret_cast<const __maca_bfloat16*>(&u1);
+    uint4 q16;
+    q16.x = pack_i8x4(f32_to_i8_sat(__bfloat162float(b0[0]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b0[1]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b0[2]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b0[3]) * inv_scale));
+    q16.y = pack_i8x4(f32_to_i8_sat(__bfloat162float(b0[4]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b0[5]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b0[6]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b0[7]) * inv_scale));
+    q16.z = pack_i8x4(f32_to_i8_sat(__bfloat162float(b1[0]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b1[1]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b1[2]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b1[3]) * inv_scale));
+    q16.w = pack_i8x4(f32_to_i8_sat(__bfloat162float(b1[4]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b1[5]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b1[6]) * inv_scale),
+                      f32_to_i8_sat(__bfloat162float(b1[7]) * inv_scale));
+    *reinterpret_cast<uint4*>(dst + col) = q16;
+  }
+
+  if (tid == 0) {
+    *reinterpret_cast<float*>(dst + H) = scale;
+  }
+}
+
+__global__ void c550_unpack_int8_scale_kernel(
+    const int8_t* __restrict__ packed_in, int8_t* __restrict__ q_out,
+    float* __restrict__ scale_out, int32_t rows, int32_t H) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int packed_stride = H + 16;
+
+  const int8_t* src = packed_in + static_cast<size_t>(row) * packed_stride;
+  int8_t* dst = q_out + static_cast<size_t>(row) * H;
+  for (int col = tid * 16; col < H; col += 256 * 16) {
+    *reinterpret_cast<uint4*>(dst + col) =
+        *reinterpret_cast<const uint4*>(src + col);
+  }
+  if (tid == 0) {
+    scale_out[row] = *reinterpret_cast<const float*>(src + H);
+  }
+}
+
+extern "C" int launch_c550_quant_pack_int8_scale(const void* x_in,
+                                                 void* packed_out, int32_t rows,
+                                                 int32_t H, void* stream) {
+  if (rows <= 0 || H <= 0 || (H & 15) != 0) return -1;
+  mcStream_t st = reinterpret_cast<mcStream_t>(stream);
+  if (H == 4096) {
+    c550_quant_pack_int8_scale_h4096_kernel<<<rows, 256, 0, st>>>(
+        reinterpret_cast<const __maca_bfloat16*>(x_in),
+        reinterpret_cast<int8_t*>(packed_out), rows);
+  } else {
+    c550_quant_pack_int8_scale_generic_kernel<<<rows, 256, 0, st>>>(
+        reinterpret_cast<const __maca_bfloat16*>(x_in),
+        reinterpret_cast<int8_t*>(packed_out), rows, H);
+  }
+  return 0;
+}
+
+extern "C" int launch_c550_unpack_int8_scale(const void* packed_in, void* q_out,
+                                             void* scale_out, int32_t rows,
+                                             int32_t H, void* stream) {
+  if (rows <= 0 || H <= 0 || (H & 15) != 0) return -1;
+  mcStream_t st = reinterpret_cast<mcStream_t>(stream);
+  c550_unpack_int8_scale_kernel<<<rows, 256, 0, st>>>(
+      reinterpret_cast<const int8_t*>(packed_in),
+      reinterpret_cast<int8_t*>(q_out), reinterpret_cast<float*>(scale_out),
+      rows, H);
+  return 0;
+}
+
+__global__ void c550_quant_pack_int8_moe_h4096_kernel(
+    const __maca_bfloat16* __restrict__ x_in,
+    const float* __restrict__ topk_weights_in,
+    const int32_t* __restrict__ topk_ids_in, int8_t* __restrict__ packed_out,
+    int32_t rows, int32_t topk) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 6;
+  const int lane = tid & 63;
+
+  constexpr int H = 4096;
+  const int packed_stride = H + 16 + topk * 8;
+
+  const __maca_bfloat16* src = x_in + static_cast<size_t>(row) * H;
+  int8_t* dst = packed_out + static_cast<size_t>(row) * packed_stride;
+
+  const int base = tid * 16;
+  uint4 u0 = *reinterpret_cast<const uint4*>(src + base);
+  uint4 u1 = *reinterpret_cast<const uint4*>(src + base + 8);
+  const __maca_bfloat16* b0 = reinterpret_cast<const __maca_bfloat16*>(&u0);
+  const __maca_bfloat16* b1 = reinterpret_cast<const __maca_bfloat16*>(&u1);
+
+  float vals[16];
+  float local_max = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float v = __bfloat162float(b0[i]);
+    vals[i] = v;
+    local_max = fmaxf(local_max, fabsf(v));
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float v = __bfloat162float(b1[i]);
+    vals[8 + i] = v;
+    local_max = fmaxf(local_max, fabsf(v));
+  }
+
+  float wmax = warp64_max_f32(local_max);
+  __shared__ float s_max[4];
+  if (lane == 0) s_max[wid] = wmax;
+  __syncthreads();
+
+  float row_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+  float scale = fmaxf(row_max * (1.0f / 127.0f), 1e-10f);
+  float inv_scale = 1.0f / scale;
+
+  uint4 q16;
+  q16.x = pack_i8x4(
+      f32_to_i8_sat(vals[0] * inv_scale), f32_to_i8_sat(vals[1] * inv_scale),
+      f32_to_i8_sat(vals[2] * inv_scale), f32_to_i8_sat(vals[3] * inv_scale));
+  q16.y = pack_i8x4(
+      f32_to_i8_sat(vals[4] * inv_scale), f32_to_i8_sat(vals[5] * inv_scale),
+      f32_to_i8_sat(vals[6] * inv_scale), f32_to_i8_sat(vals[7] * inv_scale));
+  q16.z = pack_i8x4(
+      f32_to_i8_sat(vals[8] * inv_scale), f32_to_i8_sat(vals[9] * inv_scale),
+      f32_to_i8_sat(vals[10] * inv_scale), f32_to_i8_sat(vals[11] * inv_scale));
+  q16.w = pack_i8x4(
+      f32_to_i8_sat(vals[12] * inv_scale), f32_to_i8_sat(vals[13] * inv_scale),
+      f32_to_i8_sat(vals[14] * inv_scale), f32_to_i8_sat(vals[15] * inv_scale));
+  *reinterpret_cast<uint4*>(dst + base) = q16;
+
+  if (tid == 0) {
+    *reinterpret_cast<float*>(dst + H) = scale;
+  }
+  if (tid < topk) {
+    float* dst_w = reinterpret_cast<float*>(dst + H + 16);
+    int32_t* dst_id = reinterpret_cast<int32_t*>(dst + H + 16 + topk * 4);
+    dst_w[tid] = topk_weights_in[static_cast<size_t>(row) * topk + tid];
+    dst_id[tid] = topk_ids_in[static_cast<size_t>(row) * topk + tid];
+  }
+}
+
+__global__ void c550_unpack_int8_moe_kernel(
+    const int8_t* __restrict__ packed_in, int8_t* __restrict__ q_out,
+    float* __restrict__ scale_out, float* __restrict__ topk_weights_out,
+    int32_t* __restrict__ topk_ids_out, int32_t rows, int32_t H, int32_t topk) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int packed_stride = H + 16 + topk * 8;
+
+  const int8_t* src = packed_in + static_cast<size_t>(row) * packed_stride;
+  int8_t* dst = q_out + static_cast<size_t>(row) * H;
+  for (int col = tid * 16; col < H; col += 256 * 16) {
+    *reinterpret_cast<uint4*>(dst + col) =
+        *reinterpret_cast<const uint4*>(src + col);
+  }
+  if (tid == 0) {
+    scale_out[row] = *reinterpret_cast<const float*>(src + H);
+  }
+  if (tid < topk) {
+    const float* src_w = reinterpret_cast<const float*>(src + H + 16);
+    const int32_t* src_id =
+        reinterpret_cast<const int32_t*>(src + H + 16 + topk * 4);
+    topk_weights_out[static_cast<size_t>(row) * topk + tid] = src_w[tid];
+    topk_ids_out[static_cast<size_t>(row) * topk + tid] = src_id[tid];
+  }
+}
+
+extern "C" int launch_c550_quant_pack_int8_moe(
+    const void* x_in, const void* topk_weights_in, const void* topk_ids_in,
+    void* packed_out, int32_t rows, int32_t H, int32_t topk, void* stream) {
+  if (rows <= 0 || H != 4096 || topk <= 0 || (topk & 1) != 0 || topk > 64) {
+    return -1;
+  }
+  mcStream_t st = reinterpret_cast<mcStream_t>(stream);
+  c550_quant_pack_int8_moe_h4096_kernel<<<rows, 256, 0, st>>>(
+      reinterpret_cast<const __maca_bfloat16*>(x_in),
+      reinterpret_cast<const float*>(topk_weights_in),
+      reinterpret_cast<const int32_t*>(topk_ids_in),
+      reinterpret_cast<int8_t*>(packed_out), rows, topk);
+  return 0;
+}
+
+extern "C" int launch_c550_unpack_int8_moe(
+    const void* packed_in, void* q_out, void* scale_out, void* topk_weights_out,
+    void* topk_ids_out, int32_t rows, int32_t H, int32_t topk, void* stream) {
+  if (rows <= 0 || H <= 0 || (H & 15) != 0 || topk <= 0 || (topk & 1) != 0 ||
+      topk > 64) {
+    return -1;
+  }
+  mcStream_t st = reinterpret_cast<mcStream_t>(stream);
+  c550_unpack_int8_moe_kernel<<<rows, 256, 0, st>>>(
+      reinterpret_cast<const int8_t*>(packed_in),
+      reinterpret_cast<int8_t*>(q_out), reinterpret_cast<float*>(scale_out),
+      reinterpret_cast<float*>(topk_weights_out),
+      reinterpret_cast<int32_t*>(topk_ids_out), rows, H, topk);
+  return 0;
+}
