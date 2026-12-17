@@ -6,10 +6,12 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
@@ -41,6 +43,7 @@ class KernvaneTest(unittest.TestCase):
         marker = f"kernvane.g{info['checkout'][:12]}"
         self.assertTrue(info["engine_version"].endswith(marker))
         self.assertTrue(info["backend_version_base"].endswith(f"{marker}.precompiled"))
+        self.assertTrue(info["kernels_version"].endswith(f"+{marker}"))
         self.assertEqual(info["lock"]["engine"]["ref"], "v0.33.0")
 
     def test_build_rejects_non_linux(self):
@@ -127,9 +130,7 @@ class KernvaneTest(unittest.TestCase):
             ):
                 kernvane.serve(args)
         _, _, env = execve.call_args.args
-        self.assertEqual(
-            env["MACA_CLANG_PATH"], str(Path(tmp) / "mxgpu_llvm" / "bin")
-        )
+        self.assertEqual(env["MACA_CLANG_PATH"], str(Path(tmp) / "mxgpu_llvm" / "bin"))
 
     def test_source_profile_is_distinct(self):
         precompiled = kernvane.plan("precompiled")
@@ -546,6 +547,130 @@ class KernvaneTest(unittest.TestCase):
             kernvane.apply_serve_profile(
                 "sage21-agent-tp8-fast", ["--block-size", "64"], {}
             )
+
+    def test_build_produces_three_wheels_including_kernvane_kernels(self):
+        info = kernvane.plan()
+        commands: list[list[str]] = []
+
+        def fake_export(destination, _archive):
+            pkg = destination / "packages" / "kernvane-kernels"
+            pkg.mkdir(parents=True)
+            (destination / "engine").mkdir(parents=True)
+            (pkg / "pyproject.toml").write_text(
+                '[project]\nname = "kernvane-kernels"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+        def fake_run(cmd, env=None, check=False):
+            commands.append(list(cmd))
+            staged = Path(cmd[cmd.index("--wheel-dir") + 1])
+            target = Path(cmd[-1])
+            if target.name == "engine":
+                (staged / "vllm-0.33.0+empty.whl").write_bytes(b"vllm-wheel")
+            elif target.name == "kernvane-kernels":
+                toml_text = (target / "pyproject.toml").read_text(encoding="utf-8")
+                self.assertIn(f'version = "{info["kernels_version"]}"', toml_text)
+                (staged / "kernvane_kernels-0.1.0+test-py3-none-any.whl").write_bytes(
+                    b"kernels-wheel"
+                )
+            else:
+                (staged / "vllm_metax-0.33.0+test.whl").write_bytes(b"metax-wheel")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(kernvane, "plan", return_value=info),
+            patch.object(kernvane, "require_build_environment"),
+            patch.object(kernvane, "git", return_value=""),
+            patch.object(kernvane, "resolve_jobs", return_value=4),
+            patch.object(kernvane, "build_environment", return_value={}),
+            patch.object(kernvane, "build_host", return_value={"jobs": 4}),
+            patch.object(kernvane, "export_source", side_effect=fake_export),
+            patch.object(kernvane.subprocess, "run", side_effect=fake_run),
+        ):
+            out = Path(tmp) / "wheels"
+            kernvane.build(out)
+            manifest = json.loads((out / "build.json").read_text(encoding="utf-8"))
+            built = sorted(p.name for p in out.glob("*.whl"))
+
+        self.assertEqual(len(commands), 3)
+        self.assertEqual(
+            built,
+            [
+                "kernvane_kernels-0.1.0+test-py3-none-any.whl",
+                "vllm-0.33.0+empty.whl",
+                "vllm_metax-0.33.0+test.whl",
+            ],
+        )
+        self.assertEqual(sorted(manifest["wheels"].keys()), built)
+
+    def test_kernvane_kernels_wheel_bundles_csrc_sources(self):
+        info = kernvane.plan()
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_copy = Path(tmp) / "kernvane-kernels"
+            wheel_dir = Path(tmp) / "wheels"
+            wheel_dir.mkdir()
+            shutil.copytree(
+                kernvane.KERNELS_PACKAGE,
+                pkg_copy,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+            kernvane.stamp_kernels_version(pkg_copy, info["kernels_version"])
+            subprocess.run(
+                kernvane.wheel_command(pkg_copy, wheel_dir),
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            wheels = list(wheel_dir.glob("kernvane_kernels-*.whl"))
+            self.assertEqual(len(wheels), 1)
+            with zipfile.ZipFile(wheels[0]) as zf:
+                names = set(zf.namelist())
+            for expected in (
+                "kernvane_kernels/csrc/attention/int8_paged_mqa.cu",
+                "kernvane_kernels/csrc/attention/wave64_radix_topk.cu",
+                "kernvane_kernels/csrc/common/arch.cuh",
+                "kernvane_kernels/csrc/common/lds_swizzle.cuh",
+                "kernvane_kernels/csrc/common/watchdog.cuh",
+                "kernvane_kernels/csrc/common/wave64_reduce.cuh",
+                "kernvane_kernels/csrc/linear_attn/kda_decode.cu",
+            ):
+                self.assertIn(expected, names)
+
+    def test_serve_warns_when_kernvane_kernels_missing_or_mismatched(self):
+        info = kernvane.plan()
+        buf = io.StringIO()
+        with (
+            patch.object(
+                kernvane.importlib_metadata,
+                "version",
+                side_effect=kernvane.PackageNotFoundError("kernvane-kernels"),
+            ),
+            redirect_stderr(buf),
+        ):
+            kernvane._warn_if_kernels_unavailable(info)
+        self.assertIn("kernvane-kernels is not installed", buf.getvalue())
+
+        buf = io.StringIO()
+        with (
+            patch.object(
+                kernvane.importlib_metadata, "version", return_value="0.1.0+stale"
+            ),
+            redirect_stderr(buf),
+        ):
+            kernvane._warn_if_kernels_unavailable(info)
+        self.assertIn("does not match checkout version", buf.getvalue())
+
+        buf = io.StringIO()
+        with (
+            patch.object(
+                kernvane.importlib_metadata,
+                "version",
+                return_value=info["kernels_version"],
+            ),
+            redirect_stderr(buf),
+        ):
+            kernvane._warn_if_kernels_unavailable(info)
+        self.assertEqual(buf.getvalue(), "")
 
 
 if __name__ == "__main__":

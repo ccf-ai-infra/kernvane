@@ -22,5 +22,22 @@ dev = [
 [project.scripts]
 kernvane-kernels = "kernvane_kernels.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["kernvane_kernels*"]
+[tool.setuptools]
+packages = [
+    "kernvane_kernels",
+    "kernvane_kernels.ops",
+    "kernvane_kernels.runtime",
+    "kernvane_kernels.csrc",
+    "kernvane_kernels.csrc.attention",
+    "kernvane_kernels.csrc.common",
+    "kernvane_kernels.csrc.linear_attn",
+]
+
+[tool.setuptools.package-dir]
+"kernvane_kernels" = "kernvane_kernels"
+"kernvane_kernels.csrc" = "csrc"
+
+[tool.setuptools.package-data]
+"kernvane_kernels.csrc.attention" = ["*.cu", "*.cuh"]
+"kernvane_kernels.csrc.common" = ["*.cu", "*.cuh"]
+"kernvane_kernels.csrc.linear_attn" = ["*.cu", "*.cuh"]

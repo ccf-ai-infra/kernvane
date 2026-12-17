@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 
 from kernvane_kernels.runtime.arch import get_arch_info
-from kernvane_kernels.runtime.jit import KernelLibrary
+from kernvane_kernels.runtime.jit import KernelLibrary, resolve_csrc_root
 from kernvane_kernels.runtime.policy import debug_reject, is_op_enabled
 
 OP_NAME = "kda_decode_fused"
@@ -22,9 +22,9 @@ MAX_T_SEQ = 8
 #   - Split-V 2-kernel wins at plain decode T_seq == 1 (1.07x)
 MIN_MK3IN1_CTAS = 80
 
-_PKG_ROOT = Path(__file__).resolve().parents[2]
-_CSRC = _PKG_ROOT / "csrc" / "linear_attn" / "kda_decode.cu"
-_COMMON_INC = _PKG_ROOT / "csrc" / "common"
+_CSRC_ROOT = resolve_csrc_root()
+_CSRC = _CSRC_ROOT / "linear_attn" / "kda_decode.cu"
+_COMMON_INC = _CSRC_ROOT / "common"
 _PREBUILT = Path(__file__).resolve().parent / "_kda_decode.so"
 
 

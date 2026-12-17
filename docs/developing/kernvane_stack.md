@@ -1,9 +1,11 @@
 # Build the bundled Kernvane stack
 
-Kernvane carries the complete engine source in `engine/` and the MetaX
-backend in the repository root. There is no Git submodule or separately
-installed upstream engine wheel. Both wheels are built from the same
-Kernvane commit. The provided service launcher uses the Python frontend;
+Kernvane carries the complete engine source in `engine/`, the MetaX
+backend in the repository root, and the standalone C550 kernel package in
+`packages/kernvane-kernels/`. There is no Git submodule or separately
+installed upstream engine wheel. All three wheels (`vllm`, `vllm-metax`, and
+`kernvane-kernels`) are built from the same Kernvane commit. The provided
+service launcher uses the Python frontend;
 it does not require the optional Rust frontend at runtime.
 
 [kernvane.lock.json](../../kernvane.lock.json) records the upstream source
@@ -34,9 +36,10 @@ python -m pip check
 The build command exports tracked source into a temporary directory, reuses
 the selected runtime, and does not resolve or download a release engine
 wheel. The wheel directory must be outside the checkout and empty. It
-contains both wheels and a manifest with their SHA-256 digests. Both
+contains all three wheels (`vllm`, `vllm-metax`, and `kernvane-kernels` with
+bundled `.cu`/`.cuh` sources) and a manifest with their SHA-256 digests. All
 package versions carry the Kernvane commit identifier. The application
-launches with both matching packages installed, rather than falling back
+launches with matching packages installed, rather than falling back
 to another engine installed in the environment.
 
 For native backend changes, add `--provider source` to both the build and
