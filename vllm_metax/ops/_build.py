@@ -302,20 +302,28 @@ def main() -> None:
         "--prefill", action="store_true", help="Build _c550_prefill_ops"
     )
     parser.add_argument(
+        "--kernels",
+        action="store_true",
+        help="Build installed kernvane-kernels libraries (kda_decode, wave64_radix_topk, int8_paged_mqa)",
+    )
+    parser.add_argument(
         "--all", action="store_true", help="Build all native C550 libraries"
     )
     parser.add_argument(
         "--install",
         action="store_true",
-        help="Install built .so and .sha256 sidecar into vllm_metax/ops/",
+        help="Install built .so and .sha256 sidecar into package ops directories",
     )
     args = parser.parse_args()
 
-    any_specific = args.decode or args.moe_kda or args.paged_mqa or args.prefill
+    any_specific = (
+        args.decode or args.moe_kda or args.paged_mqa or args.prefill or args.kernels
+    )
     build_decode = args.all or args.decode or (not any_specific)
     build_moe_kda = args.all or args.moe_kda
     build_paged_mqa = args.all or args.paged_mqa
     build_prefill = args.all or args.prefill
+    build_kernels = args.all or args.kernels
 
     if build_decode:
         ext = build_decode_ops_ext(install=args.install)
@@ -349,6 +357,21 @@ def main() -> None:
         dest = PREFILL_SO_PATH if args.install else None
         so_path = build_prefill_ops_so(dest)
         print(f"Built C550 prefill ops: {so_path}")
+    if build_kernels:
+        try:
+            from kernvane_kernels.cli import _ALL_OPS as KERNVANE_KERNEL_OPS
+        except ImportError:
+            if args.kernels:
+                raise
+            print(
+                "Skipped kernvane-kernels (package not installed); "
+                "install kernvane_kernels-*.whl to enable fused KDA/TopK ops."
+            )
+        else:
+            for mod in KERNVANE_KERNEL_OPS:
+                dest = mod.LIBRARY.prebuilt_path if args.install else None
+                so_path = mod.LIBRARY.build(dest)
+                print(f"Built kernvane-kernels {mod.OP_NAME}: {so_path}")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 
 from kernvane_kernels.runtime.arch import get_arch_info
-from kernvane_kernels.runtime.jit import KernelLibrary
+from kernvane_kernels.runtime.jit import KernelLibrary, resolve_csrc_root
 from kernvane_kernels.runtime.policy import debug_reject, is_op_enabled
 
 OP_NAME = "wave64_radix_topk"
@@ -18,9 +18,9 @@ NUM_BINS_11 = 2048
 META_STRIDE = 8
 TIE_CAP = 8192
 
-_PKG_ROOT = Path(__file__).resolve().parents[2]
-_CSRC = _PKG_ROOT / "csrc" / "attention" / "wave64_radix_topk.cu"
-_COMMON_INC = _PKG_ROOT / "csrc" / "common"
+_CSRC_ROOT = resolve_csrc_root()
+_CSRC = _CSRC_ROOT / "attention" / "wave64_radix_topk.cu"
+_COMMON_INC = _CSRC_ROOT / "common"
 _PREBUILT = Path(__file__).resolve().parent / "_wave64_radix_topk.so"
 
 # Per-device reusable scratchpool (CUDAGraph-safe: grows monotonically,

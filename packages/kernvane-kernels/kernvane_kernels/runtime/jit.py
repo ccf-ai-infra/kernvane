@@ -83,6 +83,15 @@ def compute_source_hash(entry: Path, include_dirs: tuple[Path, ...] = ()) -> str
     return h.hexdigest()[:16]
 
 
+def resolve_csrc_root() -> Path:
+    """Locate ``csrc/`` inside an installed wheel or a source checkout."""
+    pkg_dir = Path(__file__).resolve().parents[1]
+    for candidate in (pkg_dir / "csrc", pkg_dir.parent / "csrc"):
+        if candidate.is_dir():
+            return candidate
+    return pkg_dir / "csrc"
+
+
 def cache_dir() -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")))
     root = base / "kernvane-kernels"

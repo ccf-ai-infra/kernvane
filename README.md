@@ -14,9 +14,12 @@ not an official MetaX release and not a fork of the vLLM core repository.
 
 - `engine/` — vLLM `v0.33.0` source, pinned at `4ba787e`
 - `vllm_metax/` — the MetaX backend, based on `v0.33.0-dev` at `e99d9b5`
+- `packages/kernvane-kernels/` — standalone MetaX native GPU kernel library
+  (`kda_decode_fused`, `wave64_radix_topk`, `int8_paged_mqa`)
 - `tools/kernvane.py` — `env` / `deps` / `plan` / `build` / `serve` launcher
   that prepares an environment over the installed image runtime, exports the
-  tracked source and builds both wheels from one commit
+  tracked source and builds all three wheels (`vllm`, `vllm-metax`,
+  `kernvane-kernels`) from one commit
 - `tests/` — operator parity, dispatch-guard and contract tests
 - `docs/developing/` — build, C550 safety, roofline optimization and model guides
 
@@ -27,7 +30,8 @@ The engine keeps its own license and checks; the repository hooks exclude
 
 ## Quick start
 
-Both wheels are built from the same commit, against the validated runtime in
+All three wheels (`vllm`, `vllm-metax`, and `kernvane-kernels`) are built from
+the same commit, against the validated runtime in
 the lock (Python 3.11 or 3.12, MetaX Torch `2.13.0+metax3.10.1.3`, the MetaX
 SDK, `cmake_maca` on `PATH`, and `requirements/build.txt`). The default build
 uses the precompiled provider; add `--provider source` to both commands to

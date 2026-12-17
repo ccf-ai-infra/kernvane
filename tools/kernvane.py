@@ -5,6 +5,7 @@
 
 import argparse
 import hashlib
+import importlib.metadata as importlib_metadata
 import json
 import math
 import os
@@ -17,12 +18,14 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / "kernvane.lock.json"
 REQUIREMENTS = ROOT / "requirements"
+KERNELS_PACKAGE = ROOT / "packages" / "kernvane-kernels"
 PRIVATE_REQUIREMENTS = "maca_private.txt"
 CONSTRAINTS = "kernvane-constraints.txt"
 PROVIDERS = {"precompiled": "1", "source": "0"}
@@ -48,6 +51,27 @@ def select_runtime(lock, runtime_id=None):
     raise ValueError(f"Unknown runtime {runtime_id!r}. Known runtimes: {known}")
 
 
+def kernels_base_version(pyproject: Path = KERNELS_PACKAGE / "pyproject.toml") -> str:
+    """Read the base version from packages/kernvane-kernels/pyproject.toml."""
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    return str(data["project"]["version"])
+
+
+def stamp_kernels_version(pkg_root: Path, kernels_version: str) -> None:
+    """Stamp the checkout commit version into an exported kernvane-kernels copy."""
+    pyproject = pkg_root / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    updated, count = re.subn(
+        r'(?m)^(version\s*=\s*)"[^"]+"',
+        rf'\1"{kernels_version}"',
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise ValueError(f"Could not stamp version in {pyproject}.")
+    pyproject.write_text(updated, encoding="utf-8")
+
+
 def plan(provider=None, runtime_id=None):
     lock = json.loads(LOCK.read_text(encoding="utf-8"))
     provider = provider or lock["build"]["default_provider"]
@@ -61,6 +85,7 @@ def plan(provider=None, runtime_id=None):
         "engine_pristine": engine_tree == lock["engine"]["tree"],
         "engine_version": f"{release}+empty.{suffix}",
         "backend_version_base": f"{release}+{suffix}.{provider}",
+        "kernels_version": f"{kernels_base_version()}+{suffix}",
         "provider": provider,
         "runtime": select_runtime(lock, runtime_id),
         "lock": lock,
@@ -263,11 +288,19 @@ def build(output, jobs=None, provider=None, runtime_id=None):
             },
             check=True,
         )
+        kernels_src = source / "packages" / "kernvane-kernels"
+        stamp_kernels_version(kernels_src, info["kernels_version"])
+        subprocess.run(
+            wheel_command(kernels_src, staged),
+            env=env,
+            check=True,
+        )
         wheels = sorted(staged.glob("*.whl"))
-        for prefix in ("vllm-", "vllm_metax-"):
+        expected_prefixes = ("vllm-", "vllm_metax-", "kernvane_kernels-")
+        for prefix in expected_prefixes:
             if sum(p.name.startswith(prefix) for p in wheels) != 1:
                 raise ValueError(f"Expected exactly one wheel starting with {prefix}")
-        if len(wheels) != 2:
+        if len(wheels) != len(expected_prefixes):
             raise ValueError("Unexpected extra wheels.")
         for wheel in wheels:
             with wheel.open("rb") as stream:
@@ -758,14 +791,43 @@ def _wait_tcp_port(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> 
     raise RuntimeError(f"Timed out waiting for mooncake_master on 127.0.0.1:{port}")
 
 
+def _warn_if_kernels_unavailable(info: dict[str, object]) -> None:
+    """Warn on stderr if kernvane-kernels is missing or mismatched."""
+    if os.environ.get("KERNVANE_KERNELS_ENABLE", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return
+    try:
+        installed = importlib_metadata.version("kernvane-kernels")
+    except PackageNotFoundError:
+        print(
+            "kernvane: warning: kernvane-kernels is not installed; "
+            "C550 fused KDA/TopK kernels are disabled. "
+            "Install kernvane_kernels-*.whl from the built wheel directory.",
+            file=sys.stderr,
+        )
+        return
+    expected = info.get("kernels_version")
+    if expected and installed != expected:
+        print(
+            f"kernvane: warning: kernvane-kernels=={installed} does not match "
+            f"checkout version {expected}.",
+            file=sys.stderr,
+        )
+
+
 def serve(args):
     info = plan(args.provider)
     dry_run = getattr(args, "dry_run", False)
-    if not dry_run and (
-        version("vllm") != info["engine_version"]
-        or not version("vllm-metax").startswith(info["backend_version_base"] + ".")
-    ):
-        raise ValueError("Install both Kernvane wheels built from this checkout.")
+    if not dry_run:
+        if version("vllm") != info["engine_version"] or not version(
+            "vllm-metax"
+        ).startswith(info["backend_version_base"] + "."):
+            raise ValueError("Install both Kernvane wheels built from this checkout.")
+        _warn_if_kernels_unavailable(info)
     raw_extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
     base_env = os.environ | {"USE_PRECOMPILED_KERNEL": PROVIDERS[info["provider"]]}
     if not base_env.get("MACA_CLANG_PATH"):
@@ -926,7 +988,8 @@ def main():
     )
     plan_parser.add_argument("--runtime", help="Runtime to select from the lock.")
     build_parser = sub.add_parser(
-        "build", help="Build both wheels from tracked sources."
+        "build",
+        help="Build vllm, vllm-metax, and kernvane-kernels wheels from tracked sources.",
     )
     build_parser.add_argument("--output", type=Path, required=True)
     build_parser.add_argument(
