@@ -354,14 +354,26 @@ class DeepseekV41ForCausalLM(
         return self.language_model.get_mtp_target_hidden_states()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # Map HF names into this wrapper's namespace up front and sort, so
-        # the "language_model." group reaches the child loader as one
-        # contiguous block (AutoWeightsLoader delegates per contiguous group,
-        # and the child's load_weights finalizes fused expert weights, which
-        # must not run on a partially loaded model).
-        mapped = sorted(self.hf_to_vllm_mapper.apply(weights), key=lambda x: x[0])
+        # Stream "language_model." weights lazily into AutoWeightsLoader as one
+        # contiguous block while buffering only the small non-LM (vision /
+        # aligner / image-token) tensors. Materializing the full checkpoint via
+        # sorted() holds all ~469 GiB (incl. 209 GiB Engram tables) alive across
+        # every TP worker simultaneously, exhausting mmap / UntypedStorage limits.
+        deferred_non_lm: list[tuple[str, torch.Tensor]] = []
+
+        def _stream_lm_then_other() -> Iterable[tuple[str, torch.Tensor]]:
+            for name, weight in self.hf_to_vllm_mapper.apply(weights):
+                if name.startswith("language_model."):
+                    yield name, weight
+                else:
+                    deferred_non_lm.append((name, weight))
+            if deferred_non_lm:
+                deferred_non_lm.sort(key=lambda x: x[0])
+                yield from deferred_non_lm
+                deferred_non_lm.clear()
+
         loader = AutoWeightsLoader(self)
-        loaded_params = loader.load_weights(mapped)
+        loaded_params = loader.load_weights(_stream_lm_then_other())
         # The child's load_weights already ran its post-load finalization.
         self._weights_finalized = True
         return loaded_params

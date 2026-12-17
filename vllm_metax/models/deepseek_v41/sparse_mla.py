@@ -22,7 +22,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
-from vllm.v1.attention.backends.mla.sparse_swa import (
+from vllm_metax.v1.attention.backends.mla.sparse_swa import (
     _LAYER_TYPE_C1A,
     _LAYER_TYPE_C2A,
     _LAYER_TYPE_SWAONLY,
@@ -116,6 +116,10 @@ class DeepseekV4SparseMLABackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+        if current_platform.is_maca():
+            # NOTE(metax): Match MacaDeepseekV41IndexerBackend's 64-token page
+            # size; MACA's device capability does not match NVIDIA SM90/SM100.
+            return [64]
         return [64 if current_platform.is_device_capability_family(90) else 128]
 
     @staticmethod

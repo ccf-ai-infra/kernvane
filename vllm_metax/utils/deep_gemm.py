@@ -672,17 +672,21 @@ def int8_paged_mqa_logits(
     if _int8_paged_mqa_logits_impl is None:
         return _missing()
     context_lens = _paged_mqa_context_lens(context_lens)
-    # if not kv_cache.is_contiguous():
-    #     return _int8_paged_mqa_logits_strided(
-    #         q,
-    #         kv_cache,
-    #         weights,
-    #         context_lens,
-    #         block_tables,
-    #         schedule_metadata,
-    #         max_model_len,
-    #         clean_logits,
-    #     )
+    if kv_cache.ndim == 4 and kv_cache.shape[1] != 64:
+        # NOTE(metax): DeepGEMM's maca_c int8_paged_mqa_logits hardcodes
+        # 64-state pages and produces NaN on smaller pages (e.g. 32-state
+        # pages for DeepSeek-V4.1 compress_ratio=2 layers with block_size=64).
+        # Fall back to the block-size-parametric Triton kernel.
+        return _int8_paged_mqa_logits_strided(
+            q,
+            kv_cache,
+            weights,
+            context_lens,
+            block_tables,
+            schedule_metadata,
+            max_model_len,
+            clean_logits,
+        )
     return _int8_paged_mqa_logits_impl(
         q,
         kv_cache,
