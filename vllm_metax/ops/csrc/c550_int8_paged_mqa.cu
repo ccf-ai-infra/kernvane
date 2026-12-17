@@ -284,9 +284,8 @@ __launch_bounds__(WAVES_PER_CTA * 64) void fast_int8_paged_mqa_logits_v4_kernel(
     const int page_idx = cur_cg * WAVES_PER_CTA + wave_id;
     if (page_idx < cur_nb) {
       const int32_t phys_blk =
-          (page_idx < bt_cols)
-              ? block_table[cur_btrow * bt_stride_0 + page_idx]
-              : -1;
+          (page_idx < bt_cols) ? block_table[cur_btrow * bt_stride_0 + page_idx]
+                               : -1;
       const bool valid_blk = (phys_blk >= 0 && phys_blk < num_kv_blocks);
       const int tok_base = page_idx * BLOCK_KV;
 
@@ -511,32 +510,32 @@ int launch_fast_int8_paged_mqa_logits_v4_bs(
     const int num_ctas = num_sms * 2;
     if (block_kv == 64) {
       fast_int8_paged_mqa_logits_v4_kernel<32, 4, 64>
-          <<<num_ctas, 256, 0, stream>>>(
-              q, kv, w, cl, bt, ri, lo, B, next_n, num_kv_blocks, bt_cols,
-              bt_stride_0, weights_stride_0, kv_stride_0_bytes, max_context_len,
-              ctx_2d, clean_logits);
+          <<<num_ctas, 256, 0, stream>>>(q, kv, w, cl, bt, ri, lo, B, next_n,
+                                         num_kv_blocks, bt_cols, bt_stride_0,
+                                         weights_stride_0, kv_stride_0_bytes,
+                                         max_context_len, ctx_2d, clean_logits);
     } else {
       fast_int8_paged_mqa_logits_v4_kernel<32, 4, 32>
-          <<<num_ctas, 256, 0, stream>>>(
-              q, kv, w, cl, bt, ri, lo, B, next_n, num_kv_blocks, bt_cols,
-              bt_stride_0, weights_stride_0, kv_stride_0_bytes, max_context_len,
-              ctx_2d, clean_logits);
+          <<<num_ctas, 256, 0, stream>>>(q, kv, w, cl, bt, ri, lo, B, next_n,
+                                         num_kv_blocks, bt_cols, bt_stride_0,
+                                         weights_stride_0, kv_stride_0_bytes,
+                                         max_context_len, ctx_2d, clean_logits);
     }
   } else if (num_heads == 64) {
     // 8 waves/CTA x 1 CTA/AP = 8 waves/AP (62.7 KB LDS <= 64 KB)
     const int num_ctas = num_sms;
     if (block_kv == 64) {
       fast_int8_paged_mqa_logits_v4_kernel<64, 8, 64>
-          <<<num_ctas, 512, 0, stream>>>(
-              q, kv, w, cl, bt, ri, lo, B, next_n, num_kv_blocks, bt_cols,
-              bt_stride_0, weights_stride_0, kv_stride_0_bytes, max_context_len,
-              ctx_2d, clean_logits);
+          <<<num_ctas, 512, 0, stream>>>(q, kv, w, cl, bt, ri, lo, B, next_n,
+                                         num_kv_blocks, bt_cols, bt_stride_0,
+                                         weights_stride_0, kv_stride_0_bytes,
+                                         max_context_len, ctx_2d, clean_logits);
     } else {
       fast_int8_paged_mqa_logits_v4_kernel<64, 8, 32>
-          <<<num_ctas, 512, 0, stream>>>(
-              q, kv, w, cl, bt, ri, lo, B, next_n, num_kv_blocks, bt_cols,
-              bt_stride_0, weights_stride_0, kv_stride_0_bytes, max_context_len,
-              ctx_2d, clean_logits);
+          <<<num_ctas, 512, 0, stream>>>(q, kv, w, cl, bt, ri, lo, B, next_n,
+                                         num_kv_blocks, bt_cols, bt_stride_0,
+                                         weights_stride_0, kv_stride_0_bytes,
+                                         max_context_len, ctx_2d, clean_logits);
     }
   } else {
     return -2;

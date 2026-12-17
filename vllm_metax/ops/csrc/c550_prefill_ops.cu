@@ -125,7 +125,8 @@ __global__ void mhc_prefill_fused_h128_sk_kernel(
   float32x4 acc = {0.f, 0.f, 0.f, 0.f};
   float sq = 0.f;
 
-  // fn_packed layout: [TOTAL_ITERS, 2_kh, 2_nh, 16_kt, 64_lane] of uint2 (4 bf16)
+  // fn_packed layout: [TOTAL_ITERS, 2_kh, 2_nh, 16_kt, 64_lane] of uint2 (4
+  // bf16)
   const uint2* fn_warp = fn_packed + ((k_half * 2 + n_half) * 16) * 64 + lane;
   constexpr int FN_ITER_STRIDE = 2 * 2 * 16 * 64;
 
