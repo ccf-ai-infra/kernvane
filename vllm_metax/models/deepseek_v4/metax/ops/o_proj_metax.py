@@ -34,6 +34,16 @@ def deep_gemm_bf16_o_proj(
         nope_dim=nope_dim,
         rope_dim=rope_dim,
     )
+    if n_groups == 1:
+        # Bit-exact equivalent to einsum("bhr,hdr->bhd", ...) for a single local
+        # group (e.g. o_groups=8 at TP=8), avoiding batched-GEMM / HtoA overhead.
+        wo_a_weight = wo_a.weight
+        assert isinstance(wo_a_weight, torch.Tensor)
+        z_flat = torch.nn.functional.linear(
+            o_bf16.reshape(o.shape[0], -1),
+            wo_a_weight,
+        )
+        return wo_b(z_flat)
     wo_a_bf16 = wo_a.weight.view(n_groups, o_lora_rank, -1)
     z = torch.empty(
         (o.shape[0], n_groups, o_lora_rank),

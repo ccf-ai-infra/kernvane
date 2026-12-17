@@ -218,6 +218,19 @@ def quantize_and_insert_k_cache_int8(
         f"strides {tuple(k_cache.stride())}"
     )
     k_cache_3d = k_cache.view(k_cache.shape[0], block_size, INT8_TOKEN_BYTES)
+    if head_dim == INT8_HEAD_DIM and rope_dim == INT8_ROPE_DIM:
+        from vllm_metax.ops.c550_prefill_ops import try_kv_rope_quant_insert_int8_c550
+
+        if try_kv_rope_quant_insert_int8_c550(
+            kv,
+            k_cache_3d,
+            slot_mapping,
+            positions,
+            cos_sin_cache,
+            block_size,
+            compress_ratio,
+        ):
+            return
     _int8_kv_rope_quant_store_kernel[(num_tokens,)](
         kv,
         kv.stride(0),

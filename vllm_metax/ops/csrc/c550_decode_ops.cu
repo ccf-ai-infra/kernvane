@@ -125,7 +125,7 @@ __global__ void silu_mul_int8_quant_d256_kernel(
   }
 }
 
-template <bool HAS_CLAMP, int VEC_ITERS>
+template <bool HAS_CLAMP, int VEC_ITERS, bool HAS_TAIL = false>
 __global__ void silu_mul_int8_quant_w64_vec8_kernel(
     const __maca_bfloat16* __restrict__ gate_up, int8_t* __restrict__ q_out,
     float* __restrict__ scale_out, int M, int D, float limit) {
@@ -146,21 +146,23 @@ __global__ void silu_mul_int8_quant_w64_vec8_kernel(
 #pragma unroll
   for (int it = 0; it < VEC_ITERS; ++it) {
     int idx = it * 64 + lane;
-    uint4 gv = gate_ptr[idx];
-    uint4 uv = up_ptr[idx];
-    const __maca_bfloat16* gb = reinterpret_cast<const __maca_bfloat16*>(&gv);
-    const __maca_bfloat16* ub = reinterpret_cast<const __maca_bfloat16*>(&uv);
+    if (!HAS_TAIL || it < VEC_ITERS - 1 || idx < D8) {
+      uint4 gv = gate_ptr[idx];
+      uint4 uv = up_ptr[idx];
+      const __maca_bfloat16* gb = reinterpret_cast<const __maca_bfloat16*>(&gv);
+      const __maca_bfloat16* ub = reinterpret_cast<const __maca_bfloat16*>(&uv);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      float g = __bfloat162float(gb[j]);
-      float u = __bfloat162float(ub[j]);
-      if constexpr (HAS_CLAMP) {
-        g = fminf(g, limit);
-        u = fmaxf(fminf(u, limit), -limit);
+      for (int j = 0; j < 8; ++j) {
+        float g = __bfloat162float(gb[j]);
+        float u = __bfloat162float(ub[j]);
+        if constexpr (HAS_CLAMP) {
+          g = fminf(g, limit);
+          u = fmaxf(fminf(u, limit), -limit);
+        }
+        float val = (g / (1.0f + __expf(-g))) * u;
+        y[it][j] = val;
+        amax = fmaxf(amax, fabsf(val));
       }
-      float val = (g / (1.0f + __expf(-g))) * u;
-      y[it][j] = val;
-      amax = fmaxf(amax, fabsf(val));
     }
   }
 
@@ -171,14 +173,16 @@ __global__ void silu_mul_int8_quant_w64_vec8_kernel(
 #pragma unroll
   for (int it = 0; it < VEC_ITERS; ++it) {
     int idx = it * 64 + lane;
-    uint2 packed;
-    packed.x = pack4_i8(
-        quant_i8_rne(y[it][0], inv_scale), quant_i8_rne(y[it][1], inv_scale),
-        quant_i8_rne(y[it][2], inv_scale), quant_i8_rne(y[it][3], inv_scale));
-    packed.y = pack4_i8(
-        quant_i8_rne(y[it][4], inv_scale), quant_i8_rne(y[it][5], inv_scale),
-        quant_i8_rne(y[it][6], inv_scale), quant_i8_rne(y[it][7], inv_scale));
-    q_ptr[idx] = packed;
+    if (!HAS_TAIL || it < VEC_ITERS - 1 || idx < D8) {
+      uint2 packed;
+      packed.x = pack4_i8(
+          quant_i8_rne(y[it][0], inv_scale), quant_i8_rne(y[it][1], inv_scale),
+          quant_i8_rne(y[it][2], inv_scale), quant_i8_rne(y[it][3], inv_scale));
+      packed.y = pack4_i8(
+          quant_i8_rne(y[it][4], inv_scale), quant_i8_rne(y[it][5], inv_scale),
+          quant_i8_rne(y[it][6], inv_scale), quant_i8_rne(y[it][7], inv_scale));
+      q_ptr[idx] = packed;
+    }
   }
   if (lane == 0) {
     scale_out[m] = scale;
@@ -993,24 +997,53 @@ std::tuple<torch::Tensor, torch::Tensor> fused_silu_mul_clamp_int8_quant(
       if (D == 256) {
         silu_mul_int8_quant_d256_kernel<CL>
             <<<(M + 7) / 8, 256, 0, stream>>>(gup, qp, sp, M, lim);
-      } else if (D == 512) {
-        silu_mul_int8_quant_w64_vec8_kernel<CL, 1>
-            <<<(M + 3) / 4, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
-      } else if (D == 1024) {
-        silu_mul_int8_quant_w64_vec8_kernel<CL, 2>
-            <<<(M + 3) / 4, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
-      } else if (D == 1536) {
-        silu_mul_int8_quant_w64_vec8_kernel<CL, 3>
-            <<<(M + 3) / 4, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
-      } else if (D == 2048) {
-        silu_mul_int8_quant_w64_vec8_kernel<CL, 4>
-            <<<(M + 3) / 4, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
-      } else if (D == 3072) {
-        silu_mul_int8_quant_w64_vec8_kernel<CL, 6>
-            <<<(M + 3) / 4, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
-      } else if (D == 4096) {
-        silu_mul_int8_quant_w64_vec8_kernel<CL, 8>
-            <<<(M + 3) / 4, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
+      } else if (D > 0 && D <= 4096) {
+        const int D8 = D >> 3;
+        const int vec_iters = (D8 + 63) >> 6;
+        const bool has_tail = (D8 & 63) != 0;
+        const int grid = (M + 3) / 4;
+        auto launch_w64 = [&](auto tail_tag) {
+          constexpr bool TL = decltype(tail_tag)::value;
+          switch (vec_iters) {
+            case 1:
+              silu_mul_int8_quant_w64_vec8_kernel<CL, 1, TL>
+                  <<<grid, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
+              break;
+            case 2:
+              silu_mul_int8_quant_w64_vec8_kernel<CL, 2, TL>
+                  <<<grid, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
+              break;
+            case 3:
+              silu_mul_int8_quant_w64_vec8_kernel<CL, 3, TL>
+                  <<<grid, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
+              break;
+            case 4:
+              silu_mul_int8_quant_w64_vec8_kernel<CL, 4, TL>
+                  <<<grid, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
+              break;
+            case 5:
+              silu_mul_int8_quant_w64_vec8_kernel<CL, 5, TL>
+                  <<<grid, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
+              break;
+            case 6:
+              silu_mul_int8_quant_w64_vec8_kernel<CL, 6, TL>
+                  <<<grid, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
+              break;
+            case 7:
+              silu_mul_int8_quant_w64_vec8_kernel<CL, 7, TL>
+                  <<<grid, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
+              break;
+            default:
+              silu_mul_int8_quant_w64_vec8_kernel<CL, 8, TL>
+                  <<<grid, 256, 0, stream>>>(gup, qp, sp, M, D, lim);
+              break;
+          }
+        };
+        if (has_tail) {
+          launch_w64(std::true_type{});
+        } else {
+          launch_w64(std::false_type{});
+        }
       } else {
         silu_mul_int8_quant_general_vec8_kernel<CL>
             <<<M, 256, 0, stream>>>(gup, qp, sp, D, lim);
@@ -2283,7 +2316,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fast_mhc_post_mma_sk64(
 // ---------------------------------------------------------------------------
 namespace {
 
-template <int NUM_EXPERTS, int TOPK, typename IdType>
+template <int NUM_EXPERTS, int TOPK, int SK, typename IdType>
 __global__ void __launch_bounds__(64) fast_dsv4_topk_softplus_sqrt_kernel(
     const float* __restrict__ gating_output,
     const float* __restrict__ correction_bias,
@@ -2314,6 +2347,7 @@ __global__ void __launch_bounds__(64) fast_dsv4_topk_softplus_sqrt_kernel(
     use_vl = (tok >= image_sentinel_lo && tok < image_sentinel_lo + 5);
   }
   const float* bptr = use_vl ? bias_vl : correction_bias;
+  const int64_t sk_stride = static_cast<int64_t>(num_tokens) * NUM_EXPERTS;
   const float* gptr = gating_output + static_cast<int64_t>(row) * NUM_EXPERTS;
 
   float w_reg[PER_LANE];
@@ -2321,8 +2355,16 @@ __global__ void __launch_bounds__(64) fast_dsv4_topk_softplus_sqrt_kernel(
 #pragma unroll
   for (int j = 0; j < PER_LANE; ++j) {
     const int e = j * 64 + lane;
-    const float lg = gptr[e];
-    const float sp = (lg > 20.0f) ? lg : log1pf(expf(lg));
+    float lg = gptr[e];
+    if constexpr (SK > 1) {
+#pragma unroll
+      for (int s = 1; s < SK; ++s) {
+        lg += gptr[s * sk_stride + e];
+      }
+    }
+    const float sp = (lg > 20.0f)
+                         ? lg
+                         : ((lg < -20.0f) ? __expf(lg) : __logf(1.0f + __expf(lg)));
     const float w = sqrtf(sp);
     float c = w + bptr[e];
     if (isnan(c)) c = -1e30f;
@@ -2338,7 +2380,6 @@ __global__ void __launch_bounds__(64) fast_dsv4_topk_softplus_sqrt_kernel(
   for (int slot = 0; slot < TOPK; ++slot) {
     float best_v = -INFINITY;
     int best_e = NUM_EXPERTS;
-    float best_w = 0.0f;
 #pragma unroll
     for (int j = 0; j < PER_LANE; ++j) {
       const int e = j * 64 + lane;
@@ -2346,29 +2387,29 @@ __global__ void __launch_bounds__(64) fast_dsv4_topk_softplus_sqrt_kernel(
       if (v > best_v || (v == best_v && e < best_e)) {
         best_v = v;
         best_e = e;
-        best_w = w_reg[j];
       }
     }
 #pragma unroll
     for (int offset = 32; offset > 0; offset >>= 1) {
       const float ov = __shfl_xor_sync(~0ULL, best_v, offset);
       const int oe = __shfl_xor_sync(~0ULL, best_e, offset);
-      const float ow = __shfl_xor_sync(~0ULL, best_w, offset);
       if (ov > best_v || (ov == best_v && oe < best_e)) {
         best_v = ov;
         best_e = oe;
-        best_w = ow;
       }
     }
-    sel_id[slot] = best_e;
-    sel_w[slot] = best_w;
-    w_sum += best_w;
+    float local_w = 0.0f;
 #pragma unroll
     for (int j = 0; j < PER_LANE; ++j) {
       if (j * 64 + lane == best_e) {
+        local_w = w_reg[j];
         cur_reg[j] = -INFINITY;
       }
     }
+    const float best_w = __shfl_sync(~0ULL, local_w, best_e & 63);
+    sel_id[slot] = best_e;
+    sel_w[slot] = best_w;
+    w_sum += best_w;
   }
 
   if (lane == 0) {
@@ -2383,31 +2424,18 @@ __global__ void __launch_bounds__(64) fast_dsv4_topk_softplus_sqrt_kernel(
   }
 }
 
-}  // namespace
-
-std::tuple<torch::Tensor, torch::Tensor> fast_dsv4_topk_softplus_sqrt(
-    torch::Tensor gating_output, torch::Tensor correction_bias, int topk,
-    float routed_scaling_factor, bool indices_int64,
-    c10::optional<torch::Tensor> is_padding,
+template <int SK>
+std::tuple<torch::Tensor, torch::Tensor> launch_dsv4_topk_softplus_sqrt_impl(
+    const float* logits_ptr, int num_tokens, int num_experts, int topk,
+    torch::Tensor correction_bias, float routed_scaling_factor,
+    bool indices_int64, c10::optional<torch::Tensor> is_padding,
     c10::optional<torch::Tensor> input_ids,
     c10::optional<torch::Tensor> bias_vl, int64_t image_sentinel_lo) {
-  TORCH_CHECK(gating_output.is_cuda() && correction_bias.is_cuda(),
-              "inputs must be CUDA");
-  TORCH_CHECK(gating_output.dim() == 2 && gating_output.is_contiguous(),
-              "gating_output must be contiguous 2D");
-  TORCH_CHECK(gating_output.dtype() == torch::kFloat32 &&
-                  correction_bias.dtype() == torch::kFloat32,
-              "fp32 required");
-  const int num_tokens = gating_output.size(0);
-  const int num_experts = gating_output.size(1);
-  TORCH_CHECK(
-      correction_bias.size(0) == num_experts && correction_bias.is_contiguous(),
-      "correction_bias shape mismatch");
-
   auto id_dtype = indices_int64 ? torch::kInt64 : torch::kInt32;
-  auto topk_weights = torch::empty({num_tokens, topk}, gating_output.options());
-  auto topk_ids =
-      torch::empty({num_tokens, topk}, gating_output.options().dtype(id_dtype));
+  auto topk_weights =
+      torch::empty({num_tokens, topk}, correction_bias.options());
+  auto topk_ids = torch::empty({num_tokens, topk},
+                               correction_bias.options().dtype(id_dtype));
   if (num_tokens == 0) {
     return {topk_weights, topk_ids};
   }
@@ -2434,19 +2462,17 @@ std::tuple<torch::Tensor, torch::Tensor> fast_dsv4_topk_softplus_sqrt(
     constexpr int E = decltype(e_tag)::value;
     constexpr int K = decltype(k_tag)::value;
     if (indices_int64) {
-      fast_dsv4_topk_softplus_sqrt_kernel<E, K, int64_t>
+      fast_dsv4_topk_softplus_sqrt_kernel<E, K, SK, int64_t>
           <<<num_tokens, 64, 0, stream>>>(
-              gating_output.data_ptr<float>(),
-              correction_bias.data_ptr<float>(), pad_ptr, ids64_ptr, ids32_ptr,
-              bvl_ptr, topk_weights.data_ptr<float>(),
+              logits_ptr, correction_bias.data_ptr<float>(), pad_ptr, ids64_ptr,
+              ids32_ptr, bvl_ptr, topk_weights.data_ptr<float>(),
               topk_ids.data_ptr<int64_t>(), num_tokens, routed_scaling_factor,
               image_sentinel_lo);
     } else {
-      fast_dsv4_topk_softplus_sqrt_kernel<E, K, int32_t>
+      fast_dsv4_topk_softplus_sqrt_kernel<E, K, SK, int32_t>
           <<<num_tokens, 64, 0, stream>>>(
-              gating_output.data_ptr<float>(),
-              correction_bias.data_ptr<float>(), pad_ptr, ids64_ptr, ids32_ptr,
-              bvl_ptr, topk_weights.data_ptr<float>(),
+              logits_ptr, correction_bias.data_ptr<float>(), pad_ptr, ids64_ptr,
+              ids32_ptr, bvl_ptr, topk_weights.data_ptr<float>(),
               topk_ids.data_ptr<int32_t>(), num_tokens, routed_scaling_factor,
               image_sentinel_lo);
     }
@@ -2465,6 +2491,103 @@ std::tuple<torch::Tensor, torch::Tensor> fast_dsv4_topk_softplus_sqrt(
     TORCH_CHECK(false, "unsupported (num_experts, topk)");
   }
   return {topk_weights, topk_ids};
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor> fast_dsv4_topk_softplus_sqrt(
+    torch::Tensor gating_output, torch::Tensor correction_bias, int topk,
+    float routed_scaling_factor, bool indices_int64,
+    c10::optional<torch::Tensor> is_padding,
+    c10::optional<torch::Tensor> input_ids,
+    c10::optional<torch::Tensor> bias_vl, int64_t image_sentinel_lo) {
+  TORCH_CHECK(gating_output.is_cuda() && correction_bias.is_cuda(),
+              "inputs must be CUDA");
+  TORCH_CHECK(gating_output.dim() == 2 && gating_output.is_contiguous(),
+              "gating_output must be contiguous 2D");
+  TORCH_CHECK(gating_output.dtype() == torch::kFloat32 &&
+                  correction_bias.dtype() == torch::kFloat32,
+              "fp32 required");
+  const int num_tokens = gating_output.size(0);
+  const int num_experts = gating_output.size(1);
+  TORCH_CHECK(
+      correction_bias.size(0) == num_experts && correction_bias.is_contiguous(),
+      "correction_bias shape mismatch");
+  return launch_dsv4_topk_softplus_sqrt_impl<1>(
+      gating_output.data_ptr<float>(), num_tokens, num_experts, topk,
+      correction_bias, routed_scaling_factor, indices_int64, is_padding,
+      input_ids, bias_vl, image_sentinel_lo);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fused_dsv4_gate_topk_softplus_sqrt(
+    torch::Tensor x, torch::Tensor weight, torch::Tensor correction_bias,
+    int topk, float routed_scaling_factor, bool indices_int64,
+    c10::optional<torch::Tensor> is_padding,
+    c10::optional<torch::Tensor> input_ids,
+    c10::optional<torch::Tensor> bias_vl, int64_t image_sentinel_lo) {
+  TORCH_CHECK(x.is_cuda() && weight.is_cuda() && correction_bias.is_cuda(),
+              "inputs must be CUDA");
+  TORCH_CHECK(x.dim() == 2 && x.is_contiguous() && weight.dim() == 2 &&
+                  weight.is_contiguous(),
+              "x and weight must be contiguous 2D");
+  TORCH_CHECK(x.dtype() == torch::kBFloat16 &&
+                  weight.dtype() == torch::kBFloat16 &&
+                  correction_bias.dtype() == torch::kFloat32,
+              "bf16 x/weight and fp32 bias required");
+  const int M = x.size(0);
+  const int K = x.size(1);
+  const int N = weight.size(0);
+  TORCH_CHECK(weight.size(1) == K && correction_bias.size(0) == N &&
+                  correction_bias.is_contiguous(),
+              "shape mismatch");
+
+  if (M >= 4 && (K % 256 == 0) && (K >= 2048)) {
+    auto stream = c10::cuda::getCurrentCUDAStream().stream();
+    const auto* xu = reinterpret_cast<const uint16_t*>(x.data_ptr());
+    const auto* wu = reinterpret_cast<const uint16_t*>(weight.data_ptr());
+    const int n_tiles = (N + 15) / 16;
+    if (N >= 256) {
+      constexpr int SK = 4;
+      auto partial =
+          torch::empty({SK, M, N}, x.options().dtype(torch::kFloat32));
+      auto* pp = partial.data_ptr<float>();
+      if (M <= 16) {
+        fused_gate_linear_fp32_mma_v3_kernel<16, SK>
+            <<<dim3(n_tiles, 1, SK), 256, 0, stream>>>(xu, wu, pp, M, N, K);
+      } else {
+        int m_tiles = (M + 31) / 32;
+        fused_gate_linear_fp32_mma_v3_kernel<32, SK>
+            <<<dim3(n_tiles, m_tiles, SK), 256, 0, stream>>>(xu, wu, pp, M, N,
+                                                             K);
+      }
+      return launch_dsv4_topk_softplus_sqrt_impl<SK>(
+          pp, M, N, topk, correction_bias, routed_scaling_factor, indices_int64,
+          is_padding, input_ids, bias_vl, image_sentinel_lo);
+    } else {
+      constexpr int SK = 8;
+      auto partial =
+          torch::empty({SK, M, N}, x.options().dtype(torch::kFloat32));
+      auto* pp = partial.data_ptr<float>();
+      if (M <= 16) {
+        fused_gate_linear_fp32_mma_v3_kernel<16, SK>
+            <<<dim3(n_tiles, 1, SK), 256, 0, stream>>>(xu, wu, pp, M, N, K);
+      } else {
+        int m_tiles = (M + 31) / 32;
+        fused_gate_linear_fp32_mma_v3_kernel<32, SK>
+            <<<dim3(n_tiles, m_tiles, SK), 256, 0, stream>>>(xu, wu, pp, M, N,
+                                                             K);
+      }
+      return launch_dsv4_topk_softplus_sqrt_impl<SK>(
+          pp, M, N, topk, correction_bias, routed_scaling_factor, indices_int64,
+          is_padding, input_ids, bias_vl, image_sentinel_lo);
+    }
+  }
+
+  auto logits = fused_gate_linear_fp32(x, weight, 256);
+  return launch_dsv4_topk_softplus_sqrt_impl<1>(
+      logits.data_ptr<float>(), M, N, topk, correction_bias,
+      routed_scaling_factor, indices_int64, is_padding, input_ids, bias_vl,
+      image_sentinel_lo);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -2524,4 +2647,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("routed_scaling_factor"), py::arg("indices_int64"),
         py::arg("is_padding") = py::none(), py::arg("input_ids") = py::none(),
         py::arg("bias_vl") = py::none(), py::arg("image_sentinel_lo") = 0);
+  m.def("fused_dsv4_gate_topk_softplus_sqrt",
+        &fused_dsv4_gate_topk_softplus_sqrt,
+        "Fused Wave64 GateLinear MMA + Split-K Reduce + sqrtsoftplus Top-K",
+        py::arg("x"), py::arg("weight"), py::arg("correction_bias"),
+        py::arg("topk"), py::arg("routed_scaling_factor"),
+        py::arg("indices_int64"), py::arg("is_padding") = py::none(),
+        py::arg("input_ids") = py::none(), py::arg("bias_vl") = py::none(),
+        py::arg("image_sentinel_lo") = 0);
 }

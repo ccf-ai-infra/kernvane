@@ -40,7 +40,10 @@ MAX_SPARSE_MLA_INT8_TOKENS = 65535
 MAX_FAST_MOE_ALIGN_EXPERTS = 512
 MAX_FAST_MOE_ALIGN_ELEMS = 1024
 MAX_FAST_MOE_ALIGN_BLOCK_SIZE = 64
-MAX_FAST_MHC_DECODE_M = 64
+# On MetaX C550, fast_mhc_post_mma_h beats both TileLang+MacaHcPrenormGemm
+# (2.8x-5.9x) and mhc_prefill_mma (1.4x-3.5x) up through M=256 on both
+# H=4096 and H=5120, eliminating the M in (64, 256) fallback dead zone.
+MAX_FAST_MHC_DECODE_M = 256
 MAX_SKINNY_GEMM_M = 4
 MAX_SKINNY_GEMM_N = 2048
 
@@ -859,6 +862,97 @@ def try_fast_dsv4_topk_softplus_sqrt(
         return None
     return fn(
         gating_output.contiguous(),
+        correction_bias.contiguous(),
+        int(topk),
+        float(routed_scaling_factor),
+        indices_dtype == torch.int64,
+        is_padding.contiguous() if is_padding is not None else None,
+        input_ids.contiguous() if input_ids is not None else None,
+        bias_vl.contiguous() if bias_vl is not None else None,
+        int(image_sentinel_lo),
+    )
+
+
+def can_use_fused_dsv4_gate_topk(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    topk: int,
+) -> bool:
+    """Return True if x/weight are eligible for fused Gate+Reduce+TopK."""
+    if not is_c550_fast_decode_ops_enabled():
+        return False
+    num_experts = int(weight.shape[0])
+    max_m = 64 if num_experts >= 256 else 32
+    if not (
+        x.is_cuda
+        and weight.is_cuda
+        and x.dim() == 2
+        and weight.dim() == 2
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and 1 <= x.shape[0] <= max_m
+        and x.shape[1] == weight.shape[1]
+        and x.shape[1] % 256 == 0
+        and x.shape[1] >= 2048
+        and (num_experts, topk) in ((384, 6), (256, 6), (128, 3))
+    ):
+        return False
+    ext = get_decode_ops_ext()
+    return ext is not None and hasattr(ext, "fused_dsv4_gate_topk_softplus_sqrt")
+
+
+def try_fused_dsv4_gate_topk_softplus_sqrt(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    correction_bias: torch.Tensor | None,
+    topk: int,
+    renormalize: bool,
+    indices_dtype: torch.dtype,
+    routed_scaling_factor: float,
+    *,
+    is_padding: torch.Tensor | None = None,
+    input_ids: torch.Tensor | None = None,
+    bias_vl: torch.Tensor | None = None,
+    image_sentinel_lo: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run fused GateLinear MMA + Split-K Reduce + sqrtsoftplus Top-K."""
+    if (
+        not renormalize
+        or correction_bias is None
+        or correction_bias.dtype != torch.float32
+        or indices_dtype not in (torch.int32, torch.int64)
+        or correction_bias.shape != (weight.shape[0],)
+        or not can_use_fused_dsv4_gate_topk(x, weight, topk)
+    ):
+        return None
+    if is_padding is not None and (
+        not is_padding.is_cuda
+        or is_padding.dtype != torch.bool
+        or is_padding.shape != (x.shape[0],)
+    ):
+        return None
+    if (
+        bias_vl is not None
+        and image_sentinel_lo > 0
+        and (
+            input_ids is None
+            or not input_ids.is_cuda
+            or input_ids.dtype not in (torch.int32, torch.int64)
+            or not bias_vl.is_cuda
+            or bias_vl.dtype != torch.float32
+            or bias_vl.shape != (weight.shape[0],)
+        )
+    ):
+        return None
+    ext = get_decode_ops_ext()
+    if ext is None:
+        return None
+    fn = getattr(ext, "fused_dsv4_gate_topk_softplus_sqrt", None)
+    if fn is None:
+        return None
+    return fn(
+        x.contiguous(),
+        weight.contiguous(),
         correction_bias.contiguous(),
         int(topk),
         float(routed_scaling_factor),

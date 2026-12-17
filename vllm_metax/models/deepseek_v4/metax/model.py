@@ -669,9 +669,25 @@ from vllm_metax.ops import c550_decode_ops as _c550_decode_ops
 
 
 class _C550GateLinear(GateLinear):
-    """GateLinear subclass routing small-M BF16->FP32 GEMMs to C550 MMA/GEMV."""
+    """GateLinear subclass routing small-M BF16->FP32 GEMMs to C550 MMA/GEMV.
+
+    When paired with ``_C550FusedTopKBiasRouter`` (TP-only, no EP/SP/PCP), small
+    decode batches defer the gate projection into ``fused_dsv4_gate_topk_softplus_sqrt``
+    so split-K reduction and top-k run in one fused Wave64 kernel.
+    """
+
+    _fused_router_topk: int = 0
 
     def forward(self, x: torch.Tensor):
+        if (
+            self._fused_router_topk > 0
+            and self.allow_cublas_router_gemm
+            and self.out_dtype == torch.float32
+            and _c550_decode_ops.can_use_fused_dsv4_gate_topk(
+                x, self.weight, self._fused_router_topk
+            )
+        ):
+            return self._return(x)
         max_m = 64 if self.weight.shape[0] >= 256 else 32
         if (
             self.allow_cublas_router_gemm
@@ -690,7 +706,12 @@ class _C550GateLinear(GateLinear):
         return super().forward(x)
 
 
-def _install_c550_dsv4_router(experts: nn.Module) -> None:
+def _install_c550_dsv4_router(
+    experts: nn.Module,
+    gate: nn.Module | None = None,
+    *,
+    allow_fused_gate: bool = False,
+) -> None:
     """Upgrade a FusedTopKBiasRouter on DeepseekV4MoE to C550 Wave64 top-k."""
     router = getattr(experts, "router", None)
     if router is None:
@@ -709,6 +730,21 @@ def _install_c550_dsv4_router(experts: nn.Module) -> None:
     ):
         return
 
+    fused_gate = (
+        gate
+        if (
+            allow_fused_gate
+            and isinstance(gate, _C550GateLinear)
+            and router.renormalize
+            and router.e_score_correction_bias is not None
+            and (int(gate.weight.shape[0]), int(router.top_k))
+            in ((384, 6), (256, 6), (128, 3))
+        )
+        else None
+    )
+    if fused_gate is not None:
+        fused_gate._fused_router_topk = int(router.top_k)
+
     class _C550FusedTopKBiasRouter(FusedTopKBiasRouter):
         def _compute_routing(
             self,
@@ -719,6 +755,32 @@ def _install_c550_dsv4_router(experts: nn.Module) -> None:
             input_ids: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             out_id_dtype = torch.int32 if indices_type is None else indices_type
+            if (
+                fused_gate is not None
+                and router_logits.dtype == torch.bfloat16
+                and router_logits.shape[-1] == fused_gate.weight.shape[1]
+            ):
+                res = _c550_decode_ops.try_fused_dsv4_gate_topk_softplus_sqrt(
+                    router_logits,
+                    fused_gate.weight,
+                    self.e_score_correction_bias.data
+                    if self.e_score_correction_bias is not None
+                    else None,
+                    self.top_k,
+                    self.renormalize,
+                    out_id_dtype,
+                    self.routed_scaling_factor,
+                    is_padding=_get_padding_mask(router_logits.shape[0]),
+                    input_ids=input_ids,
+                    bias_vl=self.bias_vl.data if self.bias_vl is not None else None,
+                    image_sentinel_lo=self.image_sentinel_lo,
+                )
+                if res is not None:
+                    return res
+                # Safety fallback if runtime check declined the fused op.
+                router_logits = _c550_decode_ops.fused_gate_linear_fp32(
+                    router_logits, fused_gate.weight
+                )
             res = _c550_decode_ops.try_fast_dsv4_topk_softplus_sqrt(
                 router_logits,
                 self.e_score_correction_bias.data
@@ -988,7 +1050,15 @@ class DeepseekV4MoE(nn.Module):
             num_redundant_experts=eplb_config.num_redundant_experts,
             is_sequence_parallel=self.use_sequence_parallel,
         )
-        _install_c550_dsv4_router(self.experts)
+        _install_c550_dsv4_router(
+            self.experts,
+            self.gate,
+            allow_fused_gate=(
+                not self.use_sequence_parallel
+                and not parallel_config.enable_expert_parallel
+                and parallel_config.prefill_context_parallel_size == 1
+            ),
+        )
 
     def forward(
         self,

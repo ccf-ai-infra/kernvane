@@ -235,13 +235,50 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             assert self.topk_indices_buffer is not None
             block_size = attn_metadata.block_size // self.compress_ratio
             is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
-            global_indices, topk_lens = compute_global_topk_indices_and_lens(
-                self.topk_indices_buffer[:num_decode_tokens],
-                swa_metadata.token_to_req_indices,
-                attn_metadata.block_table[:num_decodes],
-                block_size,
-                is_valid,
-            )
+            global_indices = None
+            topk_cache_key = None
+            topk_cache = None
+            if (
+                self.index_source_layer_id is not None
+                and self.kv_source_layer_id is not None
+                and os.environ.get("KERNVANE_C550_FLASHMLA_TOPK_CACHE", "1") == "1"
+            ):
+                topk_cache = getattr(
+                    attn_metadata, "_c550_decode_global_topk_cache", None
+                )
+                if topk_cache is None:
+                    topk_cache = {}
+                    attn_metadata._c550_decode_global_topk_cache = topk_cache  # type: ignore[attr-defined]
+                topk_cache_key = (
+                    self.index_source_layer_id,
+                    self.kv_source_layer_id,
+                    num_decode_tokens,
+                    num_decodes,
+                    block_size,
+                    int(self.topk_indices_buffer.data_ptr()),
+                    int(attn_metadata.block_table.data_ptr()),
+                )
+                cached_topk = topk_cache.get(topk_cache_key)
+                if (
+                    cached_topk is not None
+                    and cached_topk[0] != self.swa_cache_layer.prefix
+                ):
+                    global_indices, topk_lens = cached_topk[1], cached_topk[2]
+            if global_indices is None:
+                assert swa_metadata.token_to_req_indices is not None
+                global_indices, topk_lens = compute_global_topk_indices_and_lens(
+                    self.topk_indices_buffer[:num_decode_tokens],
+                    swa_metadata.token_to_req_indices,
+                    attn_metadata.block_table[:num_decodes],
+                    block_size,
+                    is_valid,
+                )
+                if topk_cache is not None and topk_cache_key is not None:
+                    topk_cache[topk_cache_key] = (
+                        self.swa_cache_layer.prefix,
+                        global_indices,
+                        topk_lens,
+                    )
             topk_indices = global_indices.view(num_decode_tokens, 1, -1)
 
         swa_indices = swa_metadata.decode_swa_indices
@@ -284,6 +321,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             isinstance(forward_attn_metadata, dict)
             and os.environ.get("KERNVANE_C550_FLASHMLA_SCHED_CACHE", "1") == "1"
         ):
+            replay_start = (
+                swa_metadata.replay_start
+                if getattr(swa_metadata, "has_replay_start", False)
+                else None
+            )
             sched_key = (
                 id(forward_attn_metadata),
                 self.compress_ratio,
@@ -294,7 +336,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 int(kv_cache.shape[1]) if kv_cache is not None else 0,
                 int(swa_indices.shape[-1]) if swa_indices is not None else 0,
                 int(topk_indices.shape[-1]) if topk_indices is not None else 0,
-                int(swa_lens.data_ptr()) if swa_lens is not None else 0,
+                int(getattr(self, "window_size", 0)),
+                int(replay_start.data_ptr()) if replay_start is not None else 0,
+                int(swa_lens.shape[0]) if swa_lens is not None else 0,
             )
             cached_entry = _SHARED_FLASHMLA_SCHED_CACHE.get(sched_key)
             cached_meta = cached_entry[1]() if cached_entry is not None else None

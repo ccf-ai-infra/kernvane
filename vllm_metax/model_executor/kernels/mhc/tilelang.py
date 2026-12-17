@@ -4,7 +4,10 @@
 import torch
 
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm_metax.ops.c550_prefill_ops import is_fast_mhc_prefill_enabled
+from vllm_metax.ops.c550_prefill_ops import (
+    is_fast_mhc_prefill_enabled,
+    try_hc_prenorm_gemm_bf16_c550,
+)
 
 
 def _hc_prenorm_gemm_outputs(
@@ -42,7 +45,8 @@ def _hc_prenorm_gemm_outputs(
         device=x.device,
     )
     if use_deep_gemm:
-        tf32_hc_prenorm_gemm(x, fn, out, sqrsum, n_splits)
+        if not try_hc_prenorm_gemm_bf16_c550(x, fn, out, sqrsum, n_splits):
+            tf32_hc_prenorm_gemm(x, fn, out, sqrsum, n_splits)
     else:
         from vllm_metax.model_executor.kernels.mhc.tilelang_kernels import (
             _HC_PRENORM_GEMM_TILELANG_KERNEL,
@@ -158,7 +162,8 @@ def mhc_pre_delayed_tilelang(
         n_splits, num_tokens, dtype=torch.float32, device=residual.device
     )
     if use_deep_gemm:
-        tf32_hc_prenorm_gemm(x, fn, mixes, sqrsum, n_splits)
+        if not try_hc_prenorm_gemm_bf16_c550(x, fn, mixes, sqrsum, n_splits):
+            tf32_hc_prenorm_gemm(x, fn, mixes, sqrsum, n_splits)
     else:
         _HC_PRENORM_GEMM_TILELANG_KERNEL(
             x,
@@ -460,7 +465,10 @@ def mhc_fused_post_pre_delayed_tilelang(
         )
         residual_cur_2d = residual_cur.view(num_tokens, input_size)
         if use_deep_gemm:
-            tf32_hc_prenorm_gemm(residual_cur_2d, fn, mixes, sqrsum, n_splits)
+            if not try_hc_prenorm_gemm_bf16_c550(
+                residual_cur_2d, fn, mixes, sqrsum, n_splits
+            ):
+                tf32_hc_prenorm_gemm(residual_cur_2d, fn, mixes, sqrsum, n_splits)
         else:
             _HC_PRENORM_GEMM_TILELANG_KERNEL(
                 residual_cur_2d,

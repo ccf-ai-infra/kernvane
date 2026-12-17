@@ -13,6 +13,7 @@ the WKV path stay upstream.
 """
 
 import os
+import platform
 
 import torch
 
@@ -60,6 +61,51 @@ logger = init_logger(__name__)
 # ~0.20 ms for 25 MiB/rank. Keep small tensors (all decode steps) on stock AG.
 _MACA_ENGRAM_AG_AR_MIN_BYTES = 16 * 1024 * 1024
 _MACA_ENGRAM_AR_FC8_MAX_BYTES = 160 * 1024 * 1024
+_KERNEL_THP_SUPPORTED: bool | None = None
+_KERNEL_MADV_COLLAPSE_SUPPORTED: bool | None = None
+
+
+def _is_kernel_madv_collapse_supported() -> bool:
+    """MADV_COLLAPSE (25) was added in Linux 6.1."""
+    global _KERNEL_MADV_COLLAPSE_SUPPORTED
+    if _KERNEL_MADV_COLLAPSE_SUPPORTED is not None:
+        return _KERNEL_MADV_COLLAPSE_SUPPORTED
+    try:
+        parts = platform.release().split(".", 2)
+        major, minor = int(parts[0]), int(parts[1].split("-", 1)[0])
+        _KERNEL_MADV_COLLAPSE_SUPPORTED = (major, minor) >= (6, 1)
+    except (IndexError, ValueError):
+        _KERNEL_MADV_COLLAPSE_SUPPORTED = False
+    return _KERNEL_MADV_COLLAPSE_SUPPORTED
+
+
+def _is_kernel_thp_supported() -> bool:
+    global _KERNEL_THP_SUPPORTED
+    if _KERNEL_THP_SUPPORTED is not None:
+        return _KERNEL_THP_SUPPORTED
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/enabled") as f:
+            _KERNEL_THP_SUPPORTED = "[never]" not in f.read()
+    except OSError:
+        _KERNEL_THP_SUPPORTED = False
+    return _KERNEL_THP_SUPPORTED
+
+
+def _is_maca_engram_thp_enabled(use_thp: bool) -> bool:
+    """Enable MADV_HUGEPAGE on MACA by default when the host kernel allows THP.
+
+    The 195 GiB CPU-offloaded Engram tables thrash 4 KB TLBs across PCIe UVA
+    reads and cause >2.5x cross-rank skew during prefill. 2 MiB huge pages
+    increase TLB reach 512x; set ``KERNVANE_C550_ENGRAM_THP=0`` to opt out.
+    """
+    if use_thp:
+        return True
+    if not current_platform.is_maca():
+        return False
+    raw = os.environ.get("KERNVANE_C550_ENGRAM_THP", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return _is_kernel_thp_supported()
 
 
 def _is_maca_fast_engram_comm_enabled() -> bool:
@@ -225,7 +271,7 @@ class MacaInt8EngramEmbedding(ParallelEngramEmbedding):
                 torch.empty(self.part_num_embeddings, self.dim, dtype=torch.int8),
                 torch.empty(self.part_num_embeddings, scale_dim, dtype=torch.float32),
             )
-        if self.use_thp:
+        if _is_maca_engram_thp_enabled(self.use_thp):
             weight_bytes = self.part_num_embeddings * self.dim
             packed = _allocate_huge_page_storage(
                 weight_bytes + self.part_num_embeddings * scale_dim * 4
@@ -381,6 +427,11 @@ class MacaEngram(BaseEngram):
             self.global_rotation = build_rotation(rotation_config)
         elif not hasattr(self, "global_rotation"):
             self.global_rotation = None
+        self._has_prepared_embeddings = False
+
+    def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
+        self._has_prepared_embeddings = True
+        super().prepare_embeddings(hash_ids)
 
     def _create_embedding(
         self, layout: EngramLayout, layer_hash_index: int
@@ -490,7 +541,14 @@ class MacaEngram(BaseEngram):
         if getattr(self, "global_rotation", None) is None and gate_input is None:
             return super().forward(hidden_states, hash_ids, token_mask)
 
-        emb = self.embed_tokens(hash_ids)
+        # Use the prefetched staged rows + FC8 AllReduce path when
+        # prepare_embeddings() ran this step (the normal decoder path); fall
+        # back to direct embed_tokens() only for standalone direct calls.
+        emb = (
+            self.embed(hash_ids)
+            if getattr(self, "_has_prepared_embeddings", False)
+            else self.embed_tokens(hash_ids)
+        )
         tp_size = get_tensor_model_parallel_world_size()
         num_tokens = hidden_states.shape[0]
         full_wkv_bytes = (

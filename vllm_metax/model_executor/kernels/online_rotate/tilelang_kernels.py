@@ -246,6 +246,15 @@ def hadamard(
     if h_gemm.shape != (gemm_order, gemm_order):
         raise ValueError(f"h_gemm must have shape ({gemm_order}, {gemm_order})")
 
+    if x.dtype == torch.bfloat16:
+        from vllm_metax.ops.c550_prefill_ops import try_composite_hadamard_bf16_c550
+
+        fast_out = try_composite_hadamard_bf16_c550(
+            x, sign, hk, inverse=inverse, k=base_order, p=width
+        )
+        if fast_out is not None:
+            return fast_out
+
     device_id = x.device.index
     key = (
         device_id,
