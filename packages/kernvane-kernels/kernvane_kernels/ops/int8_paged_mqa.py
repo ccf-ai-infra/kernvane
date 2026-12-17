@@ -11,7 +11,11 @@ import torch
 
 from kernvane_kernels.runtime.arch import get_arch_info
 from kernvane_kernels.runtime.jit import KernelLibrary, resolve_csrc_root
-from kernvane_kernels.runtime.policy import debug_reject, is_op_enabled
+from kernvane_kernels.runtime.policy import (
+    debug_reject,
+    is_op_enabled,
+    lookup_dispatch,
+)
 
 OP_NAME = "int8_paged_mqa"
 MAX_ROWS = 256
@@ -72,7 +76,8 @@ def can_use_int8_paged_mqa_logits(
         return debug_reject(OP_NAME, "disabled_by_env")
     if not q.is_cuda:
         return debug_reject(OP_NAME, "non_cuda")
-    if not get_arch_info(q.device).is_xcore1000:
+    arch = get_arch_info(q.device)
+    if not arch.is_xcore1000:
         return debug_reject(OP_NAME, "requires_xcore1000")
     if (
         max_model_len <= 0
@@ -109,6 +114,15 @@ def can_use_int8_paged_mqa_logits(
         or block_tables.shape[0] < batch_size
     ):
         return debug_reject(OP_NAME, "shape_bounds")
+
+    override = lookup_dispatch(
+        OP_NAME,
+        arch.family,
+        "int8",
+        f"H={num_heads},B={batch_size},next_n={next_n},L={max_model_len}",
+    )
+    if override is not None and override.get("backend") == "fallback":
+        return debug_reject(OP_NAME, "autotune_fallback")
 
     if indices is not None:
         return (

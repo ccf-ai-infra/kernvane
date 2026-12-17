@@ -11,7 +11,12 @@ import torch
 
 from kernvane_kernels.runtime.arch import get_arch_info
 from kernvane_kernels.runtime.jit import KernelLibrary, resolve_csrc_root
-from kernvane_kernels.runtime.policy import debug_reject, is_op_enabled
+from kernvane_kernels.runtime.policy import (
+    debug_reject,
+    get_op_policy_param,
+    is_op_enabled,
+    lookup_dispatch,
+)
 
 OP_NAME = "kda_decode_fused"
 HEAD_DIM = 128
@@ -138,11 +143,24 @@ LIBRARY = KernelLibrary(
 )
 
 
-def select_kda_decode_mode(num_seqs: int, num_heads: int, t_seq: int) -> str | None:
-    """Host-metadata-only CUDAGraph-safe routing policy for C550."""
+def select_kda_decode_mode(
+    num_seqs: int, num_heads: int, t_seq: int, *, arch: str = "xcore1000"
+) -> str | None:
+    """Host-metadata-only CUDAGraph-safe routing policy with JSON overrides."""
     if num_seqs <= 0 or num_heads <= 0 or t_seq <= 0 or t_seq > MAX_T_SEQ:
         return None
-    if num_seqs * num_heads >= MIN_MK3IN1_CTAS:
+    shape_key = f"seqs={num_seqs},heads={num_heads},t_seq={t_seq}"
+    override = lookup_dispatch(OP_NAME, arch, "bfloat16", shape_key)
+    if override is not None:
+        backend = override.get("backend")
+        if backend in ("mk3in1", "splitv"):
+            return str(backend)
+        if backend == "fallback":
+            return None
+    min_ctas = int(
+        get_op_policy_param(OP_NAME, arch, "min_mk3in1_ctas", MIN_MK3IN1_CTAS)
+    )
+    if num_seqs * num_heads >= min_ctas:
         return "mk3in1"
     if t_seq == 1:
         return "splitv"
@@ -176,9 +194,12 @@ def can_use_kda_decode_fused(
         return debug_reject(OP_NAME, "disabled_by_env")
     if not qkv_raw.is_cuda:
         return debug_reject(OP_NAME, "non_cuda")
-    if not get_arch_info(qkv_raw.device).is_xcore1000:
+    arch = get_arch_info(qkv_raw.device)
+    if not arch.is_xcore1000:
         return debug_reject(OP_NAME, "requires_xcore1000")
-    mode = force_mode or select_kda_decode_mode(num_seqs, num_heads, t_seq)
+    mode = force_mode or select_kda_decode_mode(
+        num_seqs, num_heads, t_seq, arch=arch.family
+    )
     if mode is None:
         return debug_reject(OP_NAME, "outside_win_envelope")
     expected_qkv_dim = 3 * num_heads * HEAD_DIM
@@ -276,7 +297,10 @@ def try_kda_decode_fused(
     if lib is None:
         return debug_reject(OP_NAME, "library_unavailable")
 
-    mode = force_mode or select_kda_decode_mode(num_seqs, num_heads, t_seq)
+    arch = get_arch_info(qkv_raw.device)
+    mode = force_mode or select_kda_decode_mode(
+        num_seqs, num_heads, t_seq, arch=arch.family
+    )
     stream = torch.cuda.current_stream(qkv_raw.device).cuda_stream
     s_seq, s_tok = (
         (int(state_indices.stride(0)), 0)

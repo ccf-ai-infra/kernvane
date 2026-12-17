@@ -7,7 +7,8 @@ Standalone, DeepGEMM-style MetaX C550 (`xcore1000`) / C600 (`xcore1500`) native 
 - **Zero framework lock-in**: depends only on PyTorch + `mxcc` (usable from Kernvane, SGLang, or standalone PyTorch scripts).
 - **Recursive SHA-256 JIT & prebuilt verification**: hashes `.cu` plus all local `#include "..."` headers with `flock`-safe multi-rank builds.
 - **CUDAGraph-safe host-metadata dispatch**: zero `.item()` / D2H sync; every operator encodes its Pure-CUDAGraph verified C550 win envelope and falls back cleanly outside it.
-- **Layer-0 C550 primitives (`csrc/common/`)**: `arch.cuh` (`sdot4`, `mma_16x16x16`, `pk_fma_f32`, BF16 pack/unpack), `wave64_reduce.cuh`, `lds_swizzle.cuh`, `watchdog.cuh`.
+- **Layer-0 C550/C600 primitives (`csrc/common/`)**: `arch.cuh` (`sdot4`, `mma_16x16x16`, `pk_fma_f32`, BF16 pack/unpack), `mma_atom.cuh` (`MmaAtom_Wave64_16x16x16_{BF16,I8}`, forward-compatible `MmaAtom_Wave64_16x16x32_I8`, zero-overhead `PaddedTile`), `wave64_reduce.cuh`, `lds_swizzle.cuh`, `watchdog.cuh`.
+- **Offline Pure-CUDAGraph autotuner (`kernvane-kernels tune`)**: sweeps `(arch, dtype, shape)` presets inside Pure-CUDAGraph replays and emits versioned `dispatch_<arch>.json` tables consumed automatically by `policy.py`.
 
 ## Operators
 
@@ -22,6 +23,8 @@ Standalone, DeepGEMM-style MetaX C550 (`xcore1000`) / C600 (`xcore1500`) native 
 ```bash
 pip install -e packages/kernvane-kernels
 kernvane-kernels build --all --install
+kernvane-kernels tune --model all --install
+kernvane-kernels info
 ```
 
 ```python

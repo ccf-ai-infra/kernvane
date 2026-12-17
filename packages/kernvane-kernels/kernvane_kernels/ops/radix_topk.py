@@ -11,7 +11,12 @@ import torch
 
 from kernvane_kernels.runtime.arch import get_arch_info
 from kernvane_kernels.runtime.jit import KernelLibrary, resolve_csrc_root
-from kernvane_kernels.runtime.policy import debug_reject, is_op_enabled
+from kernvane_kernels.runtime.policy import (
+    debug_reject,
+    get_op_policy_param,
+    is_op_enabled,
+    lookup_dispatch,
+)
 
 OP_NAME = "wave64_radix_topk"
 NUM_BINS_11 = 2048
@@ -129,7 +134,8 @@ def can_use_wave64_radix_topk(
         return debug_reject(OP_NAME, "disabled_by_env")
     if not logits.is_cuda:
         return debug_reject(OP_NAME, "non_cuda")
-    if not get_arch_info(logits.device).is_xcore1000:
+    arch = get_arch_info(logits.device)
+    if not arch.is_xcore1000:
         return debug_reject(OP_NAME, "requires_xcore1000")
     if (
         logits.ndim != 2
@@ -161,8 +167,25 @@ def can_use_wave64_radix_topk(
         if max_seq_len is not None and max_seq_len > 0
         else max_cols
     )
-    if not force and (rows > MAX_POLICY_ROWS or eff_cols < MIN_POLICY_COLS):
-        return debug_reject(OP_NAME, "outside_win_envelope")
+    if not force:
+        override = lookup_dispatch(
+            OP_NAME,
+            arch.family,
+            "float32",
+            f"rows={rows},cols={eff_cols},topk={topk}",
+        )
+        if override is not None:
+            if override.get("backend") == "fallback":
+                return debug_reject(OP_NAME, "autotune_fallback")
+        else:
+            max_rows = int(
+                get_op_policy_param(OP_NAME, arch.family, "max_rows", MAX_POLICY_ROWS)
+            )
+            min_cols = int(
+                get_op_policy_param(OP_NAME, arch.family, "min_cols", MIN_POLICY_COLS)
+            )
+            if rows > max_rows or eff_cols < min_cols:
+                return debug_reject(OP_NAME, "outside_win_envelope")
     if seq_lens.ndim not in (1, 2):
         return debug_reject(OP_NAME, "seq_lens_ndim")
     if seq_lens.numel() != rows and seq_lens.numel() * next_n < rows:
