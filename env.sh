@@ -1,6 +1,7 @@
 # setup MACA path
 DEFAULT_DIR="/opt/maca"
 export MACA_PATH=${1:-$DEFAULT_DIR}
+export MACA_CLANG_PATH=${MACA_CLANG_PATH:-${MACA_PATH}/mxgpu_llvm/bin}
 
 # cu-bridge
 export CUCC_PATH="${MACA_PATH}/tools/cu-bridge"

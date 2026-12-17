@@ -768,6 +768,12 @@ def serve(args):
         raise ValueError("Install both Kernvane wheels built from this checkout.")
     raw_extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
     base_env = os.environ | {"USE_PRECOMPILED_KERNEL": PROVIDERS[info["provider"]]}
+    if not base_env.get("MACA_CLANG_PATH"):
+        maca_clang = (
+            Path(base_env.get("MACA_PATH") or "/opt/maca") / "mxgpu_llvm" / "bin"
+        )
+        if maca_clang.is_dir():
+            base_env["MACA_CLANG_PATH"] = str(maca_clang)
     base_env.pop("VLLM_PLUGINS", None)
 
     profile_name = getattr(args, "profile", None)
