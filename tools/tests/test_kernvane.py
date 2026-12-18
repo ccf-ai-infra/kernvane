@@ -630,6 +630,7 @@ class KernvaneTest(unittest.TestCase):
                 "kernvane_kernels/csrc/attention/wave64_radix_topk.cu",
                 "kernvane_kernels/csrc/common/arch.cuh",
                 "kernvane_kernels/csrc/common/lds_swizzle.cuh",
+                "kernvane_kernels/csrc/common/mma_atom.cuh",
                 "kernvane_kernels/csrc/common/watchdog.cuh",
                 "kernvane_kernels/csrc/common/wave64_reduce.cuh",
                 "kernvane_kernels/csrc/linear_attn/kda_decode.cu",
