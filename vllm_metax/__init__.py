@@ -21,6 +21,11 @@ def _ensure_global_patch():
     import vllm_metax.patch.torch_fix  # noqa: F401
     import vllm_metax.patch.bugfix  # noqa: F401
     import vllm_metax.patch.enhancement  # noqa: F401
+    from vllm_metax.diagnostics.precision_registry import (
+        log_precision_manifest_once,
+    )
+
+    log_precision_manifest_once()
 
     _GLOBAL_PATCH_APPLIED = True
 

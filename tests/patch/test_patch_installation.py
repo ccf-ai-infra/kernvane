@@ -38,10 +38,20 @@ def test_distributed_pynccl_wrapper_is_replaced_by_plugin():
 
 
 def test_nccl_library_discovery_uses_mccl_resolver():
-    import vllm.utils.nccl as target
-    from vllm_metax.patch.enhancement.distributed import utils_patch
+    import inspect
 
-    assert target.find_nccl_library is utils_patch.find_mccl_library
+    import vllm.utils.nccl as target
+
+    src = inspect.getsource(target.find_nccl_library)
+    assert "find_mccl_library" in src
+
+
+def test_inlined_core_infra_engine_hooks():
+    from typing import get_args
+
+    from vllm.config.attention import IndexerKVDType
+
+    assert "int8" in get_args(IndexerKVDType)
 
 
 def test_scheduler_schedule_is_plugin_replacement():

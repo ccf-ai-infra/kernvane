@@ -199,6 +199,9 @@ class Platform:
     def is_rocm(self) -> bool:
         return self._enum == PlatformEnum.ROCM
 
+    def is_maca(self) -> bool:
+        return False
+
     def is_tpu(self) -> bool:
         return self._enum == PlatformEnum.TPU
 

@@ -660,6 +660,12 @@ class NCCLLibrary:
         self.NCCL_CHECK(self._funcs["ncclCommWindowDeregister"](comm, window))
 
 
+if current_platform.is_maca():
+    from vllm_metax.distributed.device_communicators.pynccl_wrapper import (
+        MCCLLibrary as NCCLLibrary,  # noqa: F811
+    )
+
+
 __all__ = [
     "NCCLLibrary",
     "ncclDataTypeEnum",

@@ -400,3 +400,16 @@ def install_layer_hash_hooks(
         step_cap,
     )
     return handles
+
+
+def refresh_layer_hash_hooks(runner: Any) -> None:
+    """Attach layer_hash hooks after model load; never stack after reload."""
+    for handle in getattr(runner, "_kernvane_layer_hash_handles", ()):
+        handle.remove()
+    runner._kernvane_layer_hash_handles = []
+    if not is_layer_hash_enabled():
+        return
+    model = getattr(runner, "model", None)
+    if model is not None:
+        rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")) or "0")
+        runner._kernvane_layer_hash_handles = install_layer_hash_hooks(model, rank=rank)
