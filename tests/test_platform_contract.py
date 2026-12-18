@@ -108,3 +108,43 @@ def test_environment_validation_accepts_plugin_variables(monkeypatch):
     monkeypatch.setenv("VLLM_METAX_ENABLE_MRV2_HWQ_BALANCING", "1")
     monkeypatch.delenv("VLLM_USE_V1", raising=False)
     MacaPlatform.validate_environ(hard_fail=True)
+
+
+def test_pre_register_preserves_async_scheduling_auto_default():
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = FlexibleArgumentParser()
+    parser.add_argument(
+        "--async-scheduling",
+        action="store_true",
+        default=None,
+    )
+    parser.add_argument(
+        "--no-async-scheduling",
+        action="store_false",
+        dest="async_scheduling",
+    )
+
+    MacaPlatform.pre_register_and_update(parser)
+
+    assert parser.parse_args([]).async_scheduling is None
+    assert parser.parse_args(["--async-scheduling"]).async_scheduling is True
+    assert parser.parse_args(["--no-async-scheduling"]).async_scheduling is False
+
+
+def test_flash_attn_mm_prefix_staging_buffer_disables_pin_memory_for_mrv2():
+    from pathlib import Path
+
+    flash_attn_src = (
+        Path(__file__).resolve().parents[1]
+        / "vllm_metax"
+        / "v1"
+        / "attention"
+        / "backends"
+        / "flash_attn.py"
+    ).read_text(encoding="utf-8")
+    assert (
+        "mm_prefix_pin_memory = not vllm_config.use_v2_model_runner and PIN_MEMORY"
+        in flash_attn_src
+    )
+    assert "pin_memory=mm_prefix_pin_memory" in flash_attn_src
