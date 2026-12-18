@@ -917,6 +917,33 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
 
+        if (
+            current_platform.is_maca()
+            and attn_metadata is not None
+            and output_scale is None
+            and output_block_scale is None
+            and q_dcp_replicated is None
+            and getattr(self.impl, "is_sparse", False)
+            and getattr(attn_metadata, "num_decode_tokens", None) == 0
+            and getattr(attn_metadata, "num_actual_tokens", 0) > 0
+            and not self._use_sparse_mha(attn_metadata)
+        ):
+            from vllm_metax.model_executor.layers.attention._kernvane_prefill_int8_masked_serving import (
+                attempt as _attempt_int8_masked_prefill,
+            )
+            from vllm_metax.ops.c550_prefill_ops import (
+                is_prefill_masked_int8_bitmap_enabled,
+            )
+
+            if is_prefill_masked_int8_bitmap_enabled():
+                num_actual_toks = attn_metadata.num_actual_tokens
+                compact_out = _attempt_int8_masked_prefill(
+                    self, q[:num_actual_toks, ...], kv_cache, attn_metadata
+                )
+                if compact_out is not None:
+                    output[:num_actual_toks, ...].copy_(compact_out)
+                    return output
+
         quant_key = _detect_output_quant_key(
             output, output_scale, output_block_scale, self.num_heads * self.v_head_dim
         )
