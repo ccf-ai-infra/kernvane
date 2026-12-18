@@ -669,8 +669,13 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.mm_prefix_query_ranges_gpu: torch.Tensor | None = None
         if self.model_config.is_mm_prefix_lm:
             max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            # Disable pin_memory under MRV2 (matching flashinfer.py) so
+            # back-to-back steps under async scheduling cannot overwrite this
+            # single-slot staging buffer while a prior non_blocking H2D copy
+            # is still in flight.
+            mm_prefix_pin_memory = not vllm_config.use_v2_model_runner and PIN_MEMORY
             self.mm_prefix_query_ranges_cpu = torch.empty(
-                (max_num_tokens, 2), dtype=torch.int32, pin_memory=PIN_MEMORY
+                (max_num_tokens, 2), dtype=torch.int32, pin_memory=mm_prefix_pin_memory
             )
             self.mm_prefix_query_ranges_np = self.mm_prefix_query_ranges_cpu.numpy()
             self.mm_prefix_query_ranges_gpu = torch.empty(

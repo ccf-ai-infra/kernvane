@@ -743,9 +743,14 @@ class MacaPlatformBase(Platform):
     def pre_register_and_update(
         cls, parser: FlexibleArgumentParser | None = None
     ) -> None:
-        """Pre-register and update Maca platform."""
-        if parser is not None:
-            parser.set_defaults(async_scheduling=False)
+        """Pre-register and update Maca platform.
+
+        Leaves ``async_scheduling`` at its upstream default (``None``) so
+        ``VllmConfig`` auto-enables async scheduling when supported and falls
+        back cleanly for incompatible configurations (pooling, unsupported
+        speculative methods, V1 runner + PP, etc.), matching CUDA/ROCm.
+        """
+        _ = parser
 
     @classmethod
     def validate_environ(cls, hard_fail: bool) -> None:
