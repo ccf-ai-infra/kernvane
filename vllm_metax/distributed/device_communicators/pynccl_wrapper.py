@@ -27,21 +27,22 @@ import platform
 from typing import Any
 
 from vllm import envs
-from vllm.distributed.device_communicators.pynccl_wrapper import (
+from vllm.distributed.device_communicators.pynccl_types import (
     Function,
     buffer_type,
     cudaStream_t,
-    logger,
     ncclComm_t,
     ncclDataType_t,
     ncclRedOp_t,
     ncclResult_t,
-    ncclWindow_t,
     ncclUniqueId,
+    ncclWindow_t,
 )
-
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm_metax.utils.mccl import find_mccl_library
+
+logger = init_logger(__name__)
 
 
 class MCCLLibrary:

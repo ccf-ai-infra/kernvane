@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-import importlib
+import subprocess
 import sys
 from pathlib import Path
 
@@ -30,20 +30,30 @@ def test_device_allocator_submodule_is_redirected_to_plugin():
     assert upstream_module is plugin_module
 
 
-def test_distributed_pynccl_wrapper_is_replaced_by_plugin():
-    module = importlib.import_module(
-        "vllm.distributed.device_communicators.pynccl_wrapper"
-    )
-    assert module.NCCLLibrary.__module__.startswith("vllm_metax.")
+@pytest.mark.parametrize("first", ["vllm", "vllm_metax"])
+def test_mccl_wrapper_import_order(first):
+    # A spawned worker can import MCCL before the engine. The parent process
+    # has already registered plugins in conftest, masking circular imports.
+    code = """
+import importlib
+import sys
+
+importlib.import_module(sys.argv[1] + ".distributed.device_communicators.pynccl_wrapper")
+from vllm.distributed.device_communicators import pynccl_wrapper as engine
+from vllm_metax.distributed.device_communicators import pynccl_wrapper as metax
+
+assert engine.NCCLLibrary is metax.MCCLLibrary
+assert engine.ncclUniqueId is metax.ncclUniqueId
+"""
+    subprocess.run([sys.executable, "-c", code, first], check=True, timeout=90)
 
 
-def test_nccl_library_discovery_uses_mccl_resolver():
-    import inspect
+def test_nccl_library_discovery_uses_mccl_resolver(monkeypatch):
+    from vllm.utils.nccl import find_nccl_library
 
-    import vllm.utils.nccl as target
-
-    src = inspect.getsource(target.find_nccl_library)
-    assert "find_mccl_library" in src
+    monkeypatch.setenv("VLLM_MCCL_SO_PATH", "/test/libmccl.so")
+    monkeypatch.setenv("VLLM_NCCL_SO_PATH", "/test/libnccl.so")
+    assert find_nccl_library() == "/test/libmccl.so"
 
 
 def test_inlined_core_infra_engine_hooks():
