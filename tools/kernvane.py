@@ -4,6 +4,7 @@
 """Plan, build, or start the bundled Kernvane serving stack."""
 
 import argparse
+import contextlib
 import hashlib
 import importlib.metadata as importlib_metadata
 import json
@@ -19,6 +20,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import uuid
 from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
 
@@ -707,6 +709,7 @@ def apply_serve_profile(
     env: dict[str, str],
     *,
     mooncake_dram_gb: int | None = None,
+    cpu_offload_gb: int | None = None,
 ) -> tuple[list[str], dict[str, str], dict[str, str]]:
     """Expand a named serve profile into CLI flags and env defaults.
 
@@ -738,7 +741,7 @@ def apply_serve_profile(
         if not _has_cli_flag(extra, "--gpu-memory-utilization"):
             util = (
                 spec["mooncake_mem_util"]
-                if mooncake_dram_gb is not None
+                if (mooncake_dram_gb is not None or cpu_offload_gb is not None)
                 else spec["mem_util"]
             )
             prefix_flags.extend(["--gpu-memory-utilization", str(util)])
@@ -774,6 +777,93 @@ def apply_serve_profile(
         _strip_expandable_segments(resolved_env)
 
     return resolved_extra, resolved_env, added_env
+
+
+def build_native_offload_transfer_config(
+    cpu_offload_gb: int,
+    *,
+    tiering_fs_dir: str | Path | None = None,
+    eviction_policy: str = "lru",
+    store_threshold: int = 0,
+    engine_id: str | None = None,
+) -> dict[str, object]:
+    """Build vLLM ``--kv-transfer-config`` for native ``OffloadingConnector``.
+
+    Uses ``CPUOffloadingSpec`` when ``tiering_fs_dir`` is omitted, or
+    ``TieringOffloadingSpec`` with a local/shared filesystem secondary tier
+    when ``tiering_fs_dir`` is set.
+    """
+    if cpu_offload_gb < 1:
+        raise ValueError("--cpu-offload-gb must be a positive integer.")
+    if eviction_policy not in ("lru", "arc"):
+        raise ValueError(
+            f"--offload-eviction-policy must be 'lru' or 'arc' (got {eviction_policy!r})."
+        )
+    if store_threshold < 0:
+        raise ValueError("--offload-store-threshold must be non-negative.")
+    if tiering_fs_dir is not None and store_threshold >= 2:
+        raise ValueError(
+            "--offload-store-threshold >= 2 is not supported with --tiering-fs-dir "
+            "(TieringOffloadingSpec)."
+        )
+
+    cpu_bytes = int(cpu_offload_gb) * (1024**3)
+    extra_cfg: dict[str, object] = {
+        "cpu_bytes_to_use": cpu_bytes,
+        "eviction_policy": eviction_policy,
+    }
+    if tiering_fs_dir is not None:
+        extra_cfg["spec_name"] = "TieringOffloadingSpec"
+        extra_cfg["secondary_tiers"] = [
+            {
+                "type": "fs",
+                "root_dir": str(Path(tiering_fs_dir)),
+                "n_read_threads": 16,
+                "n_write_threads": 16,
+            }
+        ]
+    else:
+        extra_cfg["spec_name"] = "CPUOffloadingSpec"
+        if store_threshold > 0:
+            extra_cfg["store_threshold"] = store_threshold
+
+    cfg: dict[str, object] = {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": extra_cfg,
+    }
+    if engine_id is not None:
+        cfg["engine_id"] = engine_id
+    return cfg
+
+
+def _check_offload_shm_capacity(
+    cpu_offload_gb: int, shm_dir: Path = Path("/dev/shm")
+) -> None:
+    """Verify /dev/shm has enough free space for the shared offload region."""
+    if not shm_dir.is_dir():
+        return
+    required = int(cpu_offload_gb) * (1024**3)
+    free_bytes = shutil.disk_usage(shm_dir).free
+    if free_bytes < required:
+        free_gib = free_bytes / (1024**3)
+        raise ValueError(
+            f"--cpu-offload-gb {cpu_offload_gb} requires {cpu_offload_gb} GiB "
+            f"in {shm_dir}, but only {free_gib:.1f} GiB is available. "
+            "Lower --cpu-offload-gb or expand /dev/shm."
+        )
+
+
+def _cleanup_offload_shm(engine_id: str, shm_dir: Path = Path("/dev/shm")) -> int:
+    """Remove any orphaned /dev/shm/vllm_offload_<engine_id>.mmap* files."""
+    if not engine_id or not shm_dir.is_dir():
+        return 0
+    removed = 0
+    for path in shm_dir.glob(f"vllm_offload_{engine_id}.mmap*"):
+        with contextlib.suppress(FileNotFoundError, OSError):
+            path.unlink()
+            removed += 1
+    return removed
 
 
 def _wait_tcp_port(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> None:
@@ -840,11 +930,30 @@ def serve(args):
 
     profile_name = getattr(args, "profile", None)
     mooncake_dram_gb = getattr(args, "mooncake_dram_gb", None)
+    cpu_offload_gb = getattr(args, "cpu_offload_gb", None)
+    tiering_fs_dir = getattr(args, "tiering_fs_dir", None)
+    offload_eviction_policy = getattr(args, "offload_eviction_policy", "lru")
+    offload_store_threshold = getattr(args, "offload_store_threshold", 0)
+
+    if tiering_fs_dir is not None and cpu_offload_gb is None:
+        raise ValueError("--tiering-fs-dir requires --cpu-offload-gb to be set.")
+    if mooncake_dram_gb is not None and (
+        cpu_offload_gb is not None or tiering_fs_dir is not None
+    ):
+        raise ValueError(
+            "Do not combine --mooncake-dram-gb with --cpu-offload-gb/--tiering-fs-dir; "
+            "choose one KV offload backend."
+        )
+
     extra, env, added_env = apply_serve_profile(
-        profile_name, raw_extra, base_env, mooncake_dram_gb=mooncake_dram_gb
+        profile_name,
+        raw_extra,
+        base_env,
+        mooncake_dram_gb=mooncake_dram_gb,
+        cpu_offload_gb=cpu_offload_gb,
     )
 
-    if mooncake_dram_gb is None:
+    if mooncake_dram_gb is None and cpu_offload_gb is None:
         vllm_cmd = [
             sys.executable,
             "-I",
@@ -871,6 +980,90 @@ def serve(args):
             )
             return
         os.execve(sys.executable, vllm_cmd, env)
+        return
+
+    if cpu_offload_gb is not None:
+        if _has_cli_flag(extra, "--kv-transfer-config"):
+            raise ValueError(
+                "Do not pass --kv-transfer-config together with --cpu-offload-gb."
+            )
+        if _has_cli_flag(extra, "--no-enable-prefix-caching"):
+            raise ValueError(
+                "--cpu-offload-gb requires prefix caching; remove --no-enable-prefix-caching."
+            )
+        tp_size = _infer_tp_size(extra)
+        engine_id = f"kernvane-offload-{uuid.uuid4().hex[:12]}"
+        transfer_cfg = build_native_offload_transfer_config(
+            cpu_offload_gb,
+            tiering_fs_dir=tiering_fs_dir,
+            eviction_policy=offload_eviction_policy,
+            store_threshold=offload_store_threshold,
+            engine_id=engine_id,
+        )
+        extra_flags = list(extra)
+        if not _has_cli_flag(extra_flags, "--enable-prefix-caching"):
+            extra_flags.append("--enable-prefix-caching")
+        extra_flags.extend(
+            [
+                "--kv-transfer-config",
+                json.dumps(transfer_cfg),
+            ]
+        )
+        vllm_cmd = [
+            sys.executable,
+            "-I",
+            "-m",
+            "vllm.entrypoints.openai.api_server",
+            "--model",
+            args.model,
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            *extra_flags,
+        ]
+        if dry_run:
+            print(
+                json.dumps(
+                    {
+                        "profile": profile_name,
+                        "tp_size": tp_size,
+                        "env_overrides": added_env,
+                        "kv_transfer_config": transfer_cfg,
+                        "vllm_cmd": vllm_cmd,
+                    },
+                    indent=2,
+                )
+            )
+            return
+
+        _check_offload_shm_capacity(cpu_offload_gb)
+        if tiering_fs_dir is not None:
+            Path(tiering_fs_dir).mkdir(parents=True, exist_ok=True)
+
+        vllm_proc: subprocess.Popen | None = None
+
+        def _forward_offload_signal(signum, _frame):
+            if vllm_proc is not None and vllm_proc.poll() is None:
+                vllm_proc.send_signal(signum)
+
+        prev_term = signal.signal(signal.SIGTERM, _forward_offload_signal)
+        prev_int = signal.signal(signal.SIGINT, _forward_offload_signal)
+        try:
+            vllm_proc = subprocess.Popen(vllm_cmd, env=env)
+            rc = vllm_proc.wait()
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, vllm_cmd)
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+            if vllm_proc is not None and vllm_proc.poll() is None:
+                vllm_proc.terminate()
+                try:
+                    vllm_proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    vllm_proc.kill()
+            _cleanup_offload_shm(engine_id)
         return
 
     if _has_cli_flag(extra, "--kv-transfer-config"):
@@ -1064,6 +1257,40 @@ def main():
         type=int,
         default=60000,
         help="KV object lease TTL in ms for managed mooncake_master (default: 60000).",
+    )
+    serve_parser.add_argument(
+        "--cpu-offload-gb",
+        type=int,
+        default=None,
+        help=(
+            "Enable native vLLM OffloadingConnector with this many total GiB of "
+            "host pinned RAM in /dev/shm (zero external daemon; mutually exclusive "
+            "with --mooncake-dram-gb)."
+        ),
+    )
+    serve_parser.add_argument(
+        "--tiering-fs-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional L3 local/shared filesystem directory for TieringOffloadingSpec "
+            "(requires --cpu-offload-gb)."
+        ),
+    )
+    serve_parser.add_argument(
+        "--offload-eviction-policy",
+        choices=("lru", "arc"),
+        default="lru",
+        help="Eviction policy for native --cpu-offload-gb (default: lru).",
+    )
+    serve_parser.add_argument(
+        "--offload-store-threshold",
+        type=int,
+        default=0,
+        help=(
+            "Reuse threshold for CPUOffloadingSpec (>=2 filters one-shot prompts; "
+            "not supported with --tiering-fs-dir)."
+        ),
     )
     serve_parser.add_argument("extra", nargs=argparse.REMAINDER)
     for parser in (plan_parser, build_parser, serve_parser, deps_parser):
