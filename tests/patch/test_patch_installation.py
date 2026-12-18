@@ -8,6 +8,7 @@ import pytest
 
 import vllm_metax.patch.bugfix  # noqa: F401
 import vllm_metax.patch.enhancement  # noqa: F401
+from vllm_metax import envs as mx_envs
 
 
 PATCH_ROOT = Path(__file__).parents[2] / "vllm_metax" / "patch"
@@ -16,11 +17,33 @@ PATCH_MODULES = sorted(
     for path in PATCH_ROOT.rglob("*.py")
     if path.name != "__init__.py" and "template" not in path.parts
 )
+PERF = "vllm_metax.patch.enhancement.performance"
+# Capture registration before another test can select a connector.
+STARTUP_MODULES = frozenset(sys.modules)
 
 
 @pytest.mark.parametrize("module_name", PATCH_MODULES)
-def test_every_plugin_patch_module_is_activated(module_name):
-    assert module_name in sys.modules
+def test_plugin_patch_activation_at_startup(module_name):
+    expected = True
+    if module_name == f"{PERF}.packed_moe_adapter":
+        expected = mx_envs.VLLM_METAX_SOURCE_PACKED_MOE
+    elif module_name == f"{PERF}.mooncake_early_ready_loader":
+        expected = mx_envs.VLLM_METAX_MOONCAKE_EARLY_READY
+    elif module_name == f"{PERF}.mooncake_early_ready":
+        # Only the loader may run before a Mooncake connector is selected.
+        expected = False
+    assert (module_name in STARTUP_MODULES) == expected
+
+
+def test_mooncake_lazy_loader_registration():
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    for lookup in (
+        KVConnectorFactory.get_connector_class,
+        KVConnectorFactory.get_connector_class_by_name,
+    ):
+        installed = lookup.__module__ == f"{PERF}.mooncake_early_ready_loader"
+        assert installed == mx_envs.VLLM_METAX_MOONCAKE_EARLY_READY
 
 
 def test_device_allocator_submodule_is_redirected_to_plugin():
