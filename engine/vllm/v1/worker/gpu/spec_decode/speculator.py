@@ -413,7 +413,61 @@ class DraftModelSpeculator(BaseSpeculator):
         """
         return vllm_config.model_config.head_dtype, 0.0
 
+    def _should_auto_enable_local_argmax_maca(self) -> bool:
+        import os
+
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_maca():
+            return False
+        false_vals = ("0", "false", "no", "off")
+        if (
+            os.environ.get("KERNVANE_C550_FAST_DECODE_OPS", "1").strip().lower()
+            in false_vals
+            or os.environ.get("KERNVANE_MTP_LOCAL_ARGMAX", "1").strip().lower()
+            in false_vals
+        ):
+            return False
+        if self.use_local_argmax_reduction:
+            return False
+        parallel_config = getattr(self.vllm_config, "parallel_config", None)
+        if getattr(parallel_config, "tensor_parallel_size", 1) <= 1:
+            return False
+        if getattr(self.vllm_config, "lora_config", None) is not None:
+            return False
+        spec_cfg = self.speculative_config
+        if (
+            spec_cfg is None
+            or getattr(spec_cfg, "draft_sample_method", "greedy") == "probabilistic"
+            or getattr(self, "draft_logits", None) is not None
+            or getattr(self, "use_acceptance_estimator", False)
+            or getattr(spec_cfg, "enable_adaptive_verification", False)
+            or getattr(spec_cfg, "use_heterogeneous_vocab", False)
+            or getattr(spec_cfg, "speculative_token_tree", None) is not None
+            or getattr(self, "draft_watermarker", None) is not None
+        ):
+            return False
+        model = getattr(self, "model", None)
+        if not callable(getattr(model, "get_top_tokens", None)):
+            return False
+        for owner in (model, getattr(model, "model", None)):
+            lp = getattr(owner, "logits_processor", None)
+            if lp is not None:
+                scale = getattr(lp, "scale", 1.0)
+                if scale <= 0.0 and scale != 1.0:
+                    return False
+        return True
+
     def _validate_local_argmax_reduction(self) -> None:
+        if self._should_auto_enable_local_argmax_maca():
+            self.use_local_argmax_reduction = True
+            logger.info(
+                "Auto-enabled vocab-parallel local argmax reduction for TP=%d "
+                "greedy draft generation on %s (set KERNVANE_MTP_LOCAL_ARGMAX=0 "
+                "to disable).",
+                self.vllm_config.parallel_config.tensor_parallel_size,
+                self.model.__class__.__name__,
+            )
         if not self.use_local_argmax_reduction:
             return
         if self.speculative_config.draft_sample_method == "probabilistic":
