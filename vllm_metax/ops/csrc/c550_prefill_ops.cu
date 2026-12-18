@@ -276,6 +276,135 @@ __global__ void mhc_prefill_fused_h128_sk_kernel(
 }
 
 // ============================================================================
+// Kernel 1b: Universal Wave64 Split-K BF16 MMA HC Prenorm GEMM + Sqrsum
+//            Supports ANY M >= 1, ANY K % 128 == 0, ANY 1 <= N <= 32,
+//            ANY n_splits >= 1 (zero memset, zero atomicAdd).
+// ============================================================================
+template <int M_TILES>
+__global__ void c550_hc_prenorm_gemm_bf16_kernel(
+    const __maca_bfloat16* __restrict__ x_in,
+    const uint2* __restrict__ fn_packed, float* __restrict__ mixes_out,
+    float* __restrict__ sqrsum_out, int M, int N, int K, int n_splits) {
+  constexpr int BM = M_TILES * 16;
+  constexpr int SX_STRIDE = 132;  // 33 uint2s (odd -> 0 bank conflicts)
+  constexpr int FN_ITER_STRIDE = 2 * 2 * 4 * 64;  // 1024 uint2s per K=128 tile
+
+  const int m_base = blockIdx.x * BM;
+  const int sk_id = blockIdx.y;
+  const int m_cnt = (M - m_base < BM) ? (M - m_base) : BM;
+  if (m_cnt <= 0) return;
+
+  const int tid = threadIdx.x;
+  const int wid = tid >> 6;
+  const int lane = tid & 63;
+  const int grp = lane >> 4;
+  const int row = lane & 15;
+
+  const int mr = tid >> 4;  // 0..15
+  const int c8 = tid & 15;  // 0..15
+
+  alignas(16) __shared__ uint16_t sX[BM][SX_STRIDE];
+  alignas(16) __shared__ float sRed[2][BM][33];
+
+  const int total_k128 = K >> 7;
+  const int it_start = (sk_id * total_k128) / n_splits;
+  const int it_end = ((sk_id + 1) * total_k128) / n_splits;
+
+  const int n_half = wid & 1;
+  const int k_half = wid >> 1;
+  const uint2* fn_warp = fn_packed + ((k_half * 2 + n_half) * 4) * 64 + lane;
+
+  float32x4 acc[M_TILES];
+  float sq[M_TILES];
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    acc[mt] = {0.f, 0.f, 0.f, 0.f};
+    sq[mt] = 0.f;
+  }
+
+  for (int it = it_start; it < it_end; ++it) {
+    const int k8 = it * 16 + c8;
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+      const int r = mt * 16 + mr;
+      if (r < m_cnt) {
+        const __maca_bfloat16* x_row =
+            x_in + static_cast<size_t>(m_base + r) * K;
+        uint4 ux = reinterpret_cast<const uint4*>(x_row)[k8];
+        const __maca_bfloat16* bx =
+            reinterpret_cast<const __maca_bfloat16*>(&ux);
+        float s_loc = sq[mt];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float fv = __bfloat162float(bx[i]);
+          s_loc = fmaf(fv, fv, s_loc);
+        }
+        sq[mt] = s_loc;
+        *reinterpret_cast<uint2*>(&sX[r][c8 * 8 + 0]) = make_uint2(ux.x, ux.y);
+        *reinterpret_cast<uint2*>(&sX[r][c8 * 8 + 4]) = make_uint2(ux.z, ux.w);
+      } else {
+        uint2 z = make_uint2(0, 0);
+        *reinterpret_cast<uint2*>(&sX[r][c8 * 8 + 0]) = z;
+        *reinterpret_cast<uint2*>(&sX[r][c8 * 8 + 4]) = z;
+      }
+    }
+    __syncthreads();
+
+    const uint2* fn_it = fn_warp + static_cast<size_t>(it) * FN_ITER_STRIDE;
+#pragma unroll
+    for (int kt = 0; kt < 4; ++kt) {
+      uint2 b_v = fn_it[kt * 64];
+      bfloat16x4_vec b_vec = *reinterpret_cast<bfloat16x4_vec*>(&b_v);
+      const int k_off = k_half * 64 + kt * 16 + grp * 4;
+#pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        uint2 a_v = *reinterpret_cast<const uint2*>(&sX[mt * 16 + row][k_off]);
+        acc[mt] = __builtin_mxc_mma_16x16x16bf16(
+            b_vec, *reinterpret_cast<bfloat16x4_vec*>(&a_v), acc[mt]);
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    float s = sq[mt];
+    s += __shfl_xor_sync(~0ULL, s, 8);
+    s += __shfl_xor_sync(~0ULL, s, 4);
+    s += __shfl_xor_sync(~0ULL, s, 2);
+    s += __shfl_xor_sync(~0ULL, s, 1);
+    const int r = mt * 16 + mr;
+    if (c8 == 0 && r < m_cnt) {
+      sqrsum_out[static_cast<size_t>(sk_id) * M + (m_base + r)] = s;
+    }
+  }
+
+  const int n_off = n_half * 16;
+#pragma unroll
+  for (int mt = 0; mt < M_TILES; ++mt) {
+    const int r = mt * 16 + row;
+    if (r < m_cnt) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int nc = n_off + grp * 4 + j;
+        if (nc < N) sRed[k_half][r][nc] = acc[mt][j];
+      }
+    }
+  }
+  __syncthreads();
+
+  float* mix_slice = mixes_out + static_cast<size_t>(sk_id) * M * N;
+  for (int idx = tid; idx < m_cnt * 32; idx += 256) {
+    const int r = idx >> 5;
+    const int nc = idx & 31;
+    if (nc < N) {
+      mix_slice[static_cast<size_t>(m_base + r) * N + nc] =
+          sRed[0][r][nc] + sRed[1][r][nc];
+    }
+  }
+}
+
+// ============================================================================
 // Kernel 2: Native Wave64 Bitmap Compact + INT8-656B Gather + LSE Merge
 // ============================================================================
 __global__ void c550_bitmap_mark_kernel(const int32_t* __restrict__ refs,
@@ -1239,4 +1368,616 @@ extern "C" int launch_c550_unpack_int8_moe(
       reinterpret_cast<float*>(topk_weights_out),
       reinterpret_cast<int32_t*>(topk_ids_out), rows, H, topk);
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Native Wave64 576B INT8 KV Dequantize + Gather for DeepSeek-V4(.1) Prefill
+// Block layout: [block_size * 512 int8 values] + [block_size * 16 fp32 scales]
+// One Wave64 per token: 64 lanes x 8 int8 (uint2 load) -> 8 bf16 (uint4 store).
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) c550_gather_int8_576_bf16_kernel(
+    __maca_bfloat16* __restrict__ out, const int8_t* __restrict__ k_cache,
+    const int32_t* __restrict__ seq_lens,
+    const int32_t* __restrict__ gather_lens,
+    const int32_t* __restrict__ block_table, int64_t out_stride0,
+    int64_t out_stride1, int64_t block_stride_bytes, int64_t bt_stride0,
+    int32_t bt_cols, int32_t cache_block_size, int32_t offset,
+    int32_t num_reqs) {
+  const int batch_idx = blockIdx.y;
+  if (batch_idx >= num_reqs) return;
+
+  const int wave_id = threadIdx.x >> 6;
+  const int lane = threadIdx.x & 63;
+  const int worker_id = blockIdx.x * 4 + wave_id;
+  const int num_workers = gridDim.x * 4;
+
+  const int seq_len = seq_lens[batch_idx];
+  const int gather_len =
+      (gather_lens != nullptr) ? gather_lens[batch_idx] : seq_len;
+  if (gather_len <= 0) return;
+  const int start_pos = seq_len - gather_len;
+
+  const int32_t* bt_row = block_table + batch_idx * bt_stride0;
+  __maca_bfloat16* out_batch = out + batch_idx * out_stride0;
+  const int64_t scale_region_off = static_cast<int64_t>(cache_block_size) * 512;
+  const int qblock_idx = lane >> 2;  // 0..15 (32 dims / group)
+
+  for (int i = worker_id; i < gather_len; i += num_workers) {
+    const int pos = start_pos + i;
+    const int block_in_seq = pos / cache_block_size;
+    const int pos_in_block = pos - block_in_seq * cache_block_size;
+    if (block_in_seq < 0 || block_in_seq >= bt_cols) continue;
+
+    const int64_t phys_blk = static_cast<int64_t>(bt_row[block_in_seq]);
+    if (phys_blk < 0) continue;
+
+    const int8_t* blk_ptr = k_cache + phys_blk * block_stride_bytes;
+    const int8_t* tok_data = blk_ptr + static_cast<int64_t>(pos_in_block) * 512;
+    const float* tok_scales = reinterpret_cast<const float*>(
+        blk_ptr + scale_region_off + static_cast<int64_t>(pos_in_block) * 64);
+
+    const float sc = tok_scales[qblock_idx];
+    const uint2 raw = *reinterpret_cast<const uint2*>(
+        tok_data + static_cast<int64_t>(lane) * 8);
+    const int8_t* i8 = reinterpret_cast<const int8_t*>(&raw);
+
+    uint4 out_u;
+    __maca_bfloat16* ob = reinterpret_cast<__maca_bfloat16*>(&out_u);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      ob[k] = __float2bfloat16(static_cast<float>(i8[k]) * sc);
+    }
+
+    __maca_bfloat16* dst =
+        out_batch + static_cast<int64_t>(offset + i) * out_stride1 + lane * 8;
+    *reinterpret_cast<uint4*>(dst) = out_u;
+  }
+}
+
+extern "C" int launch_c550_gather_int8_576_bf16(
+    void* out, const void* k_cache, const void* seq_lens,
+    const void* gather_lens, const void* block_table, int64_t out_stride0,
+    int64_t out_stride1, int64_t block_stride_bytes, int64_t bt_stride0,
+    int32_t bt_cols, int32_t cache_block_size, int32_t offset, int32_t num_reqs,
+    void* stream) {
+  if (num_reqs <= 0 || cache_block_size <= 0 || bt_cols <= 0 ||
+      (block_stride_bytes & 7) != 0 || (out_stride1 & 7) != 0) {
+    return -1;
+  }
+  mcStream_t st = reinterpret_cast<mcStream_t>(stream);
+  const int ctas_per_req = (num_reqs <= 2) ? 208 : ((num_reqs <= 4) ? 104 : 64);
+  dim3 grid(ctas_per_req, num_reqs);
+  c550_gather_int8_576_bf16_kernel<<<grid, 256, 0, st>>>(
+      reinterpret_cast<__maca_bfloat16*>(out),
+      reinterpret_cast<const int8_t*>(k_cache),
+      reinterpret_cast<const int32_t*>(seq_lens),
+      reinterpret_cast<const int32_t*>(gather_lens),
+      reinterpret_cast<const int32_t*>(block_table), out_stride0, out_stride1,
+      block_stride_bytes, bt_stride0, bt_cols, cache_block_size, offset,
+      num_reqs);
+  return (mcGetLastError() == mcSuccess) ? 0 : -2;
+}
+
+// ============================================================================
+// Reusable Wave64 Composite Hadamard Transform: D * (H_K \otimes H_P) / sqrt(N)
+// Register-only Wave64 FWHT for H_P (P in {64, 128, 256, 512}, 0 LDS/sync),
+// followed by bank-conflict-free LDS H_K mix (1 <= K <= 64, broadcast s_hk).
+// ============================================================================
+namespace {
+
+template <int ELEMS>
+__device__ __forceinline__ void fwht_wave64_inplace(float v[ELEMS], int lane) {
+  if constexpr (ELEMS >= 2) {
+#pragma unroll
+    for (int i = 0; i < ELEMS; i += 2) {
+      float a = v[i] + v[i + 1];
+      float b = v[i] - v[i + 1];
+      v[i] = a;
+      v[i + 1] = b;
+    }
+  }
+  if constexpr (ELEMS >= 4) {
+#pragma unroll
+    for (int i = 0; i < ELEMS; i += 4) {
+      float a0 = v[i + 0] + v[i + 2];
+      float b0 = v[i + 0] - v[i + 2];
+      float a1 = v[i + 1] + v[i + 3];
+      float b1 = v[i + 1] - v[i + 3];
+      v[i + 0] = a0;
+      v[i + 1] = a1;
+      v[i + 2] = b0;
+      v[i + 3] = b1;
+    }
+  }
+  if constexpr (ELEMS >= 8) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float a = v[i] + v[i + 4];
+      float b = v[i] - v[i + 4];
+      v[i] = a;
+      v[i + 4] = b;
+    }
+  }
+#pragma unroll
+  for (int d = 1; d < 64; d <<= 1) {
+    const bool hi = (lane & d) != 0;
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+      float o = __shfl_xor_sync(~0ULL, v[i], d);
+      v[i] = hi ? (o - v[i]) : (v[i] + o);
+    }
+  }
+}
+
+template <int P, bool INVERSE>
+__global__ void __launch_bounds__(64)
+    c550_hadamard_k1_bf16_kernel(const __maca_bfloat16* __restrict__ x,
+                                 const int8_t* __restrict__ sign,
+                                 __maca_bfloat16* __restrict__ out,
+                                 int64_t num_rows) {
+  constexpr int ELEMS = P / 64;
+  const int64_t row = blockIdx.x;
+  if (row >= num_rows) return;
+  const int lane = threadIdx.x;
+  const float scale = rsqrtf(static_cast<float>(P));
+  const __maca_bfloat16* x_row = x + row * P;
+  __maca_bfloat16* out_row = out + row * P;
+
+  float v[ELEMS];
+  const int base = lane * ELEMS;
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    float val = __bfloat162float(x_row[base + i]);
+    if constexpr (!INVERSE) {
+      val *= static_cast<float>(sign[base + i]);
+    }
+    v[i] = val;
+  }
+  fwht_wave64_inplace<ELEMS>(v, lane);
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    float r = v[i] * scale;
+    if constexpr (INVERSE) {
+      r *= static_cast<float>(sign[base + i]);
+    }
+    out_row[base + i] = __float2bfloat16(r);
+  }
+}
+
+template <int P, bool INVERSE>
+__global__ void __launch_bounds__(256)
+    c550_composite_hadamard_bf16_kernel(const __maca_bfloat16* __restrict__ x,
+                                        const int8_t* __restrict__ sign,
+                                        const float* __restrict__ hk,
+                                        __maca_bfloat16* __restrict__ out,
+                                        int64_t num_rows, int32_t K,
+                                        int32_t rows_per_cta) {
+  constexpr int ELEMS = P / 64;
+  const int64_t row_start = static_cast<int64_t>(blockIdx.x) * rows_per_cta;
+  if (row_start >= num_rows) return;
+  const int64_t row_end = (row_start + rows_per_cta < num_rows)
+                              ? (row_start + rows_per_cta)
+                              : num_rows;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 6;
+  const int lane = tid & 63;
+  const int H = K * P;
+  const float scale = rsqrtf(static_cast<float>(H));
+  const int k_pad = ((K + 15) / 16) * 16;
+  const int k_stride = k_pad + 4;  // 8-byte aligned, odd uint2 stride
+
+  extern __shared__ uint16_t smem_u16[];
+  uint16_t* sX_t = smem_u16;
+  uint16_t* sHK = smem_u16 + static_cast<size_t>(P) * k_stride;
+
+  // Cooperatively stage H_K once per CTA (reused across rows_per_cta rows).
+  const int hk_total = k_pad * k_stride;
+  for (int i = tid; i < hk_total; i += 256) {
+    int ob = i / k_stride;
+    int ib = i - ob * k_stride;
+    uint16_t v = 0u;
+    if (ob < K && ib < K) {
+      v = f32_to_bf16_rn(INVERSE ? hk[ob * K + ib] : hk[ib * K + ob]);
+    }
+    sHK[i] = v;
+  }
+
+  // Zero-pad trailing K..k_pad columns of sX_t once per CTA.
+  const int pad_cols = k_pad - K;
+  if (pad_cols > 0) {
+    const int pad_total = P * pad_cols;
+    for (int i = tid; i < pad_total; i += 256) {
+      int pos = i / pad_cols;
+      int ib = K + (i - pos * pad_cols);
+      sX_t[pos * k_stride + ib] = 0u;
+    }
+  }
+
+  const int grp = lane >> 4;
+  const int m_row = lane & 15;
+  const int n_ob_tiles = k_pad >> 4;
+  constexpr int n_p_tiles = P >> 4;
+  const int k_tiles = k_pad >> 4;
+  const int total_tiles = n_ob_tiles * n_p_tiles;
+
+  for (int64_t row = row_start; row < row_end; ++row) {
+    if (row > row_start) {
+      __syncthreads();
+    }
+    // Phase 1: Wave64 register-only H_P across all K blocks -> transpose BF16.
+    const __maca_bfloat16* x_row = x + row * H;
+    for (int b = wid; b < K; b += 4) {
+      float v[ELEMS];
+      const int block_base = b * P + lane * ELEMS;
+      if constexpr (ELEMS == 2) {
+        uint32_t raw = *reinterpret_cast<const uint32_t*>(x_row + block_base);
+        const __maca_bfloat16* xb =
+            reinterpret_cast<const __maca_bfloat16*>(&raw);
+        v[0] = __bfloat162float(xb[0]);
+        v[1] = __bfloat162float(xb[1]);
+      } else if constexpr (ELEMS == 4) {
+        uint2 raw = *reinterpret_cast<const uint2*>(x_row + block_base);
+        const __maca_bfloat16* xb =
+            reinterpret_cast<const __maca_bfloat16*>(&raw);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(xb[i]);
+      } else if constexpr (ELEMS == 8) {
+        uint4 raw = *reinterpret_cast<const uint4*>(x_row + block_base);
+        const __maca_bfloat16* xb =
+            reinterpret_cast<const __maca_bfloat16*>(&raw);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = __bfloat162float(xb[i]);
+      } else {
+        v[0] = __bfloat162float(x_row[block_base]);
+      }
+      if constexpr (!INVERSE) {
+#pragma unroll
+        for (int i = 0; i < ELEMS; ++i) {
+          v[i] *= static_cast<float>(sign[block_base + i]);
+        }
+      }
+      fwht_wave64_inplace<ELEMS>(v, lane);
+      const int pos0 = lane * ELEMS;
+#pragma unroll
+      for (int i = 0; i < ELEMS; ++i) {
+        sX_t[(pos0 + i) * k_stride + b] = f32_to_bf16_rn(v[i]);
+      }
+    }
+    __syncthreads();
+
+    // Phase 2: Wave64 BF16 MMA C[ob, pos] = sum_ib sHK[ob, ib] * sX_t[pos, ib].
+    uint16_t* out_row = reinterpret_cast<uint16_t*>(out + row * H);
+    for (int t = wid; t < total_tiles; t += 4) {
+      const int ob_tile = t / n_p_tiles;
+      const int p_tile = t - ob_tile * n_p_tiles;
+      const int ob_base = ob_tile * 16;
+      const int p_base = p_tile * 16;
+
+      float32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (int kt = 0; kt < k_tiles; ++kt) {
+        const int koff = kt * 16 + grp * 4;
+        uint2 a_u = *reinterpret_cast<const uint2*>(
+            &sX_t[(p_base + m_row) * k_stride + koff]);
+        uint2 b_u = *reinterpret_cast<const uint2*>(
+            &sHK[(ob_base + m_row) * k_stride + koff]);
+        bfloat16x4_vec a_vec = *reinterpret_cast<bfloat16x4_vec*>(&a_u);
+        bfloat16x4_vec b_vec = *reinterpret_cast<bfloat16x4_vec*>(&b_u);
+        acc = __builtin_mxc_mma_16x16x16bf16(a_vec, b_vec, acc);
+      }
+
+      const int ob = ob_base + m_row;
+      if (ob < K) {
+        const int pos0 = p_base + grp * 4;
+        uint2 out_u;
+        uint16_t* op = reinterpret_cast<uint16_t*>(&out_u);
+        if constexpr (INVERSE) {
+          const uint32_t s_pack =
+              *reinterpret_cast<const uint32_t*>(sign + ob * P + pos0);
+          const int8_t* sp = reinterpret_cast<const int8_t*>(&s_pack);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            op[j] = f32_to_bf16_rn(acc[j] * scale * static_cast<float>(sp[j]));
+          }
+        } else {
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            op[j] = f32_to_bf16_rn(acc[j] * scale);
+          }
+        }
+        *reinterpret_cast<uint2*>(out_row + ob * P + pos0) = out_u;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Reusable Wave64 GPT-J RoPE + Per-32-Dim Symmetric INT8 Quant + Paged Insert
+// for 576B block-segregated int8_ds_mla caches (512 values + 16 fp32 scales).
+// ============================================================================
+template <bool CS_BF16, bool POS_I32, bool SLOT_I32>
+__global__ void __launch_bounds__(64) c550_kv_rope_quant_insert_int8_kernel(
+    const __maca_bfloat16* __restrict__ kv, int64_t kv_stride0,
+    const void* __restrict__ positions, const void* __restrict__ cos_sin_cache,
+    int64_t cs_stride0, int8_t* __restrict__ k_cache,
+    const void* __restrict__ slot_mapping, int64_t kv_block_stride,
+    int32_t block_size, int32_t compress_ratio, int32_t num_tokens) {
+  const int token_idx = blockIdx.x;
+  if (token_idx >= num_tokens) return;
+  const int64_t slot_id =
+      SLOT_I32 ? static_cast<int64_t>(
+                     reinterpret_cast<const int32_t*>(slot_mapping)[token_idx])
+               : reinterpret_cast<const int64_t*>(slot_mapping)[token_idx];
+  if (slot_id < 0) return;
+
+  const int lane = threadIdx.x;  // 0..63, 8 dims per lane -> 512 dims total
+  const int64_t block_idx = slot_id / block_size;
+  const int32_t pos_in_block =
+      static_cast<int32_t>(slot_id - block_idx * block_size);
+
+  const uint4 raw = *reinterpret_cast<const uint4*>(
+      kv + static_cast<int64_t>(token_idx) * kv_stride0 + lane * 8);
+  const __maca_bfloat16* kb = reinterpret_cast<const __maca_bfloat16*>(&raw);
+  float x[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    x[i] = __bfloat162float(kb[i]);
+  }
+
+  // Last 64 dims (lanes 56..63, 4 GPT-J pairs per lane) receive RoPE.
+  if (lane >= 56) {
+    int64_t pos =
+        POS_I32 ? static_cast<int64_t>(
+                      reinterpret_cast<const int32_t*>(positions)[token_idx])
+                : reinterpret_cast<const int64_t*>(positions)[token_idx];
+    if (compress_ratio > 1) {
+      pos = (pos / compress_ratio) * compress_ratio;
+    }
+    const int cs_pair_base = (lane - 56) * 4;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      float c, s;
+      if constexpr (CS_BF16) {
+        const __maca_bfloat16* cs_row =
+            reinterpret_cast<const __maca_bfloat16*>(cos_sin_cache) +
+            pos * cs_stride0;
+        c = __bfloat162float(cs_row[cs_pair_base + p]);
+        s = __bfloat162float(cs_row[32 + cs_pair_base + p]);
+      } else {
+        const float* cs_row =
+            reinterpret_cast<const float*>(cos_sin_cache) + pos * cs_stride0;
+        c = cs_row[cs_pair_base + p];
+        s = cs_row[32 + cs_pair_base + p];
+      }
+      const float ev = x[2 * p];
+      const float od = x[2 * p + 1];
+      x[2 * p] = ev * c - od * s;
+      x[2 * p + 1] = od * c + ev * s;
+    }
+  }
+
+  // Symmetric per-32-dim INT8 quantization (4 consecutive lanes = 32 dims).
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    amax = fmaxf(amax, fabsf(x[i]));
+  }
+  amax = fmaxf(amax, __shfl_xor_sync(~0ULL, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(~0ULL, amax, 2));
+
+  constexpr float MIN_SCALE = 1.0f / 1073741824.0f;  // 1 / 2^30
+  const float scale = fmaxf(amax / 127.0f, MIN_SCALE);
+
+  uint2 q_pack;
+  int8_t* qb = reinterpret_cast<int8_t*>(&q_pack);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float v = x[i] / scale;
+    const float r = v + ((v >= 0.0f) ? 0.5f : -0.5f);
+    const float cl = fminf(fmaxf(r, -127.0f), 127.0f);
+    qb[i] = static_cast<int8_t>(static_cast<int32_t>(cl));
+  }
+
+  int8_t* page_ptr = k_cache + block_idx * kv_block_stride;
+  int8_t* val_ptr = page_ptr + static_cast<int64_t>(pos_in_block) * 512;
+  *reinterpret_cast<uint2*>(val_ptr + lane * 8) = q_pack;
+  if ((lane & 3) == 0) {
+    float* scale_ptr = reinterpret_cast<float*>(
+        page_ptr + static_cast<int64_t>(block_size) * 512 +
+        static_cast<int64_t>(pos_in_block) * 64);
+    scale_ptr[lane >> 2] = scale;
+  }
+}
+
+}  // namespace
+
+extern "C" int launch_c550_composite_hadamard_bf16(
+    const void* x, const void* sign, const void* hk, void* out,
+    int64_t num_rows, int32_t K, int32_t P, int32_t inverse, void* stream) {
+  if (num_rows <= 0 || K <= 0 || K > 64) return -1;
+  if (P != 64 && P != 128 && P != 256 && P != 512) return -1;
+  mcStream_t st = reinterpret_cast<mcStream_t>(stream);
+  const auto* xp = reinterpret_cast<const __maca_bfloat16*>(x);
+  const auto* sp = reinterpret_cast<const int8_t*>(sign);
+  const auto* hkp = reinterpret_cast<const float*>(hk);
+  auto* op = reinterpret_cast<__maca_bfloat16*>(out);
+  const uint32_t grid = static_cast<uint32_t>(num_rows);
+
+  if (K == 1) {
+    if (inverse) {
+      if (P == 64)
+        c550_hadamard_k1_bf16_kernel<64, true>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+      else if (P == 128)
+        c550_hadamard_k1_bf16_kernel<128, true>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+      else if (P == 256)
+        c550_hadamard_k1_bf16_kernel<256, true>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+      else
+        c550_hadamard_k1_bf16_kernel<512, true>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+    } else {
+      if (P == 64)
+        c550_hadamard_k1_bf16_kernel<64, false>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+      else if (P == 128)
+        c550_hadamard_k1_bf16_kernel<128, false>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+      else if (P == 256)
+        c550_hadamard_k1_bf16_kernel<256, false>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+      else
+        c550_hadamard_k1_bf16_kernel<512, false>
+            <<<grid, 64, 0, st>>>(xp, sp, op, num_rows);
+    }
+    return (mcGetLastError() == mcSuccess) ? 0 : -2;
+  }
+
+  const int k_pad = ((K + 15) / 16) * 16;
+  const int k_stride = k_pad + 4;
+  const size_t smem_bytes =
+      static_cast<size_t>(P + k_pad) * k_stride * sizeof(uint16_t);
+  if (smem_bytes > 48 * 1024) return -1;
+
+  const int32_t rows_per_cta =
+      (num_rows >= 2048) ? 8 : ((num_rows >= 512) ? 4 : 1);
+  const uint32_t grid_k =
+      static_cast<uint32_t>((num_rows + rows_per_cta - 1) / rows_per_cta);
+  if (inverse) {
+    if (P == 64)
+      c550_composite_hadamard_bf16_kernel<64, true>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
+    else if (P == 128)
+      c550_composite_hadamard_bf16_kernel<128, true>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
+    else if (P == 256)
+      c550_composite_hadamard_bf16_kernel<256, true>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
+    else
+      c550_composite_hadamard_bf16_kernel<512, true>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
+  } else {
+    if (P == 64)
+      c550_composite_hadamard_bf16_kernel<64, false>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
+    else if (P == 128)
+      c550_composite_hadamard_bf16_kernel<128, false>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
+    else if (P == 256)
+      c550_composite_hadamard_bf16_kernel<256, false>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
+    else
+      c550_composite_hadamard_bf16_kernel<512, false>
+          <<<grid_k, 256, smem_bytes, st>>>(xp, sp, hkp, op, num_rows, K,
+                                            rows_per_cta);
+  }
+  return (mcGetLastError() == mcSuccess) ? 0 : -2;
+}
+
+extern "C" int launch_c550_kv_rope_quant_insert_int8(
+    const void* kv, int64_t kv_stride0, const void* positions,
+    const void* cos_sin_cache, int64_t cs_stride0, void* k_cache,
+    const void* slot_mapping, int64_t kv_block_stride, int32_t block_size,
+    int32_t compress_ratio, int32_t num_tokens, int32_t cs_is_bf16,
+    int32_t pos_is_i32, int32_t slot_is_i32, void* stream) {
+  if (num_tokens <= 0 || block_size <= 0 || compress_ratio <= 0 ||
+      (kv_stride0 & 7) != 0 || (kv_block_stride & 7) != 0) {
+    return -1;
+  }
+  mcStream_t st = reinterpret_cast<mcStream_t>(stream);
+  const auto* kvp = reinterpret_cast<const __maca_bfloat16*>(kv);
+  auto* kcp = reinterpret_cast<int8_t*>(k_cache);
+  const int mode =
+      (cs_is_bf16 ? 4 : 0) | (pos_is_i32 ? 2 : 0) | (slot_is_i32 ? 1 : 0);
+  switch (mode) {
+    case 0:
+      c550_kv_rope_quant_insert_int8_kernel<false, false, false>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
+      break;
+    case 1:
+      c550_kv_rope_quant_insert_int8_kernel<false, false, true>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
+      break;
+    case 2:
+      c550_kv_rope_quant_insert_int8_kernel<false, true, false>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
+      break;
+    case 3:
+      c550_kv_rope_quant_insert_int8_kernel<false, true, true>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
+      break;
+    case 4:
+      c550_kv_rope_quant_insert_int8_kernel<true, false, false>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
+      break;
+    case 5:
+      c550_kv_rope_quant_insert_int8_kernel<true, false, true>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
+      break;
+    case 6:
+      c550_kv_rope_quant_insert_int8_kernel<true, true, false>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
+      break;
+    case 7:
+      c550_kv_rope_quant_insert_int8_kernel<true, true, true>
+          <<<num_tokens, 64, 0, st>>>(kvp, kv_stride0, positions, cos_sin_cache,
+                                      cs_stride0, kcp, slot_mapping,
+                                      kv_block_stride, block_size,
+                                      compress_ratio, num_tokens);
+      break;
+    default:
+      return -1;
+  }
+  return (mcGetLastError() == mcSuccess) ? 0 : -2;
+}
+
+extern "C" int launch_c550_hc_prenorm_gemm_bf16(
+    const void* x_in, const void* fn_packed, void* mixes_out, void* sqrsum_out,
+    int32_t M, int32_t N, int32_t K, int32_t n_splits, void* stream) {
+  if (M <= 0 || N <= 0 || N > 32 || K <= 0 || (K & 127) != 0 || n_splits <= 0) {
+    return -1;
+  }
+  mcStream_t st = reinterpret_cast<mcStream_t>(stream);
+  const auto* xp = reinterpret_cast<const __maca_bfloat16*>(x_in);
+  const auto* fp = reinterpret_cast<const uint2*>(fn_packed);
+  auto* mp = reinterpret_cast<float*>(mixes_out);
+  auto* sp = reinterpret_cast<float*>(sqrsum_out);
+  if (M <= 32) {
+    dim3 grid((M + 15) / 16, n_splits);
+    c550_hc_prenorm_gemm_bf16_kernel<1>
+        <<<grid, 256, 0, st>>>(xp, fp, mp, sp, M, N, K, n_splits);
+  } else {
+    dim3 grid((M + 31) / 32, n_splits);
+    c550_hc_prenorm_gemm_bf16_kernel<2>
+        <<<grid, 256, 0, st>>>(xp, fp, mp, sp, M, N, K, n_splits);
+  }
+  return (mcGetLastError() == mcSuccess) ? 0 : -2;
 }

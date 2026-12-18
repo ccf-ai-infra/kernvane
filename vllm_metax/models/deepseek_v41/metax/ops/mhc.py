@@ -90,6 +90,7 @@ def mhc_pre_delayed_overlap(
         MHC_PRE_NORM_KERNEL,
         compute_mhc_pre_num_splits,
     )
+    from vllm_metax.ops.c550_prefill_ops import try_hc_prenorm_gemm_bf16_c550
     from vllm_metax.utils.deep_gemm import tf32_hc_prenorm_gemm
 
     n, hc, hidden = residual.shape
@@ -146,7 +147,8 @@ def mhc_pre_delayed_overlap(
         epilogue(split_mode="input")
     stream.wait_stream(main)
     with torch.cuda.stream(stream):
-        tf32_hc_prenorm_gemm(x, fn, mix, sqr, splits)
+        if not try_hc_prenorm_gemm_bf16_c550(x, fn, mix, sqr, splits):
+            tf32_hc_prenorm_gemm(x, fn, mix, sqr, splits)
         epilogue(split_mode="stats")
     for tensor in (x, mix, sqr):
         tensor.record_stream(stream)

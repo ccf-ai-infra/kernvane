@@ -55,6 +55,7 @@ _LIB_TRIED: bool = False
 _DEVICE_IS_C550: dict[int, bool] = {}
 _FN_PACKED_CACHE: dict[int, tuple[weakref.ref, int, torch.Tensor]] = {}
 _FN_PACKED_CACHE_LIMIT = 256
+_FN_PRENORM_PACKED_CACHE: dict[int, tuple[weakref.ref, int, torch.Tensor]] = {}
 _BITMAP_SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
 _SP_PACKED_SCRATCH: dict[int, torch.Tensor] = {}
 
@@ -369,6 +370,73 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # stream
     ]
     lib.launch_c550_unpack_int8_moe.restype = ctypes.c_int
+
+    if hasattr(lib, "launch_c550_gather_int8_576_bf16"):
+        lib.launch_c550_gather_int8_576_bf16.argtypes = [
+            ctypes.c_void_p,  # out
+            ctypes.c_void_p,  # k_cache
+            ctypes.c_void_p,  # seq_lens
+            ctypes.c_void_p,  # gather_lens (nullable)
+            ctypes.c_void_p,  # block_table
+            ctypes.c_int64,  # out_stride0
+            ctypes.c_int64,  # out_stride1
+            ctypes.c_int64,  # block_stride_bytes
+            ctypes.c_int64,  # bt_stride0
+            ctypes.c_int32,  # bt_cols
+            ctypes.c_int32,  # cache_block_size
+            ctypes.c_int32,  # offset
+            ctypes.c_int32,  # num_reqs
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_c550_gather_int8_576_bf16.restype = ctypes.c_int
+
+    if hasattr(lib, "launch_c550_composite_hadamard_bf16"):
+        lib.launch_c550_composite_hadamard_bf16.argtypes = [
+            ctypes.c_void_p,  # x
+            ctypes.c_void_p,  # sign
+            ctypes.c_void_p,  # hk
+            ctypes.c_void_p,  # out
+            ctypes.c_int64,  # num_rows
+            ctypes.c_int32,  # K
+            ctypes.c_int32,  # P
+            ctypes.c_int32,  # inverse
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_c550_composite_hadamard_bf16.restype = ctypes.c_int
+
+    if hasattr(lib, "launch_c550_kv_rope_quant_insert_int8"):
+        lib.launch_c550_kv_rope_quant_insert_int8.argtypes = [
+            ctypes.c_void_p,  # kv
+            ctypes.c_int64,  # kv_stride0
+            ctypes.c_void_p,  # positions
+            ctypes.c_void_p,  # cos_sin_cache
+            ctypes.c_int64,  # cs_stride0
+            ctypes.c_void_p,  # k_cache
+            ctypes.c_void_p,  # slot_mapping
+            ctypes.c_int64,  # kv_block_stride
+            ctypes.c_int32,  # block_size
+            ctypes.c_int32,  # compress_ratio
+            ctypes.c_int32,  # num_tokens
+            ctypes.c_int32,  # cs_is_bf16
+            ctypes.c_int32,  # pos_is_i32
+            ctypes.c_int32,  # slot_is_i32
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_c550_kv_rope_quant_insert_int8.restype = ctypes.c_int
+
+    if hasattr(lib, "launch_c550_hc_prenorm_gemm_bf16"):
+        lib.launch_c550_hc_prenorm_gemm_bf16.argtypes = [
+            ctypes.c_void_p,  # x_in
+            ctypes.c_void_p,  # fn_packed
+            ctypes.c_void_p,  # mixes_out
+            ctypes.c_void_p,  # sqrsum_out
+            ctypes.c_int32,  # M
+            ctypes.c_int32,  # N
+            ctypes.c_int32,  # K
+            ctypes.c_int32,  # n_splits
+            ctypes.c_void_p,  # stream
+        ]
+        lib.launch_c550_hc_prenorm_gemm_bf16.restype = ctypes.c_int
     return lib
 
 
@@ -1036,3 +1104,288 @@ def sp_reduce_scatter_bf16(x_full: torch.Tensor, tp_group: Any) -> torch.Tensor:
     out = torch.empty((shard_rows, x_c.shape[1]), dtype=x_c.dtype, device=x_c.device)
     torch.distributed.reduce_scatter_tensor(out, x_c, group=tp_group.device_group)
     return out
+
+
+def try_gather_int8_576_bf16_c550(
+    out: torch.Tensor,
+    k_cache: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor | None,
+    block_table: torch.Tensor,
+    block_size: int,
+    offset: int,
+) -> bool:
+    """Run native Wave64 576B INT8 KV gather+dequant for DeepSeek-V4(.1) prefill."""
+    if not is_c550_fast_prefill_ops_enabled():
+        return False
+    if (
+        not out.is_cuda
+        or out.dtype != torch.bfloat16
+        or out.dim() != 3
+        or out.shape[2] != 512
+        or out.stride(2) != 1
+        or (out.stride(1) & 7) != 0
+        or (out.stride(0) & 7) != 0
+        or not k_cache.is_cuda
+        or k_cache.element_size() != 1
+        or (k_cache.stride(0) & 7) != 0
+        or not seq_lens.is_cuda
+        or seq_lens.dtype != torch.int32
+        or not seq_lens.is_contiguous()
+        or not block_table.is_cuda
+        or block_table.dtype != torch.int32
+        or block_table.dim() != 2
+        or block_table.stride(1) != 1
+        or block_size <= 0
+    ):
+        return False
+    if gather_lens is not None and (
+        not gather_lens.is_cuda
+        or gather_lens.dtype != torch.int32
+        or not gather_lens.is_contiguous()
+    ):
+        return False
+    num_reqs = int(seq_lens.shape[0])
+    if num_reqs == 0:
+        return True
+    lib = get_prefill_ops_lib()
+    if lib is None or not hasattr(lib, "launch_c550_gather_int8_576_bf16"):
+        return False
+    stream_ptr = int(torch.cuda.current_stream(out.device).cuda_stream)
+    rc = lib.launch_c550_gather_int8_576_bf16(
+        out.data_ptr(),
+        k_cache.data_ptr(),
+        seq_lens.data_ptr(),
+        gather_lens.data_ptr() if gather_lens is not None else 0,
+        block_table.data_ptr(),
+        int(out.stride(0)),
+        int(out.stride(1)),
+        int(k_cache.stride(0)),
+        int(block_table.stride(0)),
+        int(block_table.shape[1]),
+        int(block_size),
+        int(offset),
+        num_reqs,
+        stream_ptr,
+    )
+    return rc == 0
+
+
+def try_composite_hadamard_bf16_c550(
+    x: torch.Tensor,
+    sign: torch.Tensor,
+    hk: torch.Tensor,
+    *,
+    inverse: bool,
+    k: int,
+    p: int,
+) -> torch.Tensor | None:
+    """Run native Wave64 Composite Hadamard D*(H_K kron H_P)/sqrt(N) on C550."""
+    if not (
+        is_c550_fast_prefill_ops_enabled()
+        and _env_flag_enabled("KERNVANE_C550_FAST_HADAMARD", "1")
+    ):
+        return None
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.ndim < 1
+        or p not in (64, 128, 256, 512)
+        or k <= 0
+        or k > 64
+        or x.shape[-1] != k * p
+        or not sign.is_cuda
+        or sign.dtype != torch.int8
+        or sign.shape != (k * p,)
+        or not hk.is_cuda
+        or hk.dtype != torch.float32
+        or hk.shape != (k, k)
+    ):
+        return None
+    k_pad = ((k + 15) // 16) * 16
+    k_stride = k_pad + 4
+    if k > 1 and (p + k_pad) * k_stride * 2 > 48 * 1024:
+        return None
+    lib = get_prefill_ops_lib()
+    if lib is None or not hasattr(lib, "launch_c550_composite_hadamard_bf16"):
+        return None
+    x_2d = x.reshape(-1, k * p)
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    sign_c = sign if sign.is_contiguous() else sign.contiguous()
+    hk_c = hk if hk.is_contiguous() else hk.contiguous()
+    out_2d = torch.empty_like(x_2d)
+    num_rows = int(x_2d.shape[0])
+    if num_rows == 0:
+        return out_2d.reshape(x.shape)
+    stream_ptr = int(torch.cuda.current_stream(x.device).cuda_stream)
+    rc = lib.launch_c550_composite_hadamard_bf16(
+        x_2d.data_ptr(),
+        sign_c.data_ptr(),
+        hk_c.data_ptr(),
+        out_2d.data_ptr(),
+        num_rows,
+        int(k),
+        int(p),
+        1 if inverse else 0,
+        stream_ptr,
+    )
+    if rc != 0:
+        return None
+    return out_2d.reshape(x.shape)
+
+
+def try_kv_rope_quant_insert_int8_c550(
+    kv: torch.Tensor,
+    k_cache_3d: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    block_size: int,
+    compress_ratio: int,
+) -> bool:
+    """Run native Wave64 GPT-J RoPE + per-32 INT8 quant + 576B paged insert."""
+    if not is_c550_fast_prefill_ops_enabled():
+        return False
+    if (
+        not kv.is_cuda
+        or kv.dtype != torch.bfloat16
+        or kv.ndim != 2
+        or kv.shape[1] != 512
+        or kv.stride(1) != 1
+        or (kv.stride(0) & 7) != 0
+        or not k_cache_3d.is_cuda
+        or k_cache_3d.dtype != torch.int8
+        or k_cache_3d.ndim != 3
+        or k_cache_3d.shape[2] != 576
+        or k_cache_3d.stride(2) != 1
+        or k_cache_3d.stride(1) != 576
+        or (k_cache_3d.stride(0) & 7) != 0
+        or not slot_mapping.is_cuda
+        or slot_mapping.dtype not in (torch.int64, torch.int32)
+        or not slot_mapping.is_contiguous()
+        or not positions.is_cuda
+        or positions.dtype not in (torch.int64, torch.int32)
+        or not positions.is_contiguous()
+        or not cos_sin_cache.is_cuda
+        or cos_sin_cache.dtype not in (torch.float32, torch.bfloat16)
+        or cos_sin_cache.ndim != 2
+        or cos_sin_cache.shape[1] < 64
+        or cos_sin_cache.stride(1) != 1
+        or block_size <= 0
+        or compress_ratio <= 0
+    ):
+        return False
+    num_tokens = int(slot_mapping.shape[0])
+    if num_tokens == 0:
+        return True
+    lib = get_prefill_ops_lib()
+    if lib is None or not hasattr(lib, "launch_c550_kv_rope_quant_insert_int8"):
+        return False
+    stream_ptr = int(torch.cuda.current_stream(kv.device).cuda_stream)
+    rc = lib.launch_c550_kv_rope_quant_insert_int8(
+        kv.data_ptr(),
+        int(kv.stride(0)),
+        positions.data_ptr(),
+        cos_sin_cache.data_ptr(),
+        int(cos_sin_cache.stride(0)),
+        k_cache_3d.data_ptr(),
+        slot_mapping.data_ptr(),
+        int(k_cache_3d.stride(0)),
+        int(block_size),
+        int(compress_ratio),
+        num_tokens,
+        1 if cos_sin_cache.dtype == torch.bfloat16 else 0,
+        1 if positions.dtype == torch.int32 else 0,
+        1 if slot_mapping.dtype == torch.int32 else 0,
+        stream_ptr,
+    )
+    return rc == 0
+
+
+def pack_hc_prenorm_fn_bf16_mma(fn: torch.Tensor) -> torch.Tensor:
+    """Pre-pack FP32 ``fn [N, K]`` (``1 <= N <= 32, K % 128 == 0``) for MMA."""
+    hit = _FN_PRENORM_PACKED_CACHE.get(id(fn))
+    if hit is not None:
+        ref, version, cached = hit
+        owner = ref()
+        if owner is fn and version == owner._version:
+            return cached
+    if len(_FN_PRENORM_PACKED_CACHE) >= _FN_PACKED_CACHE_LIMIT:
+        for key in [
+            k for k, (ref, _, _) in _FN_PRENORM_PACKED_CACHE.items() if ref() is None
+        ]:
+            del _FN_PRENORM_PACKED_CACHE[key]
+        while len(_FN_PRENORM_PACKED_CACHE) >= _FN_PACKED_CACHE_LIMIT:
+            del _FN_PRENORM_PACKED_CACHE[next(iter(_FN_PRENORM_PACKED_CACHE))]
+    n_out, k_dim = int(fn.shape[0]), int(fn.shape[1])
+    total_k128 = k_dim // 128
+    fn_pad = torch.zeros((32, k_dim), device=fn.device, dtype=torch.bfloat16)
+    fn_pad[:n_out].copy_(fn.to(torch.bfloat16))
+    packed = (
+        fn_pad.view(2, 16, total_k128, 2, 4, 4, 4)
+        .permute(2, 3, 0, 4, 5, 1, 6)
+        .contiguous()
+    )
+    _FN_PRENORM_PACKED_CACHE[id(fn)] = (weakref.ref(fn), fn._version, packed)
+    return packed
+
+
+def try_hc_prenorm_gemm_bf16_c550(
+    x: torch.Tensor,
+    fn: torch.Tensor,
+    mixes: torch.Tensor,
+    sqrsum: torch.Tensor,
+    n_splits: int,
+) -> bool:
+    """Run native Wave64 Split-K BF16 MMA HC prenorm GEMM + sqrsum on C550."""
+    if not is_c550_mhc_prefill_mma_enabled():
+        return False
+    if (
+        not x.is_cuda
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or fn.ndim != 2
+        or fn.dtype != torch.float32
+        or not fn.is_cuda
+        or not mixes.is_cuda
+        or mixes.dtype != torch.float32
+        or not mixes.is_contiguous()
+        or not sqrsum.is_cuda
+        or sqrsum.dtype != torch.float32
+        or not sqrsum.is_contiguous()
+        or n_splits <= 0
+    ):
+        return False
+    m_dim, k_dim = int(x.shape[0]), int(x.shape[1])
+    n_dim = int(fn.shape[0])
+    if (
+        m_dim <= 0
+        or n_dim <= 0
+        or n_dim > 32
+        or k_dim <= 0
+        or (k_dim & 127) != 0
+        or int(fn.shape[1]) != k_dim
+        or mixes.shape != (n_splits, m_dim, n_dim)
+        or sqrsum.shape != (n_splits, m_dim)
+        or not _is_c550_device(x.device)
+    ):
+        return False
+    lib = get_prefill_ops_lib()
+    if lib is None or not hasattr(lib, "launch_c550_hc_prenorm_gemm_bf16"):
+        return False
+    fn_packed = pack_hc_prenorm_fn_bf16_mma(fn)
+    stream_ptr = int(torch.cuda.current_stream(x.device).cuda_stream)
+    rc = lib.launch_c550_hc_prenorm_gemm_bf16(
+        x.data_ptr(),
+        fn_packed.data_ptr(),
+        mixes.data_ptr(),
+        sqrsum.data_ptr(),
+        m_dim,
+        n_dim,
+        k_dim,
+        int(n_splits),
+        stream_ptr,
+    )
+    return rc == 0

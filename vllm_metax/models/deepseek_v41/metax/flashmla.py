@@ -2,6 +2,8 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import weakref
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -47,6 +49,21 @@ class DeepseekSparseSWAFlashMLABackend(DeepseekSparseSWABackend):
     @staticmethod
     def get_builder_cls() -> type[DeepseekSparseSWAFlashMLAMetadataBuilder]:
         return DeepseekSparseSWAFlashMLAMetadataBuilder
+
+
+_INDICES_ALL_VALID_FALSE_CACHE: dict[tuple[torch.device, int, int], torch.Tensor] = {}
+_SHARED_FLASHMLA_SCHED_CACHE: dict[tuple, tuple[str, weakref.ReferenceType]] = {}
+
+
+def _get_indices_all_valid_false(
+    device: torch.device, batch_size: int, seq_len_q: int
+) -> torch.Tensor:
+    key = (device, batch_size, seq_len_q)
+    buf = _INDICES_ALL_VALID_FALSE_CACHE.get(key)
+    if buf is None:
+        buf = torch.zeros((batch_size, seq_len_q, 1), dtype=torch.bool, device=device)
+        _INDICES_ALL_VALID_FALSE_CACHE[key] = buf
+    return buf
 
 
 class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
@@ -218,13 +235,50 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             assert self.topk_indices_buffer is not None
             block_size = attn_metadata.block_size // self.compress_ratio
             is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
-            global_indices, topk_lens = compute_global_topk_indices_and_lens(
-                self.topk_indices_buffer[:num_decode_tokens],
-                swa_metadata.token_to_req_indices,
-                attn_metadata.block_table[:num_decodes],
-                block_size,
-                is_valid,
-            )
+            global_indices = None
+            topk_cache_key = None
+            topk_cache = None
+            if (
+                self.index_source_layer_id is not None
+                and self.kv_source_layer_id is not None
+                and os.environ.get("KERNVANE_C550_FLASHMLA_TOPK_CACHE", "1") == "1"
+            ):
+                topk_cache = getattr(
+                    attn_metadata, "_c550_decode_global_topk_cache", None
+                )
+                if topk_cache is None:
+                    topk_cache = {}
+                    attn_metadata._c550_decode_global_topk_cache = topk_cache  # type: ignore[attr-defined]
+                topk_cache_key = (
+                    self.index_source_layer_id,
+                    self.kv_source_layer_id,
+                    num_decode_tokens,
+                    num_decodes,
+                    block_size,
+                    int(self.topk_indices_buffer.data_ptr()),
+                    int(attn_metadata.block_table.data_ptr()),
+                )
+                cached_topk = topk_cache.get(topk_cache_key)
+                if (
+                    cached_topk is not None
+                    and cached_topk[0] != self.swa_cache_layer.prefix
+                ):
+                    global_indices, topk_lens = cached_topk[1], cached_topk[2]
+            if global_indices is None:
+                assert swa_metadata.token_to_req_indices is not None
+                global_indices, topk_lens = compute_global_topk_indices_and_lens(
+                    self.topk_indices_buffer[:num_decode_tokens],
+                    swa_metadata.token_to_req_indices,
+                    attn_metadata.block_table[:num_decodes],
+                    block_size,
+                    is_valid,
+                )
+                if topk_cache is not None and topk_cache_key is not None:
+                    topk_cache[topk_cache_key] = (
+                        self.swa_cache_layer.prefix,
+                        global_indices,
+                        topk_lens,
+                    )
             topk_indices = global_indices.view(num_decode_tokens, 1, -1)
 
         swa_indices = swa_metadata.decode_swa_indices
@@ -243,23 +297,72 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             kv_cache = kv_cache.unsqueeze(-2)
 
         # One FlashMLASchedMeta per layer type, shared across all same-type
-        # layers within this decode step. The first forward call per type
-        # triggers the in-kernel planner (allocating tile_scheduler_metadata
-        # and num_splits via PyTorch's graph-aware allocator so CUDA graph
-        # capture reuses the same addresses on replay); subsequent same-type
-        # layers see have_initialized=True and skip the planner.
-        tile_metadata = {
+        # layers within this decode step (even when the hybrid KV manager
+        # places layers into separate SWA metadata groups). On the first layer
+        # of each (compress_ratio, q_shape, swa_block_size, kv_block_size) in
+        # this forward pass, we pick its freshly allocated FlashMLASchedMeta
+        # and store it under a step-scoped key on attn_metadata; subsequent
+        # layers with identical geometry reuse it, cutting get_mla_metadata
+        # planner launches from ~22/step down to 3-4/step.
+        tile_metadata_own = {
             0: swa_metadata.tile_sched_swaonly,
             1: swa_metadata.tile_sched_c1a,
             2: swa_metadata.tile_sched_c2a,
         }[self.compress_ratio]
-        assert tile_metadata is not None, (
+        assert tile_metadata_own is not None, (
             "swa_metadata missing tile_sched entry for "
             f"compress_ratio={self.compress_ratio}; "
             "DeepseekSparseSWAMetadataBuilder.build_tile_scheduler did not "
             "allocate one for this layer type."
         )
+        tile_metadata = tile_metadata_own
+        forward_attn_metadata = get_forward_context().attn_metadata
+        if (
+            isinstance(forward_attn_metadata, dict)
+            and os.environ.get("KERNVANE_C550_FLASHMLA_SCHED_CACHE", "1") == "1"
+        ):
+            replay_start = (
+                swa_metadata.replay_start
+                if getattr(swa_metadata, "has_replay_start", False)
+                else None
+            )
+            sched_key = (
+                id(forward_attn_metadata),
+                self.compress_ratio,
+                int(q.shape[0]),
+                int(q.shape[1]),
+                int(q.shape[2]),
+                int(swa_cache.shape[1]),
+                int(kv_cache.shape[1]) if kv_cache is not None else 0,
+                int(swa_indices.shape[-1]) if swa_indices is not None else 0,
+                int(topk_indices.shape[-1]) if topk_indices is not None else 0,
+                int(getattr(self, "window_size", 0)),
+                int(replay_start.data_ptr()) if replay_start is not None else 0,
+                int(swa_lens.shape[0]) if swa_lens is not None else 0,
+            )
+            cached_entry = _SHARED_FLASHMLA_SCHED_CACHE.get(sched_key)
+            cached_meta = cached_entry[1]() if cached_entry is not None else None
+            # Reuse only when the owner metadata from this step is still live,
+            # already initialized by the first layer, and belongs to another
+            # layer (so re-entering the first layer on a reused dict refreshes).
+            if (
+                cached_entry is not None
+                and cached_meta is not None
+                and getattr(cached_meta, "have_initialized", False)
+                and cached_entry[0] != self.swa_cache_layer.prefix
+            ):
+                tile_metadata = cached_meta  # type: ignore[assignment]
+            else:
+                if len(_SHARED_FLASHMLA_SCHED_CACHE) >= 128:
+                    _SHARED_FLASHMLA_SCHED_CACHE.clear()
+                _SHARED_FLASHMLA_SCHED_CACHE[sched_key] = (
+                    self.swa_cache_layer.prefix,
+                    weakref.ref(tile_metadata_own),
+                )
 
+        indices_all_valid_false = _get_indices_all_valid_false(
+            q.device, q.shape[0], q.shape[1]
+        )
         out, _ = flash_mla_with_kvcache(
             q=q,
             k_cache=swa_cache,
@@ -275,6 +378,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             extra_k_cache=kv_cache if not swa_only else None,
             extra_indices_in_kvcache=topk_indices,
             extra_topk_length=topk_lens,
+            indices_all_valid_per_q=indices_all_valid_false,
             out=output.unsqueeze(1),
         )
 

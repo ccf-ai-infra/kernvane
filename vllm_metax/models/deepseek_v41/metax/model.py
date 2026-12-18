@@ -99,6 +99,8 @@ from vllm_metax.models.deepseek_v41.common.engram import (
 )
 from vllm_metax.models.deepseek_v41.metax.engram import (
     MacaEngram as Engram,
+    _is_kernel_madv_collapse_supported,
+    _is_maca_engram_thp_enabled,
     maca_can_share_engram_tables as can_share_engram_tables,
 )
 from vllm_metax.models.deepseek_v41.common.mm_preprocess import (
@@ -1662,19 +1664,23 @@ class DeepseekV41LLMForCausalLM(
         loaded_params = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
         self.process_weights_after_loading()
         config = self.model.vllm_config
-        if config.engram_config and config.engram_config.use_thp:
-            # Loading weights refills the file cache; release it before MADV_COLLAPSE.
-            model_config = config.model_config
-            drop_checkpoint_cache(
-                model_config.model_weights or model_config.model,
-                revision=model_config.revision,
-                cache_dir=config.load_config.download_dir,
-            )
-            for layer in islice(
-                self.model.layers, self.model.start_layer, self.model.end_layer
-            ):
-                if layer.engram is not None:
-                    layer.engram.embed_tokens.collapse_huge_pages()
+        if config.engram_config and _is_maca_engram_thp_enabled(
+            config.engram_config.use_thp
+        ):
+            if config.engram_config.use_thp:
+                # Loading weights refills the file cache; release it before MADV_COLLAPSE.
+                model_config = config.model_config
+                drop_checkpoint_cache(
+                    model_config.model_weights or model_config.model,
+                    revision=model_config.revision,
+                    cache_dir=config.load_config.download_dir,
+                )
+            if config.engram_config.use_thp or _is_kernel_madv_collapse_supported():
+                for layer in islice(
+                    self.model.layers, self.model.start_layer, self.model.end_layer
+                ):
+                    if layer.engram is not None:
+                        layer.engram.embed_tokens.collapse_huge_pages()
         return loaded_params
 
     def process_weights_after_loading(self) -> None:

@@ -219,6 +219,9 @@ class DeepseekSparseSWAMetadata:
     # window attention may read (SWA bounded replay);
     # zeros when nothing replays.
     replay_start: torch.Tensor | None = None
+    # True only when a non-None replay_start was explicitly supplied for this
+    # step (False when falling back to this builder's per-group zero tensor).
+    has_replay_start: bool = False
     # PCP cache writes use gathered slots; queries use rank-local slots.
     cache_slot_mapping: torch.Tensor | None = None
     cache_positions: torch.Tensor | None = None
@@ -624,6 +627,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
 
         is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
         torch.ge(slot_mapping, 0, out=is_valid_token)
+        has_replay_start = replay_start is not None
         if replay_start is None:
             # Graph captures build without it; their dummy batches replay nothing.
             replay_start = self.no_replay_start
@@ -773,6 +777,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             prefill_left_visible=prefill_left_visible,
             prefill_right_visible=prefill_right_visible,
             replay_start=replay_start,
+            has_replay_start=has_replay_start,
             block_size=self.block_size,
             num_decodes=num_decodes,
             num_prefills=num_prefills,
