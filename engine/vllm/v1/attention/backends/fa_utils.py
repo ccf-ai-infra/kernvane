@@ -80,6 +80,17 @@ def get_flash_attn_version(
     kv_cache_block_size: int | None = None,
     supports_fa4_hd256: bool = False,
 ) -> int | None:
+    if current_platform.is_maca():
+        from vllm_metax.v1.attention.backends.fa_utils import (
+            get_flash_attn_version as _metax_get_flash_attn_version,
+        )
+
+        return _metax_get_flash_attn_version(
+            requires_alibi=requires_alibi,
+            head_size=head_size,
+            head_size_v=head_size_v,
+            has_sinks=has_sinks,
+        )
     if current_platform.is_xpu():
         return 2
     if current_platform.is_rocm():

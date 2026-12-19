@@ -266,7 +266,9 @@ class WorkerWrapperBase:
         self,
         envs_list: list[dict[str, str]],
     ) -> None:
-        envs = envs_list[self.rpc_rank]
+        envs = envs_list[self.rpc_rank].copy()
+        if "CUDA_VISIBLE_DEVICES" in envs:
+            envs.setdefault("MACA_VISIBLE_DEVICES", envs["CUDA_VISIBLE_DEVICES"])
         update_environment_variables(envs)
 
     @instrument(span_name="Worker init")

@@ -211,3 +211,12 @@ class CudaRTLibrary:
     def cudaGetLastError(self) -> int:
         """Return and clear the error pending on this thread."""
         return self.funcs["cudaGetLastError"]()
+
+
+if current_platform.is_maca():
+    from vllm_metax.distributed.device_communicators.cuda_wrapper import (
+        CudaRTLibrary as CudaRTLibrary,  # noqa: F811
+    )
+    from vllm_metax.distributed.device_communicators.cuda_wrapper import (
+        cudaIpcMemHandle_t as cudaIpcMemHandle_t,  # noqa: F811
+    )

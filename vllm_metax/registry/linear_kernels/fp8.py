@@ -8,13 +8,13 @@
 # -----------------------------------------------
 
 import torch
-from vllm.platforms import current_platform
+from vllm.platforms import PlatformEnum, current_platform
 
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
 )
 
-from vllm.model_executor.kernels.linear import register_linear_kernel  # noqa: F401
+from vllm.model_executor.kernels.linear import register_linear_kernel
 
 from vllm_metax.model_executor.layers.quantization import (
     _python_api_ops as mctlass_ops,
@@ -143,8 +143,8 @@ class MctlassFp8BlockScaledMMKernel(CutlassFp8BlockScaledMMKernel):
         )
 
 
-# register_linear_kernel(
-#     kernel_class=MctlassFp8BlockScaledMMKernel,
-#     platform=PlatformEnum.OOT,
-#     kernel_type="fp8_block"
-# )
+register_linear_kernel(
+    kernel_class=MctlassFp8BlockScaledMMKernel,
+    platform=PlatformEnum.OOT,
+    kernel_type="fp8_block",
+)
