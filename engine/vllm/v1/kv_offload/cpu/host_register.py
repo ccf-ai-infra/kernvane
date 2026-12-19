@@ -9,7 +9,10 @@ pure bandwidth optimization: when registration is unavailable the transfers
 still run correctly, just as pageable (slower) copies.
 """
 
+import ctypes
 import functools
+import os
+from pathlib import Path
 
 import torch
 
@@ -25,16 +28,52 @@ def _get_cudart() -> CudaRTLibrary:
     return CudaRTLibrary()
 
 
-def _load_cudart() -> CudaRTLibrary | None:
+def _load_cudart(*, quiet: bool = False) -> CudaRTLibrary | None:
     try:
         return _get_cudart()
     except (AssertionError, AttributeError, OSError):
-        logger.warning(
-            "Could not load the CUDA runtime for host registration; "
-            "the offload region stays pageable",
-            exc_info=True,
-        )
+        if not quiet:
+            logger.warning(
+                "Could not load the CUDA runtime for host registration; "
+                "the offload region stays pageable",
+                exc_info=True,
+            )
         return None
+
+
+@functools.cache
+def _load_mcruntime() -> ctypes.CDLL | None:
+    """Load MetaX MACA runtime (`libmcruntime.so`) for mcHostRegister."""
+    candidates: list[str] = []
+    override = os.environ.get("VLLM_MCRUNTIME_SO_PATH")
+    if override:
+        candidates.append(override)
+    maca_path = os.environ.get("MACA_PATH") or "/opt/maca"
+    candidates.extend(
+        [
+            "libmcruntime.so",
+            str(Path(maca_path) / "lib" / "libmcruntime.so"),
+        ]
+    )
+    for path in candidates:
+        try:
+            lib = ctypes.CDLL(path)
+            if not (
+                hasattr(lib, "mcHostRegister") and hasattr(lib, "mcHostUnregister")
+            ):
+                continue
+            lib.mcHostRegister.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_uint,
+            ]
+            lib.mcHostRegister.restype = ctypes.c_int
+            lib.mcHostUnregister.argtypes = [ctypes.c_void_p]
+            lib.mcHostUnregister.restype = ctypes.c_int
+            return lib
+        except OSError:
+            continue
+    return None
 
 
 def host_register(ptr: int, num_bytes: int) -> bool:
@@ -52,19 +91,40 @@ def host_register(ptr: int, num_bytes: int) -> bool:
         return False
 
     if current_platform.is_cuda_alike():
-        cudart = _load_cudart()
-        if cudart is None:
-            return False
-        result = cudart.cudaHostRegister(ptr, num_bytes)
-        if result != 0:
-            cudart.cudaGetLastError()
-            logger.warning(
-                "cudaHostRegister failed (code=%d) — transfers will still work "
-                "but may be slower (unpinned DMA)",
-                result,
+        cudart = _load_cudart(quiet=True)
+        if cudart is not None:
+            result = cudart.cudaHostRegister(ptr, num_bytes)
+            if result != 0:
+                cudart.cudaGetLastError()
+                logger.warning(
+                    "cudaHostRegister failed (code=%d) — transfers will still work "
+                    "but may be slower (unpinned DMA)",
+                    result,
+                )
+                return False
+            return True
+
+        mcrt = _load_mcruntime()
+        if mcrt is not None:
+            result = mcrt.mcHostRegister(
+                ctypes.c_void_p(ptr),
+                ctypes.c_size_t(num_bytes),
+                ctypes.c_uint(0),
             )
-            return False
-        return True
+            if result != 0:
+                logger.warning(
+                    "mcHostRegister failed (code=%d) — transfers will still work "
+                    "but may be slower (unpinned DMA)",
+                    result,
+                )
+                return False
+            return True
+
+        logger.warning(
+            "Could not load CUDA or MACA runtime for host registration; "
+            "the offload region stays pageable"
+        )
+        return False
 
     if current_platform.is_xpu():
         if not torch.ops._C.xpu_host_register(ptr, num_bytes):
@@ -89,13 +149,19 @@ def host_unregister(ptr: int) -> None:
         return
 
     if current_platform.is_cuda_alike():
-        cudart = _load_cudart()
-        if cudart is None:
+        cudart = _load_cudart(quiet=True)
+        if cudart is not None:
+            result = cudart.cudaHostUnregister(ptr)
+            if result != 0:
+                cudart.cudaGetLastError()
+                logger.warning("cudaHostUnregister failed (code=%d)", result)
             return
-        result = cudart.cudaHostUnregister(ptr)
-        if result != 0:
-            cudart.cudaGetLastError()
-            logger.warning("cudaHostUnregister failed (code=%d)", result)
+
+        mcrt = _load_mcruntime()
+        if mcrt is not None:
+            result = mcrt.mcHostUnregister(ctypes.c_void_p(ptr))
+            if result != 0:
+                logger.warning("mcHostUnregister failed (code=%d)", result)
         return
 
     if current_platform.is_xpu():

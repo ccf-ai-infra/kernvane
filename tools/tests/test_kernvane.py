@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -672,6 +672,119 @@ class KernvaneTest(unittest.TestCase):
         ):
             kernvane._warn_if_kernels_unavailable(info)
         self.assertEqual(buf.getvalue(), "")
+
+    def test_build_native_offload_transfer_config_cpu_and_tiering(self):
+        cpu_cfg = kernvane.build_native_offload_transfer_config(
+            64,
+            eviction_policy="arc",
+            store_threshold=2,
+            engine_id="eng-cpu-1",
+        )
+        self.assertEqual(cpu_cfg["kv_connector"], "OffloadingConnector")
+        self.assertEqual(cpu_cfg["kv_role"], "kv_both")
+        self.assertEqual(cpu_cfg["engine_id"], "eng-cpu-1")
+        extra = cpu_cfg["kv_connector_extra_config"]
+        self.assertEqual(extra["spec_name"], "CPUOffloadingSpec")
+        self.assertEqual(extra["cpu_bytes_to_use"], 64 * (1024**3))
+        self.assertEqual(extra["eviction_policy"], "arc")
+        self.assertEqual(extra["store_threshold"], 2)
+
+        tier_cfg = kernvane.build_native_offload_transfer_config(
+            48,
+            tiering_fs_dir=Path("/tmp/kv_l3"),
+            eviction_policy="lru",
+            engine_id="eng-tier-1",
+        )
+        t_extra = tier_cfg["kv_connector_extra_config"]
+        self.assertEqual(t_extra["spec_name"], "TieringOffloadingSpec")
+        self.assertEqual(t_extra["cpu_bytes_to_use"], 48 * (1024**3))
+        self.assertEqual(len(t_extra["secondary_tiers"]), 1)
+        self.assertEqual(t_extra["secondary_tiers"][0]["type"], "fs")
+        self.assertEqual(t_extra["secondary_tiers"][0]["root_dir"], "/tmp/kv_l3")
+
+        with self.assertRaises(ValueError):
+            kernvane.build_native_offload_transfer_config(0)
+        with self.assertRaises(ValueError):
+            kernvane.build_native_offload_transfer_config(
+                32, tiering_fs_dir="/tmp/kv_l3", store_threshold=2
+            )
+
+    def test_serve_cpu_offload_dry_run_and_mutual_exclusion(self):
+        base_ns = dict(
+            model="/models/sage21",
+            host="127.0.0.1",
+            port=8100,
+            profile="sage21-agent-tp8-fast",
+            dry_run=True,
+            provider=None,
+            mooncake_dram_gb=None,
+            cpu_offload_gb=64,
+            tiering_fs_dir=Path("/tmp/kv_tier"),
+            offload_eviction_policy="lru",
+            offload_store_threshold=0,
+            extra=[],
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            kernvane.serve(argparse.Namespace(**base_ns))
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["profile"], "sage21-agent-tp8-fast")
+        self.assertEqual(
+            payload["kv_transfer_config"]["kv_connector"], "OffloadingConnector"
+        )
+        self.assertEqual(
+            payload["kv_transfer_config"]["kv_connector_extra_config"]["spec_name"],
+            "TieringOffloadingSpec",
+        )
+        cmd = payload["vllm_cmd"]
+        util_idx = cmd.index("--gpu-memory-utilization")
+        self.assertEqual(cmd[util_idx + 1], "0.88")
+        self.assertIn("--kv-transfer-config", cmd)
+
+        # Mutually exclusive with --mooncake-dram-gb
+        conflict = dict(base_ns, mooncake_dram_gb=32)
+        with self.assertRaisesRegex(ValueError, "Do not combine --mooncake-dram-gb"):
+            kernvane.serve(argparse.Namespace(**conflict))
+
+        # --tiering-fs-dir requires --cpu-offload-gb
+        missing_cpu = dict(base_ns, cpu_offload_gb=None)
+        with self.assertRaisesRegex(ValueError, "requires --cpu-offload-gb"):
+            kernvane.serve(argparse.Namespace(**missing_cpu))
+
+        # Cannot combine with explicit --kv-transfer-config
+        explicit_kv = dict(base_ns, extra=["--kv-transfer-config", "{}"])
+        with self.assertRaisesRegex(ValueError, "Do not pass --kv-transfer-config"):
+            kernvane.serve(argparse.Namespace(**explicit_kv))
+
+        # Cannot disable prefix caching
+        no_apc = dict(base_ns, extra=["--no-enable-prefix-caching"])
+        with self.assertRaisesRegex(ValueError, "requires prefix caching"):
+            kernvane.serve(argparse.Namespace(**no_apc))
+
+    def test_offload_shm_cleanup_and_capacity_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shm = Path(tmp)
+            target_a = shm / "vllm_offload_eng123.mmap"
+            target_b = shm / "vllm_offload_eng123.mmap.1"
+            unrelated = shm / "vllm_offload_other.mmap"
+            for p in (target_a, target_b, unrelated):
+                p.write_bytes(b"x")
+
+            removed = kernvane._cleanup_offload_shm("eng123", shm_dir=shm)
+            self.assertEqual(removed, 2)
+            self.assertFalse(target_a.exists())
+            self.assertFalse(target_b.exists())
+            self.assertTrue(unrelated.exists())
+
+            fake_usage = shutil._ntuple_diskusage(
+                total=128 * (1024**3),
+                used=100 * (1024**3),
+                free=28 * (1024**3),
+            )
+            with patch.object(kernvane.shutil, "disk_usage", return_value=fake_usage):
+                kernvane._check_offload_shm_capacity(16, shm_dir=shm)
+                with self.assertRaisesRegex(ValueError, "available"):
+                    kernvane._check_offload_shm_capacity(64, shm_dir=shm)
 
 
 if __name__ == "__main__":

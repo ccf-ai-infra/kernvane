@@ -394,6 +394,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     kv_bytes_per_chunk=self.kv_bytes_per_chunk,
                     cpu_page_size=self.cpu_page_size_per_worker,
                 )
+                # Workers initialize SharedOffloadRegion before the scheduler
+                # joins it. Once the scheduler has mapped the existing region,
+                # unlink the /dev/shm pathnames so abrupt signals (SIGTERM /
+                # SIGKILL) never leave orphaned multi-GB shm files behind.
+                if not scheduler_mmap._creator:
+                    scheduler_mmap.unlink_backing_files()
                 self._scheduler_mmap = scheduler_mmap
 
                 # Create primary tier (CPU-based)

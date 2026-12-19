@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import atexit
 import contextlib
 import ctypes
 import errno
@@ -193,9 +194,13 @@ class SharedOffloadRegion:
                 barriers_remaining -= 1
                 barrier()
                 if self._creator:
-                    self._unlink()
-                    self._creator = False
-                    logger.info("Unlinked mmap file %s", self.mmap_path)
+                    self.unlink_backing_files()
+            elif self._creator:
+                # Without a barrier (e.g. TieringOffloadingSpec where the
+                # scheduler joins later), ensure the creator unlinks /dev/shm
+                # backing files if the process exits without cleanup().
+                self._atexit_cb = self._make_atexit_unlinker()
+                atexit.register(self._atexit_cb)
             if populate_shard is not None:
                 populate_write_fn = _get_populate_write_fn(self.mmap_obj)
                 index, count = populate_shard
@@ -279,10 +284,33 @@ class SharedOffloadRegion:
             if address != base + offset:
                 raise OSError(ctypes.get_errno(), f"Failed to map {path}")
 
+    def _make_atexit_unlinker(self) -> Callable[[], None]:
+        paths = tuple(path for path, _, _ in self._segments)
+
+        def _cleanup_paths() -> None:
+            for path in paths:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+
+        return _cleanup_paths
+
+    def _cancel_atexit_unlinker(self) -> None:
+        cb = getattr(self, "_atexit_cb", None)
+        if cb is not None:
+            atexit.unregister(cb)
+            self._atexit_cb = None
+
     def _unlink(self) -> None:
         for path, _, _ in self._segments:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)
+        self._cancel_atexit_unlinker()
+
+    def unlink_backing_files(self) -> None:
+        """Unlink /dev/shm segment pathnames while open mappings stay valid."""
+        self._unlink()
+        self._creator = False
+        logger.info("Unlinked mmap file %s", self.mmap_path)
 
     def iter_worker_slot_ranges(self) -> Iterator[tuple[int, int]]:
         """Yield this worker's slots as page-aligned (offset, length) ranges."""
