@@ -1,7 +1,8 @@
 # Kernvane Agent & Engineering Guide
 
 Kernvane is a MetaX C550/MACA inference performance engineering repository
-bundling a pinned vLLM engine (`engine/`) and the MetaX backend (`vllm_metax/`).
+maintaining the vLLM engine in-tree (`engine/vllm/`) alongside the MetaX
+backend (`vllm_metax/`).
 
 ## Required Reading by Task
 
@@ -39,13 +40,25 @@ benchmarks:
 5. **Coherent P2P allocations**: cross-GPU signal buffers on C550 require
    `mcExtMallocWithFlags(..., mcDeviceMallocFinegrained)`.
 
+## Code Placement & Architecture Policy
+
+- **Edit `engine/vllm/` directly** for core engine, scheduler, KV-cache,
+  attention, and model-level features or bugfixes — `engine/vllm/` is maintained
+  in-tree in Kernvane.
+- **No new monkey patches under `vllm_metax/patch/`**: runtime monkey patching
+  of `engine/vllm/` is banned (ratchet-enforced by
+  `tools/pre_commit/check_no_new_monkey_patches.py`). When migrating legacy
+  patches into `engine/vllm/`, delete the patch file and shrink
+  `LEGACY_PATCH_ALLOWLIST`.
+- **Place reusable MetaX/C550 native kernels & hardware backends in
+  `vllm_metax/ops/`** (with strict shape/dtype guards, `hasattr` stale-`.so`
+  fallbacks, and independent environment switches) and call them explicitly from
+  `engine/vllm/` or `vllm_metax/`.
+
 ## Pull Request & Code Quality Rules
 
 - Check open PRs and recent commits before implementing to avoid duplicate work
   or merge conflicts.
-- Keep `engine/` changes minimal; prefer `vllm_metax/` OOT registrations,
-  `vllm_metax/ops/`, or targeted patches with strict shape/dtype guards and
-  independent environment switches.
 - Run `ruff check`, `ruff format`, `clang-format` (on `.cu`/`.cuh`/`.cpp`),
   `typos`, and unit/GPU parity tests on all changed files before pushing.
 - Include apples-to-apples A/B benchmark numbers and accuracy checks in
