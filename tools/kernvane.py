@@ -32,6 +32,30 @@ PRIVATE_REQUIREMENTS = "maca_private.txt"
 CONSTRAINTS = "kernvane-constraints.txt"
 PROVIDERS = {"precompiled": "1", "source": "0"}
 PRIVATE_MARKERS = ("+metax", "+maca")
+EXPERIMENT_LOG = ROOT / "docs" / "developing" / "experiments.jsonl"
+EXPERIMENT_VERDICTS = ("keep", "drop", "blocked", "wip")
+ENV_FINGERPRINT_PACKAGES = (
+    "torch",
+    "vllm",
+    "vllm-metax",
+    "kernvane-kernels",
+    "mcoplib",
+    "triton",
+)
+PRIVATE_LEAK_PATTERNS = (
+    (
+        "private IPv4 address",
+        re.compile(
+            r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+            r"|192\.168\.\d{1,3}\.\d{1,3}"
+            r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+        ),
+    ),
+    (
+        "local filesystem path",
+        re.compile(r"(?<!\w)/(?:Users|home|workspace|data|root)/[^\s\"']+"),
+    ),
+)
 
 
 def git(*args):
@@ -1173,6 +1197,250 @@ def serve(args):
                     master_proc.kill()
 
 
+def _safe_git_sha() -> str | None:
+    try:
+        return subprocess.check_output(
+            ("git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _probe_mx_smi() -> dict[str, object]:
+    """Return sanitized GPU count, availability, model, and driver version."""
+    info: dict[str, object] = {
+        "model": None,
+        "count": 0,
+        "available": 0,
+        "driver": None,
+    }
+    if not shutil.which("mx-smi"):
+        return info
+    try:
+        out = subprocess.check_output(
+            ("mx-smi",),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return info
+
+    models = re.findall(r"\|\s*\d+\s+(MetaX\s+[A-Za-z0-9_-]+)\s*\|", out)
+    if models:
+        info["model"] = models[0].strip()
+        info["count"] = len(models)
+    available = len(re.findall(r"\|\s*Available\s*\|", out))
+    info["available"] = available
+
+    driver_match = re.search(
+        r"(?:Driver|MXC)\s+Version\s*[:|]?\s*([0-9]+(?:\.[0-9A-Za-z_-]+)+)",
+        out,
+        re.IGNORECASE,
+    )
+    if driver_match:
+        info["driver"] = driver_match.group(1)
+    else:
+        try:
+            ver_out = subprocess.check_output(
+                ("mx-smi", "--show-version"),
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            m = re.search(
+                r"(?:Driver|MXC)\s+Version\s*[:|]?\s*([0-9]+(?:\.[0-9A-Za-z_-]+)+)",
+                ver_out,
+                re.IGNORECASE,
+            )
+            if m:
+                info["driver"] = m.group(1)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+    return info
+
+
+def _probe_maca_version() -> str | None:
+    maca_path = os.environ.get("MACA_PATH") or "/opt/maca"
+    version_file = Path(maca_path) / "Version.txt"
+    if version_file.is_file():
+        try:
+            for line in version_file.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if ":" in stripped:
+                    stripped = stripped.split(":", 1)[1].strip()
+                if stripped:
+                    return stripped
+        except OSError:
+            pass
+    if shutil.which("mxcc"):
+        try:
+            out = subprocess.check_output(
+                ("mxcc", "--version"),
+                text=True,
+                stderr=subprocess.STDOUT,
+                timeout=5,
+            )
+            m = re.search(r"(\d+\.\d+(?:\.\d+)+)", out)
+            if m:
+                return m.group(1)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def _probe_nic_class(ib_root: Path = Path("/sys/class/infiniband")) -> str:
+    """Classify host RDMA NIC without exposing device names, GUIDs, or IPs."""
+    if not ib_root.is_dir():
+        return "unknown" if sys.platform != "linux" else "none"
+    try:
+        entries = sorted(p for p in ib_root.iterdir() if p.is_dir())
+    except OSError:
+        return "unknown"
+    if not entries:
+        return "none"
+    saw_roce = False
+    for dev in entries:
+        name = dev.name.lower()
+        link_layer_file = dev / "ports" / "1" / "link_layer"
+        link_layer = ""
+        if link_layer_file.is_file():
+            try:
+                link_layer = link_layer_file.read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                link_layer = ""
+        if "mlx5" in name and link_layer != "ethernet":
+            return "ib_mlx5"
+        if "bnxt" in name or "roce" in name or link_layer == "ethernet":
+            saw_roce = True
+    return "roce" if saw_roce else "other_rdma"
+
+
+def _probe_packages() -> dict[str, str | None]:
+    pkgs: dict[str, str | None] = {}
+    for pkg in ENV_FINGERPRINT_PACKAGES:
+        try:
+            pkgs[pkg] = importlib_metadata.version(pkg)
+        except PackageNotFoundError:
+            pkgs[pkg] = None
+    return pkgs
+
+
+def env_check() -> dict[str, object]:
+    """Collect a sanitized hardware and software fingerprint safe for logs/PRs."""
+    return {
+        "git_sha": _safe_git_sha(),
+        "python": (
+            f"{sys.version_info.major}.{sys.version_info.minor}"
+            f".{sys.version_info.micro}"
+        ),
+        "cpu_count": os.cpu_count(),
+        "gpu": _probe_mx_smi(),
+        "maca": _probe_maca_version(),
+        "nic_class": _probe_nic_class(),
+        "packages": _probe_packages(),
+    }
+
+
+def validate_sanitized_text(field_name: str, value: str) -> None:
+    """Reject private IPs or local host paths before writing to tracked logs."""
+    for label, pattern in PRIVATE_LEAK_PATTERNS:
+        if pattern.search(value):
+            raise ValueError(
+                f"Field '{field_name}' contains a disallowed {label}; "
+                "sanitize it before writing to the repository."
+            )
+
+
+def record_experiment(
+    *,
+    model: str,
+    profile: str,
+    topic: str,
+    change: str,
+    baseline: str,
+    result: str,
+    verdict: str,
+    reason: str,
+    accuracy: str = "n/a",
+    mxkw_errors: int = 0,
+    ref: str = "",
+    date: str | None = None,
+    git_sha: str | None = None,
+    probe_env: bool = True,
+    env_override: dict[str, object] | None = None,
+    output_path: Path = EXPERIMENT_LOG,
+) -> dict[str, object]:
+    """Validate and append a sanitized experiment record to JSONL."""
+    if verdict not in EXPERIMENT_VERDICTS:
+        raise ValueError(
+            f"Unsupported verdict {verdict!r}; expected one of {EXPERIMENT_VERDICTS}."
+        )
+    if mxkw_errors < 0:
+        raise ValueError("--mxkw-errors must be non-negative.")
+
+    text_fields = {
+        "model": model,
+        "profile": profile,
+        "topic": topic,
+        "change": change,
+        "baseline": baseline,
+        "result": result,
+        "accuracy": accuracy,
+        "reason": reason,
+        "ref": ref,
+    }
+    for name, val in text_fields.items():
+        validate_sanitized_text(name, val)
+
+    if env_override is not None:
+        env_summary = env_override
+    elif probe_env:
+        fp = env_check()
+        gpu = fp["gpu"]
+        assert isinstance(gpu, dict)
+        pkgs = fp["packages"]
+        assert isinstance(pkgs, dict)
+        env_summary = {
+            "gpu_model": gpu.get("model"),
+            "gpu_count": gpu.get("count"),
+            "driver": gpu.get("driver"),
+            "maca": fp.get("maca"),
+            "nic_class": fp.get("nic_class"),
+            "torch": pkgs.get("torch"),
+            "vllm": pkgs.get("vllm"),
+        }
+    else:
+        env_summary = {}
+
+    entry: dict[str, object] = {
+        "date": date or time.strftime("%Y-%m-%d"),
+        "git_sha": git_sha or _safe_git_sha(),
+        "env": env_summary,
+        "model": model,
+        "profile": profile,
+        "topic": topic,
+        "change": change,
+        "baseline": baseline,
+        "result": result,
+        "accuracy": accuracy,
+        "mxkw_errors": mxkw_errors,
+        "verdict": verdict,
+        "reason": reason,
+    }
+    if ref:
+        entry["ref"] = ref
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
@@ -1195,6 +1463,81 @@ def main():
         "env", help="Create an environment over this image runtime."
     )
     env_parser.add_argument("--output", type=Path, required=True)
+    env_check_parser = sub.add_parser(
+        "env-check",
+        help="Print a sanitized hardware and software fingerprint for benchmarks/PRs.",
+    )
+    env_check_parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Print single-line JSON instead of indented JSON.",
+    )
+    record_parser = sub.add_parser(
+        "record-exp",
+        help="Append a sanitized A/B experiment record to docs/developing/experiments.jsonl.",
+    )
+    record_parser.add_argument("--model", required=True, help="Public model name.")
+    record_parser.add_argument(
+        "--profile",
+        default="custom",
+        help="Serve profile name or workload tag (e.g. sage21-agent-tp8, microbench).",
+    )
+    record_parser.add_argument(
+        "--topic",
+        required=True,
+        help="Short area tag (e.g. mla, moe, kda, eplb, comm, cudagraph, scheduling).",
+    )
+    record_parser.add_argument(
+        "--change",
+        required=True,
+        help="Concise description of the change or knob diff.",
+    )
+    record_parser.add_argument(
+        "--baseline", required=True, help="Baseline measurement summary."
+    )
+    record_parser.add_argument(
+        "--result", required=True, help="After-change measurement summary."
+    )
+    record_parser.add_argument(
+        "--verdict",
+        choices=EXPERIMENT_VERDICTS,
+        required=True,
+        help="Outcome classification.",
+    )
+    record_parser.add_argument(
+        "--reason", required=True, help="One-sentence engineering takeaway."
+    )
+    record_parser.add_argument(
+        "--accuracy",
+        default="n/a",
+        help="Accuracy check result (e.g. 'pass (Math+16K NIAH)').",
+    )
+    record_parser.add_argument(
+        "--mxkw-errors",
+        type=int,
+        default=0,
+        help="Count of MXKW driver warnings/errors observed during the run.",
+    )
+    record_parser.add_argument(
+        "--ref", default="", help="Optional PR or commit reference (e.g. 'PR #70')."
+    )
+    record_parser.add_argument(
+        "--date", default=None, help="Override date (YYYY-MM-DD)."
+    )
+    record_parser.add_argument(
+        "--git-sha", default=None, help="Override 12-char git SHA."
+    )
+    record_parser.add_argument(
+        "--no-env-probe",
+        action="store_true",
+        help="Skip live hardware probing (useful when logging offline).",
+    )
+    record_parser.add_argument(
+        "--output",
+        type=Path,
+        default=EXPERIMENT_LOG,
+        help="Destination JSONL file (default: docs/developing/experiments.jsonl).",
+    )
     deps_parser = sub.add_parser(
         "deps", help="Install the public runtime and build dependencies."
     )
@@ -1305,6 +1648,28 @@ def main():
             build(args.output, args.jobs, args.provider, args.runtime)
         elif args.command == "env":
             create_env(args.output)
+        elif args.command == "env-check":
+            indent = None if args.compact else 2
+            print(json.dumps(env_check(), indent=indent))
+        elif args.command == "record-exp":
+            entry = record_experiment(
+                model=args.model,
+                profile=args.profile,
+                topic=args.topic,
+                change=args.change,
+                baseline=args.baseline,
+                result=args.result,
+                verdict=args.verdict,
+                reason=args.reason,
+                accuracy=args.accuracy,
+                mxkw_errors=args.mxkw_errors,
+                ref=args.ref,
+                date=args.date,
+                git_sha=args.git_sha,
+                probe_env=not args.no_env_probe,
+                output_path=args.output,
+            )
+            print(json.dumps(entry, ensure_ascii=False))
         elif args.command == "deps":
             deps(args.provider, args.output, args.dry_run)
         else:
