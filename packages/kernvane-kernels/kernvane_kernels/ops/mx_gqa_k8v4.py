@@ -34,6 +34,8 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # val_ptr
         ctypes.c_void_p,  # kv_cache_ptr
         ctypes.c_void_p,  # slot_mapping_ptr
+        ctypes.c_void_p,  # blk_to_vshield_ptr
+        ctypes.c_void_p,  # vshield_pool_ptr
         ctypes.c_int,     # num_tokens
         ctypes.c_int,     # num_kv_heads
         ctypes.c_int,     # head_dim
@@ -54,6 +56,8 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # kv_cache_ptr
         ctypes.c_void_p,  # block_table_ptr
         ctypes.c_void_p,  # cu_seqlens_k_ptr
+        ctypes.c_void_p,  # blk_to_vshield_ptr
+        ctypes.c_void_p,  # vshield_pool_ptr
         ctypes.c_void_p,  # k_out_ptr
         ctypes.c_void_p,  # v_out_ptr
         ctypes.c_int,     # num_reqs
@@ -76,6 +80,8 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # seq_lens_ptr
         ctypes.c_void_p,  # q_req_ids_ptr
         ctypes.c_void_p,  # q_ctx_lens_ptr
+        ctypes.c_void_p,  # blk_to_vshield_ptr
+        ctypes.c_void_p,  # vshield_pool_ptr
         ctypes.c_void_p,  # partial_o_ptr
         ctypes.c_void_p,  # partial_lse_ptr
         ctypes.c_void_p,  # out_ptr
@@ -144,6 +150,9 @@ def mx_gqa_k8v4_write(
     value: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    *,
+    blk_to_vshield: torch.Tensor | None = None,
+    vshield_pool: torch.Tensor | None = None,
 ) -> None:
     """Quantize BF16 key (per-32 INT8) + value (per-32 INT4) into LBNHC kv_cache."""
     assert key.ndim == 3 and value.ndim == 3, "key/value must be [T, H_kv, D]"
@@ -163,6 +172,14 @@ def mx_gqa_k8v4_write(
     if not slot_mapping.is_contiguous():
         slot_mapping = slot_mapping.contiguous()
 
+    vs_map_ptr = 0
+    vs_pool_ptr = 0
+    if blk_to_vshield is not None and vshield_pool is not None:
+        assert blk_to_vshield.dtype == torch.int32 and blk_to_vshield.is_contiguous()
+        assert vshield_pool.dtype == torch.bfloat16 and vshield_pool.is_contiguous()
+        vs_map_ptr = blk_to_vshield.data_ptr()
+        vs_pool_ptr = vshield_pool.data_ptr()
+
     lib = LIBRARY.load()
     stream_ptr = torch.cuda.current_stream(kv_cache.device).cuda_stream
     rc = lib.launch_mx_gqa_k8v4_write(
@@ -170,6 +187,8 @@ def mx_gqa_k8v4_write(
         value.data_ptr(),
         kv_cache.data_ptr(),
         slot_mapping.data_ptr(),
+        vs_map_ptr,
+        vs_pool_ptr,
         num_tokens,
         num_kv_heads,
         head_dim,
@@ -196,6 +215,9 @@ def mx_gqa_k8v4_dequant_kv(
     head_dim: int,
     k_out: torch.Tensor | None = None,
     v_out: torch.Tensor | None = None,
+    *,
+    blk_to_vshield: torch.Tensor | None = None,
+    vshield_pool: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather and dequantize cached K8V4 blocks into contiguous BF16 [total_k, H_kv, D]."""
     _, block_size, num_kv_heads, sb, ss, sh = _parse_kv_cache_4d(kv_cache, head_dim)
@@ -222,12 +244,20 @@ def mx_gqa_k8v4_dequant_kv(
     if not cu_seqlens_k.is_contiguous():
         cu_seqlens_k = cu_seqlens_k.contiguous()
 
+    vs_map_ptr = 0
+    vs_pool_ptr = 0
+    if blk_to_vshield is not None and vshield_pool is not None:
+        vs_map_ptr = blk_to_vshield.data_ptr()
+        vs_pool_ptr = vshield_pool.data_ptr()
+
     lib = LIBRARY.load()
     stream_ptr = torch.cuda.current_stream(kv_cache.device).cuda_stream
     rc = lib.launch_mx_gqa_k8v4_dequant_kv(
         kv_cache.data_ptr(),
         block_table.data_ptr(),
         cu_seqlens_k.data_ptr(),
+        vs_map_ptr,
+        vs_pool_ptr,
         k_out.data_ptr(),
         v_out.data_ptr(),
         num_reqs,
@@ -251,22 +281,20 @@ def mx_gqa_k8v4_dequant_kv(
 def choose_gqa_num_splits(
     num_q: int, num_heads: int, num_kv_heads: int, head_dim: int
 ) -> int:
-    """Choose CUDAGraph-static Split-K count to keep C550 CUs saturated (target 256+ CTAs)."""
+    """Choose CUDAGraph-static Split-K count aligned to C550 104-CU wave capacity.
+
+    Targets <= 208 CTAs (2 CTAs/CU full wave on 104 CUs, avoiding 48-CTA tail
+    quantization) while saturating all 104 CUs at small batch sizes.
+    """
+    del head_dim
     g = num_heads // num_kv_heads
-    g_tile = 16 if head_dim == 128 else 4
-    g_tiles = (g + g_tile - 1) // g_tile
-    base_ctas = num_q * num_kv_heads * g_tiles
-    if base_ctas >= 256:
+    g_tiles = (g + 15) // 16
+    base_ctas = max(1, num_q * num_kv_heads * g_tiles)
+    if base_ctas >= 160:
         return 1
-    if base_ctas >= 128:
+    if base_ctas >= 104:
         return 2
-    if base_ctas >= 64:
-        return 4
-    if base_ctas >= 32:
-        return 8
-    if base_ctas >= 16:
-        return 16
-    return 32
+    return max(1, min(52, 208 // base_ctas))
 
 
 def mx_gqa_k8v4_paged_decode(
@@ -279,12 +307,14 @@ def mx_gqa_k8v4_paged_decode(
     *,
     q_req_ids: torch.Tensor | None = None,
     q_ctx_lens: torch.Tensor | None = None,
+    blk_to_vshield: torch.Tensor | None = None,
+    vshield_pool: torch.Tensor | None = None,
     sliding_window: int = -1,
     num_splits: int | None = None,
     partial_o: torch.Tensor | None = None,
     partial_lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Fused Split-K Paged GQA Decode over MX-GQA-K8V4 cache."""
+    """Fused Hybrid MmaI8+MmaBf16 Split-K Paged GQA Decode over MX-GQA-K8V4 cache."""
     assert q.ndim == 3 and q.dtype == torch.bfloat16 and q.stride(-1) == 1
     num_q, num_heads, head_dim = q.shape
     _, block_size, num_kv_heads, sb, ss, sh = _parse_kv_cache_4d(kv_cache, head_dim)
@@ -323,6 +353,11 @@ def mx_gqa_k8v4_paged_decode(
 
     q_req_ptr = q_req_ids.data_ptr() if q_req_ids is not None else 0
     q_ctx_ptr = q_ctx_lens.data_ptr() if q_ctx_lens is not None else 0
+    vs_map_ptr = 0
+    vs_pool_ptr = 0
+    if blk_to_vshield is not None and vshield_pool is not None:
+        vs_map_ptr = blk_to_vshield.data_ptr()
+        vs_pool_ptr = vshield_pool.data_ptr()
 
     lib = LIBRARY.load()
     stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
@@ -333,6 +368,8 @@ def mx_gqa_k8v4_paged_decode(
         seq_lens.data_ptr(),
         q_req_ptr,
         q_ctx_ptr,
+        vs_map_ptr,
+        vs_pool_ptr,
         po_ptr,
         plse_ptr,
         out.data_ptr(),

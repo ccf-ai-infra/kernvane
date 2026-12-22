@@ -254,3 +254,81 @@ def test_cudagraph_capture_and_replay():
     torch.cuda.synchronize()
     ref2 = mx_gqa_k8v4_paged_decode(q, kv_cache, block_table, seq_lens, scale, num_splits=2)
     assert torch.equal(out, ref2)
+
+
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_v_only_bf16_shield_accuracy_and_cudagraph(head_dim: int):
+    torch.manual_seed(99)
+    device = torch.device("cuda")
+    B, H_q, H_kv, block_size = 4, 24, 4, 16
+    seq_len = 128  # 8 blocks per req -> shield Sink (blk 0,1) + Local (blk 6,7)
+    num_blocks = B * (seq_len // block_size)
+    slot_bytes = mx_gqa_k8v4_slot_bytes(head_dim)
+    kv_cache = torch.zeros((num_blocks, block_size, H_kv, slot_bytes), dtype=torch.uint8, device=device)
+    blk_to_vshield = torch.full((num_blocks,), -1, dtype=torch.int32, device=device)
+    num_shield = B * 4
+    vshield_pool = torch.zeros((num_shield, block_size, H_kv, head_dim), dtype=torch.bfloat16, device=device)
+
+    # Pin Sink (0, 1) and Local (6, 7) blocks for every request
+    s_cursor = 0
+    for b in range(B):
+        for lb in (0, 1, 6, 7):
+            blk_to_vshield[b * 8 + lb] = s_cursor
+            s_cursor += 1
+
+    total_k = B * seq_len
+    k = torch.randn((total_k, H_kv, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    v = torch.randn((total_k, H_kv, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    # Inject strong spike values on Sink & Local tokens to prove V-Shield preserves them exactly
+    v_reshaped = v.view(B, seq_len, H_kv, head_dim)
+    v_reshaped[:, :32, :, 0] = 6.0
+    v_reshaped[:, -32:, :, 1] = -5.5
+    v = v_reshaped.reshape(total_k, H_kv, head_dim)
+
+    slots = torch.arange(total_k, dtype=torch.int64, device=device)
+    mx_gqa_k8v4_write(k, v, kv_cache, slots, blk_to_vshield=blk_to_vshield, vshield_pool=vshield_pool)
+
+    block_table = torch.arange(num_blocks, dtype=torch.int32, device=device).view(B, 8)
+    cu_k = torch.arange(0, B + 1, dtype=torch.int32, device=device) * seq_len
+    k_dq, v_dq = mx_gqa_k8v4_dequant_kv(
+        kv_cache, block_table, cu_k, total_k, head_dim,
+        blk_to_vshield=blk_to_vshield, vshield_pool=vshield_pool,
+    )
+    # Shielded Sink & Local V tokens must be bit-exact BF16!
+    v_dq_4d = v_dq.view(B, seq_len, H_kv, head_dim)
+    v_orig_4d = v.view(B, seq_len, H_kv, head_dim)
+    assert torch.equal(v_dq_4d[:, :32], v_orig_4d[:, :32])
+    assert torch.equal(v_dq_4d[:, -32:], v_orig_4d[:, -32:])
+
+    q = torch.randn((B, H_q, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    seq_lens = torch.full((B,), seq_len, dtype=torch.int32, device=device)
+    scale = 1.0 / math.sqrt(head_dim)
+    out = mx_gqa_k8v4_paged_decode(
+        q, kv_cache, block_table, seq_lens, scale,
+        blk_to_vshield=blk_to_vshield, vshield_pool=vshield_pool, num_splits=2,
+    )
+    ref = _ref_gqa_attn(q, k_dq, v_dq, cu_k.tolist(), scale)
+    max_diff = (out.float() - ref.float()).abs().max().item()
+    assert max_diff < 2.5e-2, f"V-Shield D={head_dim} max_diff={max_diff}"
+
+    # Verify CUDAGraph capture & bit-exact replay with V-Shield enabled
+    out_g = torch.empty_like(out)
+    po = torch.empty((B, H_q, 2, head_dim), dtype=torch.float32, device=device)
+    plse = torch.empty((B, H_q, 2), dtype=torch.float32, device=device)
+    mx_gqa_k8v4_paged_decode(
+        q, kv_cache, block_table, seq_lens, scale, out=out_g,
+        blk_to_vshield=blk_to_vshield, vshield_pool=vshield_pool,
+        num_splits=2, partial_o=po, partial_lse=plse,
+    )
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        mx_gqa_k8v4_paged_decode(
+            q, kv_cache, block_table, seq_lens, scale, out=out_g,
+            blk_to_vshield=blk_to_vshield, vshield_pool=vshield_pool,
+            num_splits=2, partial_o=po, partial_lse=plse,
+        )
+    out_g.zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g, out)
