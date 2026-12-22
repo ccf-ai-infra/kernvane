@@ -395,6 +395,27 @@ class HFConfigParser(ConfigParserBase):
                 "qwen2_5_vl_visual", Qwen2_5_VLVisionConfig, exist_ok=True
             )
 
+        if model_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision"):
+            # Official Qwen4 checkpoints use qwen4_moe* model_type names
+            # introduced after transformers 5.20; alias them to Qwen4Exp*
+            # only when transformers does not provide native registrations.
+            from transformers import CONFIG_MAPPING
+
+            if model_type not in CONFIG_MAPPING:
+                from transformers import (
+                    Qwen4ExpConfig,
+                    Qwen4ExpTextConfig,
+                    Qwen4ExpVisionConfig,
+                )
+
+                for alias, cfg_cls in (
+                    ("qwen4_moe", Qwen4ExpConfig),
+                    ("qwen4_moe_text", Qwen4ExpTextConfig),
+                    ("qwen4_moe_vision", Qwen4ExpVisionConfig),
+                ):
+                    if alias not in CONFIG_MAPPING:
+                        CONFIG_MAPPING.register(alias, cfg_cls, exist_ok=True)
+
         rope_parameters = config_dict.get("rope_parameters") or {}
         if model_type == "gemma4_text" and "full_attention" in rope_parameters:
             from transformers import Gemma4TextConfig
