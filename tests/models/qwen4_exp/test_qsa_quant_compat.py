@@ -54,6 +54,27 @@ def test_should_unfuse_qkv_indexer_for_lora_and_mixed_quant():
     assert _should_unfuse_qkv_indexer(cfg_mixed_quant) is True
 
 
+@pytest.mark.parametrize(
+    "layer_type", ["indexed_attention", "qwen_sparse_attention", "full_attention"]
+)
+def test_qkv_indexer_quantization_checks_later_qsa_layers(layer_type):
+    layers = ["linear_attention"] * 3 + [layer_type]
+    prefix = "model.language_model.layers.7.self_attn"
+    config = SimpleNamespace(
+        lora_config=None,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(layer_types=layers * 2)
+        ),
+        quant_config=SimpleNamespace(ignore=[f"{prefix}.indexer.index_qk_proj"]),
+    )
+    assert _should_unfuse_qkv_indexer(config)
+
+    config.quant_config.ignore.extend(
+        f"{prefix}.{projection}_proj" for projection in ("q", "k", "v")
+    )
+    assert not _should_unfuse_qkv_indexer(config)
+
+
 def test_remap_ignored_layers_handles_compressed_tensors_mtp_ignore():
     ignore = [
         "lm_head",
