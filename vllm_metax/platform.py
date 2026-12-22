@@ -349,6 +349,51 @@ class MacaPlatformBase(Platform):
             compilation_config._attention_ops.append("vllm::mx_deepseek_v4_attention")
 
         # -------------------------------------------------------
+        # NOTE(metax): Piecewise CUDAGraph replay (BreakableCUDAGraph /
+        # split piecewise graphs) combined with async_scheduling can deadlock
+        # the MetaX hardware command queue on C550 (Packet type error /
+        # Xnack(0x8); see https://github.com/ccf-ai-infra/kernvane/issues/77).
+        # Downgrade piecewise modes while keeping FULL decode CUDAGraphs
+        # active (FULL_AND_PIECEWISE -> FULL_DECODE_ONLY, PIECEWISE -> NONE),
+        # unless explicitly overridden for driver/runtime validation.
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        if (
+            scheduler_config is not None
+            and scheduler_config.async_scheduling
+            and compilation_config is not None
+            and compilation_config.cudagraph_mode is not None
+            and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        ):
+            if mx_envs.VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC:
+                logger.warning(
+                    "VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC=1 is set: "
+                    "keeping cudagraph_mode=%s with async_scheduling=True. "
+                    "On affected MetaX MACA runtimes this combination may "
+                    "trigger hardware command queue deadlocks (see "
+                    "https://github.com/ccf-ai-infra/kernvane/issues/77).",
+                    compilation_config.cudagraph_mode,
+                )
+            else:
+                from vllm.config.compilation import CUDAGraphMode
+
+                original_mode = compilation_config.cudagraph_mode
+                fallback_mode = original_mode.without_piecewise()
+                logger.warning(
+                    "Disabling piecewise CUDAGraph under async_scheduling on "
+                    "MetaX to avoid hardware command queue deadlocks (see "
+                    "https://github.com/ccf-ai-infra/kernvane/issues/77): "
+                    "overriding cudagraph_mode from %s to %s. "
+                    "Set VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC=1 to "
+                    "opt in explicitly (e.g. for driver/runtime validation).",
+                    original_mode,
+                    fallback_mode,
+                )
+                compilation_config.cudagraph_mode = fallback_mode
+                if fallback_mode == CUDAGraphMode.NONE:
+                    compilation_config.max_cudagraph_capture_size = 0
+                    compilation_config.cudagraph_capture_sizes = []
+
+        # -------------------------------------------------------
         # Disable cascade attention for Maca platform currently
         if vllm_config.model_config is not None:
             vllm_config.model_config.disable_cascade_attn = True
@@ -361,16 +406,16 @@ class MacaPlatformBase(Platform):
         # -------------------------------------------------------
         # Append H=hidden_size at runtime (once model config is available)
         # Base configs dir (no H here; H is appended at runtime once model is known)
-        _fused_moe_mod = importlib.import_module(
-            "vllm_metax.model_executor.layers.fused_moe.fused_moe"
-        )
-        if _fused_moe_mod.__file__ is None:
-            raise RuntimeError("Unable to locate the fused_moe module")
-        _FUSED_MOE_CONFIGS_DIR = (
-            Path(_fused_moe_mod.__file__).resolve().parent / "configs"
-        )
-
         if model_config is not None:
+            _fused_moe_mod = importlib.import_module(
+                "vllm_metax.model_executor.layers.fused_moe.fused_moe"
+            )
+            if _fused_moe_mod.__file__ is None:
+                raise RuntimeError("Unable to locate the fused_moe module")
+            _FUSED_MOE_CONFIGS_DIR = (
+                Path(_fused_moe_mod.__file__).resolve().parent / "configs"
+            )
+
             hidden_size = model_config.get_hidden_size()
             assert hidden_size > 0, (
                 "Failed to infer hidden_size from model_config (multimodal?)"

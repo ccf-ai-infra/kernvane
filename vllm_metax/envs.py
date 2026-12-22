@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     VLLM_METAX_MOE_FUSE_SHARED_GATE: bool = False
     VLLM_METAX_HC_UP_W8A8: bool = False
     VLLM_METAX_HC_DOWN_OPT: bool = False
+    VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC: bool = False
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Installation Time Env Vars ==================
@@ -408,6 +409,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAX_HC_UP_W8A8": lambda: (os.getenv("VLLM_METAX_HC_UP_W8A8", "0") == "1"),
     # Opt in to FULL-CG HyperConnection down-projection fusion.
     "VLLM_METAX_HC_DOWN_OPT": lambda: (os.getenv("VLLM_METAX_HC_DOWN_OPT", "0") == "1"),
+    # Opt in to keeping piecewise CUDAGraph modes (FULL_AND_PIECEWISE /
+    # PIECEWISE) enabled when async_scheduling is active on MetaX. By default,
+    # MacaPlatform downgrades piecewise modes (FULL_AND_PIECEWISE ->
+    # FULL_DECODE_ONLY, PIECEWISE -> NONE) to avoid hardware command queue
+    # deadlocks under async scheduling (see
+    # https://github.com/ccf-ai-infra/kernvane/issues/77).
+    "VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC": lambda: (
+        os.getenv("VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC", "0") == "1"
+    ),
     # =================== Debug Env Vars ==================
     # if set, use vllm's fused_moe implementation instead of maca's one for debugging and comparison
     "USE_VLLM_TRITON_EXPERT": lambda: bool(
