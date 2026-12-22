@@ -786,6 +786,100 @@ class KernvaneTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "available"):
                     kernvane._check_offload_shm_capacity(64, shm_dir=shm)
 
+    def test_env_check_and_nic_classification(self):
+        fake_smi = (
+            "Driver Version: 3.100.1\n"
+            "| 0     MetaX C550 | 0 Off | 0000:03:00.0 | 0% Disabled |\n"
+            "| 92W / 450W | 32C P0 | 858/65536 MiB | Available |\n"
+            "| 1     MetaX C550 | 1 Off | 0000:24:00.0 | 0% Disabled |\n"
+            "| 91W / 450W | 33C P0 | 858/65536 MiB | Available |\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ib_dir = Path(tmp, "infiniband")
+            (ib_dir / "mlx5_0" / "ports" / "1").mkdir(parents=True)
+            (ib_dir / "mlx5_0" / "ports" / "1" / "link_layer").write_text(
+                "InfiniBand\n", encoding="utf-8"
+            )
+            self.assertEqual(kernvane._probe_nic_class(ib_dir), "ib_mlx5")
+
+            roce_dir = Path(tmp, "roce")
+            (roce_dir / "bnxt_re0" / "ports" / "1").mkdir(parents=True)
+            (roce_dir / "bnxt_re0" / "ports" / "1" / "link_layer").write_text(
+                "Ethernet\n", encoding="utf-8"
+            )
+            self.assertEqual(kernvane._probe_nic_class(roce_dir), "roce")
+
+            empty_dir = Path(tmp, "empty")
+            empty_dir.mkdir()
+            self.assertEqual(kernvane._probe_nic_class(empty_dir), "none")
+
+        with (
+            patch.object(kernvane.shutil, "which", return_value="/usr/bin/mx-smi"),
+            patch.object(kernvane.subprocess, "check_output", return_value=fake_smi),
+        ):
+            gpu = kernvane._probe_mx_smi()
+        self.assertEqual(gpu["model"], "MetaX C550")
+        self.assertEqual(gpu["count"], 2)
+        self.assertEqual(gpu["available"], 2)
+        self.assertEqual(gpu["driver"], "3.100.1")
+
+        fp = kernvane.env_check()
+        self.assertIn("git_sha", fp)
+        self.assertIn("gpu", fp)
+        self.assertIn("packages", fp)
+
+    def test_record_experiment_appends_jsonl_and_blocks_private_leaks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp, "experiments.jsonl")
+            entry = kernvane.record_experiment(
+                model="Sage-S2.1-Flash-W8A8",
+                profile="sage21-agent-tp8",
+                topic="eplb",
+                change="Skip dummy device all-gather for CPU-staged Gloo EPLB",
+                baseline="3.62 GiB KV, 13.84s profile",
+                result="9.91 GiB KV (+6.29 GiB/rank), 6.79s profile",
+                accuracy="pass (Math + 16K NIAH)",
+                mxkw_errors=0,
+                verdict="keep",
+                reason="Gloo transfers stay on CPU; skipping dummy device collective frees 6.29 GiB/rank.",
+                ref="PR #70",
+                date="2026-12-21",
+                git_sha="cc5370401234",
+                probe_env=False,
+                output_path=out,
+            )
+            lines = out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0]), entry)
+
+            with self.assertRaisesRegex(ValueError, "private IPv4"):
+                kernvane.record_experiment(
+                    model="Sage-S2.1-Flash-W8A8",
+                    profile="custom",
+                    topic="comm",
+                    change="Ran on 10.140.158.130",
+                    baseline="100 ms",
+                    result="90 ms",
+                    verdict="wip",
+                    reason="test",
+                    probe_env=False,
+                    output_path=out,
+                )
+
+            with self.assertRaisesRegex(ValueError, "local filesystem path"):
+                kernvane.record_experiment(
+                    model="/data/Sage-S2.1-Flash-W8A8",
+                    profile="custom",
+                    topic="comm",
+                    change="Test",
+                    baseline="100 ms",
+                    result="90 ms",
+                    verdict="wip",
+                    reason="test",
+                    probe_env=False,
+                    output_path=out,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

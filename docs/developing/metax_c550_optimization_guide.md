@@ -90,3 +90,41 @@ libraries are already at hardware roofline or custom overrides are unsafe:
     - At `C=8`, `HW4xR2_nt1` showed higher wave-occupancy variance than Triton.
       Restricting `mxcc` strictly to `N <= 4` and `N >= 12` eliminated the
       regression and yielded **+13.7%** end-to-end `C=8` throughput.
+8. **CuTe-lite `Swizzle<4,1,4>` Shared-Memory Indexing in `int8_paged_mqa.cu` (PR #51)**
+    - Replacing stride-33 shared-memory padding with XOR `Swizzle<4,1,4>`
+      regressed CUDAGraph latency by **-4.0% to -8.1%** on large shapes
+      (`H=32 B=4 L=122K`: `119.9 -> 124.8 µs`, `0.960x`; `H=64 B=4 L=122K`:
+      `172.8 -> 188.0 µs`, `0.919x`) because extra VALU address-swizzle
+      instructions sit inside the MMA inner loop.
+    - **Decision**: Keep zero-instruction stride-33 padding in
+      `int8_paged_mqa.cu`.
+9. **DeepEP-LL (`mxshmem` IBGDA) on Non-InfiniBand Hosts**
+    - On hosts without Mellanox `mlx5` InfiniBand HCAs (including RoCE-only
+      or PCIe/MetaXLink-only nodes), `mxshmem` IBGDA initialization returns
+      `-2`. Check `python tools/kernvane.py env-check` (`nic_class == "ib_mlx5"`)
+      before attempting DeepEP-LL bring-up; otherwise use MCCL or DeepEP-HT
+      MetaXLink IPC.
+
+## 4. Team Experiment Ledger
+
+Append sanitized A/B benchmark outcomes (both verified speedups and disproved
+hypotheses) to [experiments.jsonl](experiments.jsonl) via:
+
+```bash
+python tools/kernvane.py env-check
+python tools/kernvane.py record-exp \
+  --model <ModelName> \
+  --profile <serve-profile-or-microbench> \
+  --topic <mla|moe|kda|eplb|comm|cudagraph|scheduling> \
+  --change "<concise change or knob diff>" \
+  --baseline "<before metric>" \
+  --result "<after metric>" \
+  --accuracy "<pass|fail|n/a>" \
+  --verdict <keep|drop|blocked|wip> \
+  --reason "<one-sentence takeaway>"
+```
+
+`record-exp` automatically attaches the sanitized runtime fingerprint and
+rejects private IPv4 addresses or local filesystem paths. Promote stable
+speedups and high-value negative proofs from `experiments.jsonl` into Sections
+2 and 3 above.

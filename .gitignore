@@ -7,6 +7,9 @@
 # Independent branch-port matrix, environment, audit and validation state.
 /.metax-branch-port/
 
+# Local per-developer/team agent environment notes (copy from AGENTS.local.example.md).
+/AGENTS.local.md
+
 
 # triton jit 
 .triton
