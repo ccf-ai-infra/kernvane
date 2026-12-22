@@ -294,11 +294,16 @@ def test_cached_tokenizer_qwen4_fast_encode_and_fallbacks():
     assert dict(enc_no_mask) == {"input_ids": [97, 98]}
     assert cached.fallback_call_calls == []
 
-    # Complex kwargs (e.g., return_tensors or list input) fall back to super().
+    # Complex kwargs (e.g., return_tensors, list input, or truncation without
+    # explicit max_length) fall back to super().
     assert cached.encode("ab", return_tensors="pt") == [999]
     assert len(cached.fallback_encode_calls) == 1
+    assert cached.encode("abcd", truncation=True) == [999]
+    assert len(cached.fallback_encode_calls) == 2
     out = cached(["a", "b"])
     assert out["fallback"] is True
+    out_trunc = cached("abcd", truncation=True)
+    assert out_trunc["fallback"] is True
 
     # Tokenizer with bos_id != None must NOT take the fast path.
     with_bos = get_cached_tokenizer(StubQwen4Tokenizer(bos_id=1))

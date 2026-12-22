@@ -155,6 +155,8 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
         trunc = kw.get("truncation")
         if trunc not in (None, False, True, "longest_first", "only_first"):
             return False
+        if trunc and kw.get("max_length") is None:
+            return False
         return not (trunc and getattr(self_tok, "truncation_side", "right") != "right")
 
     class CachedTokenizer(tokenizer.__class__):  # type: ignore
