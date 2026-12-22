@@ -76,6 +76,7 @@ def attempt(layer, q, cache, meta):
         _fp8_kv_pages,
         in_piecewise_cudagraph,
         is_int8_kv_656_enabled,
+        is_mx_mla_int4_enabled,
     )
 
     impl = layer.impl
@@ -105,6 +106,7 @@ def attempt(layer, q, cache, meta):
         and layer.qk_nope_head_dim == layer.v_head_dim == HEAD_DIM
         and layer.kv_cache_dtype == "fp8_ds_mla"
         and is_int8_kv_656_enabled()
+        and not is_mx_mla_int4_enabled()
         and q.ndim == 3
         and q.shape[1] in (8, HEADS)
         and q.shape[2] == HEAD_DIM
