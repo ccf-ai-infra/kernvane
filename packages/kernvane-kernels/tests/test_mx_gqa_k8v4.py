@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+"""Unit tests for MetaX C550 MX-GQA-K8V4 (208B@D128 / 416B@D256) paged KV ops."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from kernvane_kernels.ops.mx_gqa_k8v4 import (
+    mx_gqa_k8v4_dequant_kv,
+    mx_gqa_k8v4_paged_decode,
+    mx_gqa_k8v4_slot_bytes,
+    mx_gqa_k8v4_write,
+)
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires MetaX/CUDA GPU"
+)
+
+
+def _ref_quant_dequant_k8v4(
+    k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact bit-matched reference for per-32 symmetric K8 + V4 with BF16 scales."""
+    T, H, D = k.shape
+    kf = k.float().view(T, H, D // 32, 32)
+    k_sc = (kf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0).to(torch.bfloat16).float()
+    kq = torch.clamp(torch.round(kf / k_sc), -127, 127)
+    k_rec = (kq * k_sc).view(T, H, D).to(torch.bfloat16)
+
+    vf = v.float().view(T, H, D // 32, 32)
+    v_sc = (vf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 7.0).to(torch.bfloat16).float()
+    vq = torch.clamp(torch.round(vf / v_sc), -7, 7)
+    v_rec = (vq * v_sc).view(T, H, D).to(torch.bfloat16)
+    return k_rec, v_rec
+
+
+def _ref_gqa_attn(
+    q: torch.Tensor,
+    k_rec: torch.Tensor,
+    v_rec: torch.Tensor,
+    cu_seqlens_k: list[int],
+    scale: float,
+    sliding_window: int = -1,
+) -> torch.Tensor:
+    B, H_q, D = q.shape
+    H_kv = k_rec.shape[1]
+    G = H_q // H_kv
+    out = torch.zeros_like(q)
+    for b in range(B):
+        s0, s1 = cu_seqlens_k[b], cu_seqlens_k[b + 1]
+        if s1 <= s0:
+            continue
+        if sliding_window > 0 and (s1 - s0) > sliding_window:
+            s0 = s1 - sliding_window
+        kb = k_rec[s0:s1].float().repeat_interleave(G, dim=1)  # [L, H_q, D]
+        vb = v_rec[s0:s1].float().repeat_interleave(G, dim=1)
+        qb = q[b].float()  # [H_q, D]
+        logits = torch.einsum("hd,lhd->hl", qb, kb) * scale
+        probs = torch.softmax(logits, dim=-1)
+        out[b] = torch.einsum("hl,lhd->hd", probs, vb).to(torch.bfloat16)
+    return out
+
+
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_write_and_dequant_roundtrip(head_dim: int):
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    block_size = 16
+    num_blocks = 32
+    num_kv_heads = 8
+    slot_bytes = mx_gqa_k8v4_slot_bytes(head_dim)
+    kv_cache = torch.zeros(
+        (num_blocks, block_size, num_kv_heads, slot_bytes),
+        dtype=torch.uint8,
+        device=device,
+    )
+
+    seq_lens = [37, 19, 64]
+    total_k = sum(seq_lens)
+    k = torch.randn((total_k, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v = torch.randn((total_k, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+
+    # Non-contiguous shuffled blocks
+    perm = torch.randperm(num_blocks, device=device, dtype=torch.int32)
+    max_blks = 6
+    block_table = torch.zeros((len(seq_lens), max_blks), dtype=torch.int32, device=device)
+    slots = []
+    blk_cursor = 0
+    for r, L in enumerate(seq_lens):
+        n_b = (L + block_size - 1) // block_size
+        for bi in range(n_b):
+            phys = int(perm[blk_cursor].item())
+            blk_cursor += 1
+            block_table[r, bi] = phys
+            for off in range(min(block_size, L - bi * block_size)):
+                slots.append(phys * block_size + off)
+
+    slot_mapping = torch.tensor(slots, dtype=torch.int64, device=device)
+    mx_gqa_k8v4_write(k, v, kv_cache, slot_mapping)
+
+    cu_k = torch.tensor([0, 37, 56, 120], dtype=torch.int32, device=device)
+    k_dq, v_dq = mx_gqa_k8v4_dequant_kv(kv_cache, block_table, cu_k, total_k, head_dim)
+    k_ref, v_ref = _ref_quant_dequant_k8v4(k, v)
+
+    # Bit-matched against BF16-scale quantized reference (allow rare .5 tie bin flip)
+    assert torch.nn.functional.cosine_similarity(
+        k_dq.float().flatten(), k_ref.float().flatten(), dim=0
+    ) > 0.99999
+    assert torch.nn.functional.cosine_similarity(
+        v_dq.float().flatten(), v_ref.float().flatten(), dim=0
+    ) > 0.9999
+    assert (k_dq.float() - k_ref.float()).abs().mean().item() < 1e-4
+    assert (v_dq.float() - v_ref.float()).abs().mean().item() < 5e-4
+    cos_k = torch.nn.functional.cosine_similarity(k_dq.float().flatten(), k.float().flatten(), dim=0)
+    cos_v = torch.nn.functional.cosine_similarity(v_dq.float().flatten(), v.float().flatten(), dim=0)
+    assert cos_k > 0.9995, f"cos_k={cos_k}"
+    assert cos_v > 0.985, f"cos_v={cos_v}"
+
+
+@pytest.mark.parametrize("head_dim,num_heads,num_kv_heads", [(128, 32, 8), (128, 32, 4), (256, 16, 4)])
+@pytest.mark.parametrize("num_splits", [1, 4, 16])
+def test_paged_decode_accuracy(head_dim: int, num_heads: int, num_kv_heads: int, num_splits: int):
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    block_size = 16
+    seq_lens_list = [1, 17, 131, 0, 513]  # includes 0 (padded req) & non-multiple of 16
+    B = len(seq_lens_list)
+    total_k = sum(seq_lens_list)
+    num_blocks = 80
+    slot_bytes = mx_gqa_k8v4_slot_bytes(head_dim)
+    kv_cache = torch.zeros(
+        (num_blocks, block_size, num_kv_heads, slot_bytes),
+        dtype=torch.uint8,
+        device=device,
+    )
+
+    k = torch.randn((total_k, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    v = torch.randn((total_k, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    q = torch.randn((B, num_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+
+    perm = torch.randperm(num_blocks, device=device, dtype=torch.int32)
+    max_blks = 40
+    block_table = torch.zeros((B, max_blks), dtype=torch.int32, device=device)
+    slots = []
+    cu = [0]
+    blk_cursor = 0
+    for r, L in enumerate(seq_lens_list):
+        n_b = (L + block_size - 1) // block_size
+        for bi in range(n_b):
+            phys = int(perm[blk_cursor].item())
+            blk_cursor += 1
+            block_table[r, bi] = phys
+            for off in range(min(block_size, L - bi * block_size)):
+                slots.append(phys * block_size + off)
+        cu.append(cu[-1] + L)
+
+    mx_gqa_k8v4_write(k, v, kv_cache, torch.tensor(slots, dtype=torch.int64, device=device))
+    cu_k = torch.tensor(cu, dtype=torch.int32, device=device)
+    k_dq, v_dq = mx_gqa_k8v4_dequant_kv(kv_cache, block_table, cu_k, total_k, head_dim)
+
+    scale = 1.0 / math.sqrt(head_dim)
+    out = mx_gqa_k8v4_paged_decode(
+        q,
+        kv_cache,
+        block_table,
+        torch.tensor(seq_lens_list, dtype=torch.int32, device=device),
+        scale,
+        num_splits=num_splits,
+    )
+    ref = _ref_gqa_attn(q, k_dq, v_dq, cu, scale)
+
+    # Padded seq_len=0 row must be exact zero
+    assert torch.all(out[3] == 0)
+    max_diff = (out.float() - ref.float()).abs().max().item()
+    assert max_diff < 1.5e-2, f"max_diff={max_diff} (D={head_dim}, H={num_heads}, Hkv={num_kv_heads}, splits={num_splits})"
+
+
+def test_continuation_prefill_and_sliding_window():
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    head_dim, num_heads, num_kv_heads, block_size = 128, 32, 8, 16
+    slot_bytes = mx_gqa_k8v4_slot_bytes(head_dim)
+    kv_cache = torch.zeros((32, block_size, num_kv_heads, slot_bytes), dtype=torch.uint8, device=device)
+
+    L = 95
+    k = torch.randn((L, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    v = torch.randn((L, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    block_table = torch.arange(8, dtype=torch.int32, device=device).unsqueeze(0)
+    mx_gqa_k8v4_write(k, v, kv_cache, torch.arange(L, dtype=torch.int64, device=device))
+    k_dq, v_dq = mx_gqa_k8v4_dequant_kv(
+        kv_cache, block_table, torch.tensor([0, L], dtype=torch.int32, device=device), L, head_dim
+    )
+
+    # 4 continuation query tokens at positions 91, 92, 93, 94 (ctx_lens = 92, 93, 94, 95)
+    q = torch.randn((4, num_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    q_req_ids = torch.zeros((4,), dtype=torch.int32, device=device)
+    q_ctx_lens = torch.tensor([92, 93, 94, 95], dtype=torch.int32, device=device)
+    scale = 1.0 / math.sqrt(head_dim)
+
+    out = mx_gqa_k8v4_paged_decode(
+        q, kv_cache, block_table, torch.tensor([L], dtype=torch.int32, device=device),
+        scale, q_req_ids=q_req_ids, q_ctx_lens=q_ctx_lens, sliding_window=32, num_splits=4,
+    )
+    for qi, clen in enumerate([92, 93, 94, 95]):
+        ref_i = _ref_gqa_attn(q[qi : qi + 1], k_dq[:clen], v_dq[:clen], [0, clen], scale, sliding_window=32)
+        assert (out[qi : qi + 1].float() - ref_i.float()).abs().max().item() < 1.5e-2
+
+
+def test_cudagraph_capture_and_replay():
+    torch.manual_seed(123)
+    device = torch.device("cuda")
+    B, H_q, H_kv, D, block_size = 8, 32, 8, 128, 16
+    slot_bytes = mx_gqa_k8v4_slot_bytes(D)
+    kv_cache = torch.zeros((64, block_size, H_kv, slot_bytes), dtype=torch.uint8, device=device)
+    k_init = torch.randn((64 * block_size, H_kv, D), dtype=torch.bfloat16, device=device) * 0.5
+    v_init = torch.randn((64 * block_size, H_kv, D), dtype=torch.bfloat16, device=device) * 0.5
+    mx_gqa_k8v4_write(
+        k_init, v_init, kv_cache, torch.arange(64 * block_size, dtype=torch.int64, device=device)
+    )
+    block_table = torch.arange(64, dtype=torch.int32, device=device).view(B, 8)
+    seq_lens = torch.full((B,), 96, dtype=torch.int32, device=device)
+    q = torch.randn((B, H_q, D), dtype=torch.bfloat16, device=device) * 0.5
+    out = torch.empty((B, H_q, D), dtype=torch.bfloat16, device=device)
+    partial_o = torch.empty((B, H_q, 2, D), dtype=torch.float32, device=device)
+    partial_lse = torch.empty((B, H_q, 2), dtype=torch.float32, device=device)
+    scale = 1.0 / math.sqrt(D)
+
+    # Warmup
+    mx_gqa_k8v4_paged_decode(
+        q, kv_cache, block_table, seq_lens, scale, out=out,
+        num_splits=2, partial_o=partial_o, partial_lse=partial_lse,
+    )
+    ref1 = out.clone()
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        mx_gqa_k8v4_paged_decode(
+            q, kv_cache, block_table, seq_lens, scale, out=out,
+            num_splits=2, partial_o=partial_o, partial_lse=partial_lse,
+        )
+    out.zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, ref1)
+
+    # Mutate seq_lens in-place and replay
+    seq_lens.fill_(48)
+    g.replay()
+    torch.cuda.synchronize()
+    ref2 = mx_gqa_k8v4_paged_decode(q, kv_cache, block_table, seq_lens, scale, num_splits=2)
+    assert torch.equal(out, ref2)

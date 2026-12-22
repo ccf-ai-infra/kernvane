@@ -4,7 +4,7 @@
 """Attention layer with FlashAttention."""
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 import numpy as np
@@ -50,6 +50,12 @@ from vllm.v1.attention.ops.dcp import (
 # --------------------------------------------------------------
 # Note: use Maca's merge_attn_states to get cuda kernel invoked
 # --------------------------------------------------------------
+from vllm_metax.v1.attention.ops.gqa_kv_mx_k8v4 import (
+    concat_and_cache_mx_gqa_k8v4,
+    forward_mx_gqa_k8v4,
+    is_mx_gqa_k8v4_enabled,
+    mx_gqa_k8v4_slot_bytes,
+)
 from vllm_metax.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
@@ -126,6 +132,20 @@ class MacaFlashAttentionBackend(AttentionBackend):
         "fp8_e4m3",
     ]
     head_size_v: int | None = None
+
+    @classmethod
+    def customize_spec(cls, spec):
+        if (
+            is_mx_gqa_k8v4_enabled()
+            and getattr(spec, "state_content_bytes", None) is None
+            and spec.head_size in (128, 256)
+            and spec.dtype == torch.bfloat16
+        ):
+            return replace(
+                spec,
+                state_content_bytes=mx_gqa_k8v4_slot_bytes(spec.head_size),
+            )
+        return super().customize_spec(spec)
 
     @staticmethod
     def get_supported_kernel_block_sizes(
@@ -1118,6 +1138,12 @@ class FlashAttentionImpl(AttentionImpl):
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
         self.attn_type = attn_type
+        self._use_mx_gqa_k8v4 = (
+            is_mx_gqa_k8v4_enabled()
+            and head_size in (128, 256)
+            and kv_cache_dtype in ("auto", "bfloat16")
+            and attn_type == AttentionType.DECODER
+        )
         vllm_config = get_current_vllm_config_or_none()
         uses_kv_cache = attn_type not in (
             AttentionType.ENCODER,
@@ -1358,6 +1384,23 @@ class FlashAttentionImpl(AttentionImpl):
                 output[:num_actual_tokens],
                 attn_metadata,
                 layer,
+            )
+
+        if self._use_mx_gqa_k8v4:
+            return forward_mx_gqa_k8v4(
+                query=query,
+                key=key,
+                value=value,
+                kv_cache=kv_cache,
+                attn_metadata=attn_metadata,
+                output=output,
+                scale=self.scale,
+                sliding_window=self.sliding_window,
+                logits_soft_cap=self.logits_soft_cap,
+                alibi_slopes=self.alibi_slopes,
+                sinks=self.sinks,
+                fa_version=self.vllm_flash_attn_version,
+                flash_attn_varlen_func=flash_attn_varlen_func,
             )
 
         # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
@@ -1631,6 +1674,10 @@ class FlashAttentionImpl(AttentionImpl):
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
             # For encoder attention,
             # we use direct Q, K, V tensors without caching
+            return
+
+        if self._use_mx_gqa_k8v4:
+            concat_and_cache_mx_gqa_k8v4(key, value, kv_cache, slot_mapping)
             return
 
         # Scatter write into the KV cache using slot_mapping indices.
