@@ -332,6 +332,21 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
       prefetch_kv_chunk<GROUP_SIZE>(kv_cache, next_slot, c_ld, next_data, next_scale);
     }
 
+    // Zero-barrier all-(-1) tile detection via broadcast int4 + 2 shfl_xor:
+    // sign bit of (a & b & c & d) is 1 iff all 16 slots in idx_s are negative.
+    // All 4 waves read the exact same post-Barrier-1 idx_s[0..15] uniformly.
+    const int4 iv = *reinterpret_cast<const int4*>(&idx_s[n0]);
+    int all_neg = iv.x & iv.y & iv.z & iv.w;
+    all_neg &= __shfl_xor_sync(KK_FULL_WAVE_MASK, all_neg, 16);
+    all_neg &= __shfl_xor_sync(KK_FULL_WAVE_MASK, all_neg, 32);
+    if (all_neg < 0) {
+      __syncthreads();  // Guard idx_s read before next iteration overwrites it
+      cur_slot = next_slot;
+      cur_data = next_data;
+      cur_scale = next_scale;
+      continue;
+    }
+
     // 2. Branchless Hybrid INT8-MMA Q @ K^T with broadcast float4 per-group scales
     f32x4 s0 = f32x4{0.0f, 0.0f, 0.0f, 0.0f};
     if constexpr (GROUP_SIZE == 32) {
