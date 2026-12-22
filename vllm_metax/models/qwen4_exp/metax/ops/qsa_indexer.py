@@ -1985,9 +1985,14 @@ def _prefill_logits(
         fi_tensor = (
             first_invalid_col if first_invalid_col is not None else query_start_loc
         )
-        tm_tensor = tile_max if write_tmax else logits
-        tm_stride = tile_max.stride(0) if write_tmax else 0
-        tm_cols = tile_max.shape[1] if write_tmax else 0
+        if write_tmax and tile_max is not None:
+            tm_tensor = tile_max
+            tm_stride = tile_max.stride(0)
+            tm_cols = tile_max.shape[1]
+        else:
+            tm_tensor = logits
+            tm_stride = 0
+            tm_cols = 0
         effective_max_q = (
             num_queries if max_query_len <= 0 else min(num_queries, max_query_len)
         )
@@ -2815,9 +2820,9 @@ def qsa_select_paged_prefill(
                     anchor_qsl[1:][nz] = cs[(rel_ends[nz] - 1).to(torch.int64)].to(
                         query_start_loc.dtype
                     )
-            q_anc = q.index_select(0, anchor_idx)
-            vis_anc = visible_blocks.index_select(0, anchor_idx)
-            anc_out = torch.empty(
+            q_anchor = q.index_select(0, anchor_idx)
+            vis_anchor = visible_blocks.index_select(0, anchor_idx)
+            anchor_out = torch.empty(
                 (num_anchors, block_topk),
                 dtype=block_indices.dtype,
                 device=block_indices.device,
@@ -2827,15 +2832,15 @@ def qsa_select_paged_prefill(
             os.environ["VLLM_METAX_QSA_PREFILL_BLOCK_SHARE"] = "0"
             try:
                 qsa_select_paged_prefill(
-                    q_anc,
+                    q_anchor,
                     k_cache,
                     page_table,
                     anchor_qsl,
-                    vis_anc,
+                    vis_anchor,
                     token_topk,
                     compress_ratio,
                     max(1, (max_query_len + compress_ratio - 1) // compress_ratio),
-                    anc_out,
+                    anchor_out,
                     max_seq_len,
                 )
             finally:
@@ -2843,7 +2848,7 @@ def qsa_select_paged_prefill(
                     os.environ.pop("VLLM_METAX_QSA_PREFILL_BLOCK_SHARE", None)
                 else:
                     os.environ["VLLM_METAX_QSA_PREFILL_BLOCK_SHARE"] = _saved
-            block_indices.copy_(anc_out.index_select(0, row_to_anchor))
+            block_indices.copy_(anchor_out.index_select(0, row_to_anchor))
             return
 
     use_triton_topk = _QSA_TRITON_TOPK_CACHED

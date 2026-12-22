@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Bit-exact Hybrid QSA NVFP4 Prefill:
 1) Native Wave64 NVFP4->FP16(scaled2m8) pre-dequant (0 bit diffs vs Triton _unpack_nvfp4_qtr)
 2) Q_PACK=8 (BM=64) bit-exact FP16 4x64 dense causal kernel for q_pos < dense_budget (3.8-4.14x faster, 0 bit diffs!)
@@ -1157,6 +1158,10 @@ def try_qsa_hybrid_nvfp4_prefill(
             and hm_kv_blk_buf is not None
             and hm_u_blk_buf is not None
             and hm_u_msk_buf is not None
+            and hm_u_cnt_buf is not None
+            and hm_slot_a_buf is not None
+            and hm_slot_b_buf is not None
+            and hm_extra_cnt_buf is not None
         ):
             _kv_offs = grp["kv_offsets"]
             _n_reqs_g = max(1, int(_kv_offs.numel()) - 1)
@@ -1246,6 +1251,7 @@ def try_qsa_hybrid_nvfp4_prefill(
                 selection_width,
             )
             continue
+        assert k_dq_buf is not None and v_dq_buf is not None
         k_dq = k_dq_buf[:, :g_kv, :].transpose(0, 1)
         v_dq = v_dq_buf[:, :g_kv, :].transpose(0, 1)
 

@@ -348,10 +348,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
                 p_kc = k + o_k1[:, None] + o_t[None, :] * stride_k
                 b_kc = tl.load(p_kc, mask=m_k1[:, None] & m_ckpt[None, :], other=0.0)
-                b_htmp = b_h1 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
+                b_h_tmp = b_h1 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
                 _store_state_tile_sr(
                     ck_base + o_v[:, None] * K + o_k1[None, :],
-                    b_htmp,
+                    b_h_tmp,
                     m_v[:, None] & m_k1[None, :],
                     ck_seed,
                     ck_helem + (o_v[:, None] * K + o_k1[None, :]).to(tl.uint32),
@@ -362,10 +362,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_kc = tl.load(
                         p_kc, mask=m_k2[:, None] & m_ckpt[None, :], other=0.0
                     )
-                    b_htmp = b_h2 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
+                    b_h_tmp = b_h2 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
                     _store_state_tile_sr(
                         ck_base + o_v[:, None] * K + o_k2[None, :],
-                        b_htmp,
+                        b_h_tmp,
                         m_v[:, None] & m_k2[None, :],
                         ck_seed,
                         ck_helem + (o_v[:, None] * K + o_k2[None, :]).to(tl.uint32),
@@ -376,10 +376,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_kc = tl.load(
                         p_kc, mask=m_k3[:, None] & m_ckpt[None, :], other=0.0
                     )
-                    b_htmp = b_h3 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
+                    b_h_tmp = b_h3 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
                     _store_state_tile_sr(
                         ck_base + o_v[:, None] * K + o_k3[None, :],
-                        b_htmp,
+                        b_h_tmp,
                         m_v[:, None] & m_k3[None, :],
                         ck_seed,
                         ck_helem + (o_v[:, None] * K + o_k3[None, :]).to(tl.uint32),
@@ -390,10 +390,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_kc = tl.load(
                         p_kc, mask=m_k4[:, None] & m_ckpt[None, :], other=0.0
                     )
-                    b_htmp = b_h4 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
+                    b_h_tmp = b_h4 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
                     _store_state_tile_sr(
                         ck_base + o_v[:, None] * K + o_k4[None, :],
-                        b_htmp,
+                        b_h_tmp,
                         m_v[:, None] & m_k4[None, :],
                         ck_seed,
                         ck_helem + (o_v[:, None] * K + o_k4[None, :]).to(tl.uint32),
@@ -942,7 +942,7 @@ def chunk_gated_delta_rule_fwd_h(
     # N_seg virtual segments belonging to N_req real requests!).
     vseg_plan = ctx.get("vseg_plan") if ctx is not None else None
     if (
-        vseg_plan is not None
+        isinstance(vseg_plan, dict)
         and ctx is not None
         and output_final_state
         and gk is None
@@ -951,22 +951,23 @@ def chunk_gated_delta_rule_fwd_h(
         and ctx["has_initial_state"] is not None
         and isinstance(ctx["state_indices"], torch.Tensor)
     ):
-        ssm_state: torch.Tensor = ctx["ssm_state"]  # type: ignore[assignment]
-        state_indices: torch.Tensor = ctx["state_indices"]  # type: ignore[assignment]
-        has_init: torch.Tensor = ctx["has_initial_state"]  # type: ignore[assignment]
-        layer_id: int = ctx["layer_id"]  # type: ignore[assignment]
-        ckpt_idx_raw = ctx.get("ckpt_indices")
-        n_req = int(state_indices.numel())
-        use_sr = use_sr_env and ssm_state.dtype in (torch.float16, torch.bfloat16)
-        req_seg_offsets_t: torch.Tensor = vseg_plan["req_seg_offsets"]  # type: ignore[assignment]
-        seg_cu_t: torch.Tensor = vseg_plan["seg_cu_seqlens"]  # type: ignore[assignment]
-        seg_coff_t: torch.Tensor = vseg_plan["seg_chunk_offsets"]  # type: ignore[assignment]
-        seg_epos_t: torch.Tensor = vseg_plan["seg_end_pos"]  # type: ignore[assignment]
-        seg_ckreq_t: torch.Tensor = vseg_plan["seg_ckpt_req_idx"]  # type: ignore[assignment]
-        ckpt_idx_t = (
-            ckpt_idx_raw
+        vseg_ssm_state: torch.Tensor = ctx["ssm_state"]  # type: ignore[assignment]
+        vseg_state_indices: torch.Tensor = ctx["state_indices"]  # type: ignore[assignment]
+        vseg_has_init: torch.Tensor = ctx["has_initial_state"]  # type: ignore[assignment]
+        vseg_layer_id: int = ctx["layer_id"]  # type: ignore[assignment]
+        vseg_ckpt_idx_raw = ctx.get("ckpt_indices")
+        n_req = int(vseg_state_indices.numel())
+        use_sr = use_sr_env and vseg_ssm_state.dtype in (torch.float16, torch.bfloat16)
+        req_seg_offsets_t: torch.Tensor = vseg_plan["req_seg_offsets"]
+        seg_cu_t: torch.Tensor = vseg_plan["seg_cu_seqlens"]
+        seg_coff_t: torch.Tensor = vseg_plan["seg_chunk_offsets"]
+        seg_epos_t: torch.Tensor = vseg_plan["seg_end_pos"]
+        seg_ckreq_t: torch.Tensor = vseg_plan["seg_ckpt_req_idx"]
+        vseg_ckpt_idx_t = (
+            vseg_ckpt_idx_raw
             if (
-                isinstance(ckpt_idx_raw, torch.Tensor) and ckpt_idx_raw.numel() == n_req
+                isinstance(vseg_ckpt_idx_raw, torch.Tensor)
+                and vseg_ckpt_idx_raw.numel() == n_req
             )
             else None
         )
@@ -994,8 +995,8 @@ def chunk_gated_delta_rule_fwd_h(
             and w.is_contiguous()
             and v_new.is_contiguous()
             and g.is_contiguous()
-            and ssm_state.is_cuda
-            and ssm_state.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and vseg_ssm_state.is_cuda
+            and vseg_ssm_state.dtype in (torch.float16, torch.bfloat16, torch.float32)
             and os.environ.get("VLLM_METAX_GDN_CHUNK_H_C550", "1") != "0"
         ):
             try:
@@ -1012,7 +1013,11 @@ def chunk_gated_delta_rule_fwd_h(
             except Exception:
                 _vseg_fn = None
             if _vseg_fn is not None:
-                _ck_arg = ckpt_idx_t if ckpt_idx_t is not None else state_indices[:0]
+                _ck_arg = (
+                    vseg_ckpt_idx_t
+                    if vseg_ckpt_idx_t is not None
+                    else vseg_state_indices[:0]
+                )
                 _vseg_fn(
                     k,
                     w,
@@ -1020,16 +1025,16 @@ def chunk_gated_delta_rule_fwd_h(
                     g,
                     h,
                     v_new,
-                    ssm_state,
-                    state_indices,
-                    has_init,
+                    vseg_ssm_state,
+                    vseg_state_indices,
+                    vseg_has_init,
                     req_seg_offsets_t,
                     seg_cu_t,
                     seg_coff_t,
                     seg_epos_t,
                     seg_ckreq_t,
                     _ck_arg,
-                    int(layer_id),
+                    int(vseg_layer_id),
                     bool(use_sr),
                 )
                 _vseg_c550_done = True
@@ -1043,20 +1048,20 @@ def chunk_gated_delta_rule_fwd_h(
                 v_new=v_new,
                 g=g,
                 h=h,
-                h0=ssm_state,
-                ht=ssm_state,
+                h0=vseg_ssm_state,
+                ht=vseg_ssm_state,
                 req_seg_offsets=req_seg_offsets_t,
                 seg_cu_seqlens=seg_cu_t,
                 seg_chunk_offsets=seg_coff_t,
                 seg_end_pos=seg_epos_t,
                 seg_ckpt_req_idx=seg_ckreq_t,
-                h0_indices=state_indices,
-                has_initial_state_ptr=has_init,
-                ht_indices=state_indices,
-                ckpt_indices=ckpt_idx_t,
-                stride_h0_slot=ssm_state.stride(0),
-                stride_ht_slot=ssm_state.stride(0),
-                layer_id=layer_id,
+                h0_indices=vseg_state_indices,
+                has_initial_state_ptr=vseg_has_init,
+                ht_indices=vseg_state_indices,
+                ckpt_indices=vseg_ckpt_idx_t,
+                stride_h0_slot=vseg_ssm_state.stride(0),
+                stride_ht_slot=vseg_ssm_state.stride(0),
+                layer_id=vseg_layer_id,
                 H=H,
                 Hg=Hg,
                 K=K,
