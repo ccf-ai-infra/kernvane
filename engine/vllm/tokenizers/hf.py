@@ -132,6 +132,31 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
         with contextlib.suppress(NotImplementedError):
             max_token_id = max(max_token_id, tokenizer.vocab_size - 1)
 
+    _qwen4_fast_encode = (
+        hasattr(tokenizer, "_encode_text_piece")
+        and getattr(tokenizer, "bos_id", None) is None
+        and not tokenizer_is_fast
+    )
+    _qwen4_simple_keys = frozenset(
+        {
+            "add_special_tokens",
+            "allow_special_tokens",
+            "truncation",
+            "max_length",
+            "return_attention_mask",
+        }
+    )
+
+    def _is_simple_qwen4_kwargs(self_tok, kw: dict) -> bool:
+        if not kw:
+            return True
+        if not _qwen4_simple_keys.issuperset(kw.keys()):
+            return False
+        trunc = kw.get("truncation")
+        if trunc not in (None, False, True, "longest_first", "only_first"):
+            return False
+        return not (trunc and getattr(self_tok, "truncation_side", "right") != "right")
+
     class CachedTokenizer(tokenizer.__class__):  # type: ignore
         @property
         def all_special_ids(self) -> list[int]:
@@ -158,6 +183,49 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
         def __len__(self) -> int:
             return tokenizer_len
+
+        def encode(self, text, *args, **kwargs):
+            if (
+                _qwen4_fast_encode
+                and isinstance(text, str)
+                and not args
+                and _is_simple_qwen4_kwargs(self, kwargs)
+            ):
+                ids = self._encode_text_piece(
+                    text, allow_special=kwargs.get("allow_special_tokens", True)
+                )
+                max_len = kwargs.get("max_length")
+                if kwargs.get("truncation") and max_len is not None:
+                    ids = ids[:max_len]
+                return ids
+            return super().encode(text, *args, **kwargs)
+
+        def __call__(self, text=None, *args, **kwargs):
+            if (
+                _qwen4_fast_encode
+                and isinstance(text, str)
+                and not args
+                and _is_simple_qwen4_kwargs(self, kwargs)
+            ):
+                from transformers.tokenization_utils_base import BatchEncoding
+
+                ids = self._encode_text_piece(
+                    text, allow_special=kwargs.get("allow_special_tokens", True)
+                )
+                max_len = kwargs.get("max_length")
+                if kwargs.get("truncation") and max_len is not None:
+                    ids = ids[:max_len]
+                return_attention_mask = kwargs.get("return_attention_mask")
+                if return_attention_mask is None:
+                    return_attention_mask = "attention_mask" in getattr(
+                        self, "model_input_names", ("input_ids", "attention_mask")
+                    )
+                if return_attention_mask:
+                    return BatchEncoding(
+                        {"input_ids": ids, "attention_mask": [1] * len(ids)}
+                    )
+                return BatchEncoding({"input_ids": ids})
+            return super().__call__(text, *args, **kwargs)
 
         def __reduce__(self):
             return get_cached_tokenizer, (tokenizer,)

@@ -95,6 +95,7 @@ TokenizerMode = Literal[
     "deepseek_v4",
     "inkling",
     "kimi_k3",
+    "qwen4",
     "cohere",
 ]
 ModelDType = Literal["auto", "half", "float16", "bfloat16", "float", "float32"]
@@ -753,6 +754,11 @@ class ModelConfig:
                 self.tokenizer_mode = "kimi_audio"
             elif arch == "KimiK3ForConditionalGeneration":
                 self.tokenizer_mode = "kimi_k3"
+            elif arch in (
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4ExpForConditionalGeneration",
+            ):
+                self.tokenizer_mode = "qwen4"
             elif arch == "DeepseekV32ForCausalLM":
                 self.tokenizer_mode = "deepseek_v32"
             elif arch in (
