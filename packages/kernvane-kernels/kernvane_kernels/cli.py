@@ -10,9 +10,23 @@ from pathlib import Path
 
 import torch
 
-from kernvane_kernels.ops import int8_paged_mqa, kda_decode, radix_topk
+from kernvane_kernels.ops import (
+    int8_paged_mqa,
+    kda_decode,
+    mx_gqa_k8v4,
+    mx_mla_int4,
+    radix_topk,
+)
 from kernvane_kernels.runtime.arch import get_arch_info
 from kernvane_kernels.runtime.policy import resolve_dispatch_table_path
+from kernvane_kernels.runtime.state_tuner import (
+    QUALITY_TIER_MIN_COS,
+    HardwareCaps,
+    ModelSignature,
+    WorkloadEnvelope,
+    recommend_state_config,
+    save_state_policy,
+)
 from kernvane_kernels.runtime.tuner import (
     ALL_TUNABLE_OPS,
     MODEL_PRESETS,
@@ -25,6 +39,8 @@ _ALL_OPS = (
     int8_paged_mqa,
     radix_topk,
     kda_decode,
+    mx_mla_int4,
+    mx_gqa_k8v4,
 )
 
 
@@ -98,6 +114,26 @@ def main(argv: list[str] | None = None) -> None:
         help="Print planned (op, dtype, shape) sweep without running on GPU",
     )
 
+    ts = sub.add_parser(
+        "tune-state",
+        help="Run unified L1+L2+L3 KV/Linear-state autotuner for any model directory",
+    )
+    ts.add_argument("--model", type=Path, required=True, help="Model directory containing config.json")
+    ts.add_argument(
+        "--quality-tier",
+        default="lossless",
+        choices=tuple(QUALITY_TIER_MIN_COS.keys()),
+        help="Accuracy gate tier (default: lossless)",
+    )
+    ts.add_argument("--tp", type=int, default=1, help="Tensor parallel size (default: 1)")
+    ts.add_argument("--avail-kv-gib", type=float, default=32.0, help="Available KV HBM GiB/rank")
+    ts.add_argument("--concurrency", type=int, default=16, help="Target concurrent sessions")
+    ts.add_argument("--avg-ctx", type=int, default=32768, help="Average context length in tokens")
+    ts.add_argument("--turns", type=int, default=2, help="Expected multi-turn count")
+    ts.add_argument("--bench-l2", action="store_true", help="Run live GPU L2 kernel microbenchmarks")
+    ts.add_argument("--output", type=Path, default=None, help="Optional JSON output path")
+    ts.add_argument("--install", action="store_true", help="Save policy JSON into cache dir")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "build" and args.all:
@@ -158,6 +194,32 @@ def main(argv: list[str] | None = None) -> None:
             return
         written = save_dispatch_table(table, output=args.output, install=args.install)
         print(format_summary_markdown(table))
+        if written is not None:
+            print(f"\nSaved dispatch table: {written}")
+        return
+
+    if args.cmd == "tune-state":
+        sig = ModelSignature.from_model_dir(args.model)
+        hw = HardwareCaps.detect()
+        wl = WorkloadEnvelope(
+            tp_size=args.tp,
+            avail_kv_gib_per_rank=args.avail_kv_gib,
+            concurrency=args.concurrency,
+            avg_ctx_len=args.avg_ctx,
+            turns=args.turns,
+        )
+        report = recommend_state_config(
+            sig,
+            hw,
+            wl,
+            quality_tier=args.quality_tier,
+            run_l2_bench=args.bench_l2,
+        )
+        if args.output is not None or args.install:
+            dest = save_state_policy(report, output=args.output)
+            report["saved_path"] = str(dest)
+        print(json.dumps(report, indent=2))
+        return
         for path in written:
             print(f"Saved dispatch table: {path}")
 

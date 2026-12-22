@@ -779,6 +779,120 @@ def apply_serve_profile(
     return resolved_extra, resolved_env, added_env
 
 
+KV_POLICIES = ("off", "auto", "strict", "lossless", "max-cap")
+
+
+def _import_state_tuner():
+    try:
+        from kernvane_kernels.runtime import state_tuner
+
+        return state_tuner
+    except ImportError:
+        pkg_dir = str(KERNELS_PACKAGE)
+        if pkg_dir not in sys.path:
+            sys.path.insert(0, pkg_dir)
+        from kernvane_kernels.runtime import state_tuner
+
+        return state_tuner
+
+
+def apply_kv_policy(
+    kv_policy: str,
+    model_path: str,
+    extra: list[str],
+    env: dict[str, str],
+    added_env: dict[str, str],
+    *,
+    user_extra: list[str] | None = None,
+    user_env: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str], dict[str, str], dict[str, object] | None]:
+    """Resolve and apply an automatic KV/state layout policy via ``state_tuner``.
+
+    Explicit user flags in ``user_extra`` and variables in ``user_env`` always
+    take precedence over policy recommendations.
+    """
+    if kv_policy not in KV_POLICIES:
+        known = ", ".join(KV_POLICIES)
+        raise ValueError(
+            f"Unknown --kv-policy {kv_policy!r}. Choose from: {known}"
+        )
+    if kv_policy == "off":
+        return list(extra), dict(env), dict(added_env), None
+
+    st = _import_state_tuner()
+    sig = st.ModelSignature.from_model_dir(model_path)
+    hw = st.HardwareCaps.detect()
+    tp_size = _infer_tp_size(extra)
+
+    report: dict[str, object] | None = None
+    if kv_policy == "auto":
+        cached = st.default_state_policy_path(hw.arch, sig.model_name)
+        if cached.is_file():
+            try:
+                loaded = json.loads(cached.read_text(encoding="utf-8"))
+                if (
+                    loaded.get("schema_version") == st.STATE_POLICY_SCHEMA_VERSION
+                    and loaded.get("recommended")
+                ):
+                    report = loaded
+            except (OSError, ValueError):
+                report = None
+
+    if report is None:
+        tier = "lossless" if kv_policy == "auto" else kv_policy
+        workload = st.WorkloadEnvelope(tp_size=tp_size)
+        report = st.recommend_state_config(sig, hw, workload, quality_tier=tier)
+
+    rec = report.get("recommended")
+    if not isinstance(rec, dict):
+        return list(extra), dict(env), dict(added_env), {
+            "policy": kv_policy,
+            "plugin": None,
+            "status": "NO_MATCH",
+        }
+
+    resolved_env = dict(env)
+    resolved_added = dict(added_env)
+    protected_env = user_env if user_env is not None else {}
+    for key, val in dict(rec.get("env_flags", {})).items():
+        if key not in protected_env:
+            resolved_env[key] = str(val)
+            resolved_added[key] = str(val)
+
+    resolved_extra = list(extra)
+    protected_flags = user_extra if user_extra is not None else extra
+    cli_tokens = list(rec.get("cli_flags", []))
+    idx = 0
+    while idx < len(cli_tokens):
+        tok = str(cli_tokens[idx])
+        if tok.startswith("--") and idx + 1 < len(cli_tokens) and not str(
+            cli_tokens[idx + 1]
+        ).startswith("--"):
+            val = str(cli_tokens[idx + 1])
+            if not _has_cli_flag(protected_flags, tok) and not _has_cli_flag(
+                resolved_extra, tok
+            ):
+                resolved_extra.extend([tok, val])
+            idx += 2
+        else:
+            if not _has_cli_flag(protected_flags, tok) and not _has_cli_flag(
+                resolved_extra, tok
+            ):
+                resolved_extra.append(tok)
+            idx += 1
+
+    summary: dict[str, object] = {
+        "policy": kv_policy,
+        "quality_tier": report.get("quality_tier"),
+        "plugin": rec.get("plugin"),
+        "linear_state_dtype": rec.get("linear_state_dtype"),
+        "block_size": rec.get("block_size"),
+        "mamba_pad_pct": rec.get("mamba_pad_pct"),
+        "max_kv_tokens": rec.get("max_kv_tokens"),
+    }
+    return resolved_extra, resolved_env, resolved_added, summary
+
+
 def build_native_offload_transfer_config(
     cpu_offload_gb: int,
     *,
@@ -952,6 +1066,16 @@ def serve(args):
         mooncake_dram_gb=mooncake_dram_gb,
         cpu_offload_gb=cpu_offload_gb,
     )
+    kv_policy = getattr(args, "kv_policy", "off")
+    extra, env, added_env, kv_policy_summary = apply_kv_policy(
+        kv_policy,
+        args.model,
+        extra,
+        env,
+        added_env,
+        user_extra=raw_extra,
+        user_env=base_env,
+    )
 
     if mooncake_dram_gb is None and cpu_offload_gb is None:
         vllm_cmd = [
@@ -968,16 +1092,14 @@ def serve(args):
             *extra,
         ]
         if dry_run:
-            print(
-                json.dumps(
-                    {
-                        "profile": profile_name,
-                        "env_overrides": added_env,
-                        "vllm_cmd": vllm_cmd,
-                    },
-                    indent=2,
-                )
-            )
+            payload: dict[str, object] = {
+                "profile": profile_name,
+                "env_overrides": added_env,
+                "vllm_cmd": vllm_cmd,
+            }
+            if kv_policy_summary is not None:
+                payload["kv_policy"] = kv_policy_summary
+            print(json.dumps(payload, indent=2))
             return
         os.execve(sys.executable, vllm_cmd, env)
         return
@@ -1290,6 +1412,15 @@ def main():
         help=(
             "Reuse threshold for CPUOffloadingSpec (>=2 filters one-shot prompts; "
             "not supported with --tiering-fs-dir)."
+        ),
+    )
+    serve_parser.add_argument(
+        "--kv-policy",
+        choices=KV_POLICIES,
+        default="off",
+        help=(
+            "Automatic KV/state layout policy via kernvane-kernels state_tuner "
+            "(off, auto, strict, lossless, max-cap; default: off)."
         ),
     )
     serve_parser.add_argument("extra", nargs=argparse.REMAINDER)
