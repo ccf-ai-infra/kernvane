@@ -17,8 +17,12 @@ from vllm.utils.torch_utils import (
 logger = init_logger(__name__)
 
 # Default round-robin depth for the UVA buffer pools. Must be >= the number of
-# concurrent in-flight steps (engine batch_queue_size).
-_DEFAULT_MAX_CONCURRENCY = 2
+# concurrent in-flight steps (engine batch_queue_size) plus headroom for
+# post-copy_event GPU work (e.g. postprocess_sampled / speculator.propose)
+# under async_scheduling=True, where step T+2 can begin CPU staging right after
+# step T's copy_event completes while step T's draft kernels are still queued.
+_MIN_DEFAULT_MAX_CONCURRENCY = 4
+_DEFAULT_MAX_CONCURRENCY = _MIN_DEFAULT_MAX_CONCURRENCY
 
 # Elements copied per program in `_apply_write_kernel`.
 _WRITE_BLOCK_SIZE = 1024
@@ -26,7 +30,7 @@ _WRITE_BLOCK_SIZE = 1024
 
 def set_default_max_concurrency(n: int) -> None:
     global _DEFAULT_MAX_CONCURRENCY
-    _DEFAULT_MAX_CONCURRENCY = max(2, n)
+    _DEFAULT_MAX_CONCURRENCY = max(_MIN_DEFAULT_MAX_CONCURRENCY, n)
 
 
 class UvaBuffer:
@@ -64,7 +68,9 @@ class NonUvaBuffer:
 class UvaBufferPool:
     """Preallocate each slot at size, growing its first dimension as needed.
 
-    Callers must retire a slot's GPU readers before reuse, including growth.
+    Callers must retire a slot's GPU readers before reuse; replaced buffers on
+    slot growth are deferred via CUDA events until the current stream retires
+    them so pinned host memory is not freed while in-flight kernels read it.
     """
 
     def __init__(
@@ -82,15 +88,29 @@ class UvaBufferPool:
         # UVA buffers for concurrency
         self._buffer_cls = UvaBuffer if is_uva_available() else NonUvaBuffer
         self._uva_bufs = [self._buffer_cls(size, dtype) for _ in range(max_concurrency)]
+        # Buffers replaced during growth, retained until their recorded stream
+        # event completes so pinned host memory is not freed under GPU readers.
+        self._retired_bufs: list[tuple[torch.cuda.Event, UvaBuffer | NonUvaBuffer]] = []
         # Current buffer index
         self._curr = 0
 
     def copy_to_uva(self, x: torch.Tensor | np.ndarray | list) -> torch.Tensor:
+        if self._retired_bufs:
+            self._retired_bufs = [
+                pair for pair in self._retired_bufs if not pair[0].query()
+            ]
         # Round robin to the next buffer.
         self._curr = (self._curr + 1) % self.max_concurrency
         buf = self._uva_bufs[self._curr]
         n = len(x)
         if n > buf.cpu.shape[0]:
+            if (
+                torch.cuda.is_available()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                ev = torch.cuda.Event()
+                ev.record(torch.cuda.current_stream())
+                self._retired_bufs.append((ev, buf))
             capacity = 1 << (n - 1).bit_length()
             buf = self._buffer_cls((capacity, *buf.cpu.shape[1:]), self.dtype)
             self._uva_bufs[self._curr] = buf
