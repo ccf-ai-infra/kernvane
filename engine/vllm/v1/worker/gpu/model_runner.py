@@ -232,7 +232,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 
-        self.output_copy_stream = torch.cuda.Stream(self.device)
+        self.output_copy_stream: torch.cuda.Stream | None
+        disable_maca_async_output = False
+        if self.model_config.runner_type != "pooling" and current_platform.is_maca():
+            import vllm_metax.envs as mx_envs
+
+            disable_maca_async_output = bool(mx_envs.VLLM_METAX_DISABLE_ASYNC_OUTPUT)
+        self.output_copy_stream = (
+            None if disable_maca_async_output else torch.cuda.Stream(self.device)
+        )
 
         # Pipeline parallelism.
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
@@ -2259,7 +2267,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampler_output=sampler_output,
             num_sampled_tokens=num_sampled,
             main_stream=self.main_stream,
-            copy_stream=self.output_copy_stream,
+            copy_stream=self.output_copy_stream or self.main_stream,
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
         )

@@ -55,7 +55,7 @@ def _wrap_load_model(original: Callable[..., Any]) -> Callable[..., Any]:
             recorder.attach(self.eplb_state)
         # Both runner versions have a single load_model patch. Import lazily
         # to keep the startup manifest after the other plugin registrations.
-        from ..precision_audit import refresh_layer_hash_hooks
+        from vllm_metax.diagnostics.precision_audit import refresh_layer_hash_hooks
 
         refresh_layer_hash_hooks(self)
         return result

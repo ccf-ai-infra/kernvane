@@ -25,13 +25,23 @@
 import ctypes
 import functools
 import platform
-from dataclasses import dataclass
 from typing import Any
 
 import torch
 from torch.distributed import ReduceOp
 
 from vllm import envs
+from vllm.distributed.device_communicators.pynccl_types import (
+    Function,
+    buffer_type,
+    cudaStream_t,
+    ncclComm_t,
+    ncclDataType_t,
+    ncclRedOp_t,
+    ncclResult_t,
+    ncclUniqueId,
+    ncclWindow_t,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.nccl import find_nccl_library
@@ -41,15 +51,6 @@ logger = init_logger(__name__)
 # === export types and functions from nccl to Python ===
 # for the original nccl definition, please check
 # https://github.com/NVIDIA/nccl/blob/master/src/nccl.h.in
-
-ncclResult_t = ctypes.c_int
-ncclComm_t = ctypes.c_void_p
-ncclWindow_t = ctypes.c_void_p
-
-
-class ncclUniqueId(ctypes.Structure):
-    _fields_ = [("internal", ctypes.c_byte * 128)]
-
 
 NCCL_UNIQUE_ID_BYTES = ctypes.sizeof(ncclUniqueId)
 
@@ -85,12 +86,6 @@ class ncclCommProperties(ctypes.Structure):
         ("ginSupport", ctypes.c_bool * 64),
         ("devCommRuntimeVersionSize", ctypes.c_size_t),
     ]
-
-
-cudaStream_t = ctypes.c_void_p
-buffer_type = ctypes.c_void_p
-
-ncclDataType_t = ctypes.c_int
 
 
 class ncclDataTypeEnum:
@@ -147,9 +142,6 @@ class ncclDataTypeEnum:
         )
 
 
-ncclRedOp_t = ctypes.c_int
-
-
 class ncclRedOpTypeEnum:
     ncclSum = 0
     ncclProd = 1
@@ -171,13 +163,6 @@ class ncclRedOpTypeEnum:
         if op == ReduceOp.AVG:
             return cls.ncclAvg
         raise ValueError(f"Unsupported op: {op}")
-
-
-@dataclass
-class Function:
-    name: str
-    restype: Any
-    argtypes: list[Any]
 
 
 class NCCLLibrary:
@@ -658,6 +643,12 @@ class NCCLLibrary:
 
     def ncclCommWindowDeregister(self, comm: ncclComm_t, window: ncclWindow_t) -> None:
         self.NCCL_CHECK(self._funcs["ncclCommWindowDeregister"](comm, window))
+
+
+if current_platform.is_maca():
+    from vllm_metax.distributed.device_communicators.pynccl_wrapper import (
+        MCCLLibrary as NCCLLibrary,  # noqa: F811
+    )
 
 
 __all__ = [

@@ -47,6 +47,13 @@ def import_pynvml():
     After all the troubles, we decide to copy the official `pynvml`
     module to our codebase, and use it directly.
     """
+    platforms_mod = sys.modules.get("vllm.platforms")
+    cur_plat = getattr(platforms_mod, "_current_platform", None)
+    if cur_plat is not None and cur_plat.is_maca():
+        from vllm_metax.utils import import_pymxsml
+
+        return import_pymxsml()
+
     import vllm.third_party.pynvml as pynvml
 
     return pynvml

@@ -135,6 +135,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.copy_event = torch.cuda.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
 
+        if copy_stream is None:
+            copy_stream = main_stream
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
 

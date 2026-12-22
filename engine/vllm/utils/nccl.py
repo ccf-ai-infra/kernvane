@@ -22,6 +22,12 @@ def find_nccl_library() -> str:
 
     Uses `VLLM_NCCL_SO_PATH` if set; otherwise chooses by torch backend.
     """
+    from vllm.platforms import current_platform
+
+    if current_platform.is_maca():
+        from vllm_metax.utils.mccl import find_mccl_library
+
+        return find_mccl_library()
     so_file = envs.VLLM_NCCL_SO_PATH
     if so_file:
         logger.info(

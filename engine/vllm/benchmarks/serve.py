@@ -2046,6 +2046,10 @@ def add_cli_args(parser: FlexibleArgumentParser):
         help="Generate a matplotlib figure with dataset statistics showing "
         "prompt tokens, output tokens, and combined token distributions.",
     )
+    from vllm.platforms import current_platform
+
+    if current_platform.is_maca():
+        parser.set_defaults(temperature=0.0)
 
 
 def main(args: argparse.Namespace) -> dict[str, Any]:

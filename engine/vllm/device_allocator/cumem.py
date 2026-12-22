@@ -29,28 +29,36 @@ from vllm.platforms import current_platform
 from vllm.utils.system_utils import find_loaded_library
 from vllm.utils.torch_utils import PIN_MEMORY
 
+if current_platform.is_maca():
+    import sys
+
+    import vllm_metax.device_allocator.cumem as _metax_cumem
+
+    sys.modules[__name__] = _metax_cumem
+
 logger = init_logger(__name__)
 
 
 cumem_available = False
 libcudart: Any = None
-try:
-    from vllm.cumem_allocator import (
-        init_module,
-        python_create_and_map,
-        python_unmap_and_release,
-    )
-    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+if not current_platform.is_maca():
+    try:
+        from vllm.cumem_allocator import (
+            init_module,
+            python_create_and_map,
+            python_unmap_and_release,
+        )
+        from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 
-    lib_name = find_loaded_library("cumem_allocator")
-    libcudart = CudaRTLibrary()
-    cumem_available = True
-except ModuleNotFoundError:
-    # only cuda and rocm platforms support cumem allocator
-    init_module = None
-    python_create_and_map = None
-    python_unmap_and_release = None
-    lib_name = None
+        lib_name = find_loaded_library("cumem_allocator")
+        libcudart = CudaRTLibrary()
+        cumem_available = True
+    except ModuleNotFoundError:
+        # only cuda and rocm platforms support cumem allocator
+        init_module = None
+        python_create_and_map = None
+        python_unmap_and_release = None
+        lib_name = None
 
 
 def create_and_map(allocation_handle: HandleType) -> None:
