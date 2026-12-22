@@ -234,10 +234,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.output_copy_stream: torch.cuda.Stream | None
         disable_maca_async_output = False
-        if self.model_config.runner_type != "pooling" and current_platform.is_maca():
+        self._metax_hwq_balancing_enabled = False
+        self._metax_hwq_balanced_tagged = False
+        if current_platform.is_maca():
             import vllm_metax.envs as mx_envs
 
-            disable_maca_async_output = bool(mx_envs.VLLM_METAX_DISABLE_ASYNC_OUTPUT)
+            disable_maca_async_output = bool(
+                mx_envs.VLLM_METAX_DISABLE_ASYNC_OUTPUT
+                and self.model_config.runner_type != "pooling"
+            )
+            if mx_envs.VLLM_METAX_ENABLE_MRV2_HWQ_BALANCING:
+                if mx_envs.VLLM_METAX_DISABLE_ASYNC_OUTPUT:
+                    logger.warning(
+                        "MRV2 HWQ balancing requires "
+                        "VLLM_METAX_DISABLE_ASYNC_OUTPUT=0; "
+                        "skipping because asynchronous output is disabled."
+                    )
+                else:
+                    self._metax_hwq_balancing_enabled = True
         self.output_copy_stream = (
             None if disable_maca_async_output else torch.cuda.Stream(self.device)
         )
@@ -2271,6 +2285,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
         )
+        if (
+            self._metax_hwq_balancing_enabled
+            and not self._metax_hwq_balanced_tagged
+            and not input_batch.has_prefill
+        ):
+            torch.cuda.nvtx.range_push("ActiveStreamsToHwQueues_Balanced")
+            torch.cuda.nvtx.range_pop()
+            self._metax_hwq_balanced_tagged = True
+            logger.info("MetaX HWQ balancing requested after decode output submission")
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
         defer_kv_finalize = self.speculator is not None

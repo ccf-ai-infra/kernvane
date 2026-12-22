@@ -9,6 +9,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
@@ -37,6 +38,28 @@ from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
 from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
 from vllm.v1.worker.gpu.states import RequestState
+
+_MCOPLIB_GUMBEL_SAMPLE = None
+_MCOPLIB_GUMBEL_TRIED = False
+
+
+def _get_mcoplib_gumbel_sample():
+    global _MCOPLIB_GUMBEL_SAMPLE, _MCOPLIB_GUMBEL_TRIED
+    if not _MCOPLIB_GUMBEL_TRIED:
+        _MCOPLIB_GUMBEL_TRIED = True
+        if current_platform.is_maca():
+            import vllm_metax.envs as mx_envs
+
+            if mx_envs.USE_PRECOMPILED_KERNEL:
+                try:
+                    from mcoplib.triton_gumbel_sample import (
+                        gumbel_sample as _mcoplib_gumbel,
+                    )
+
+                    _MCOPLIB_GUMBEL_SAMPLE = _mcoplib_gumbel
+                except ImportError:
+                    pass
+    return _MCOPLIB_GUMBEL_SAMPLE
 
 
 class Sampler:
@@ -347,14 +370,32 @@ class Sampler:
             processed_logits = apply_top_k_top_p(
                 processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
             )
-            sampled = gumbel_sample(
-                processed_logits,
-                expanded_idx_mapping,
-                self.sampling_states.temperature.gpu,
-                self.sampling_states.seeds.gpu,
-                pos,
-                apply_temperature=False,
-                is_drafting=False,
-                use_fp64=self.use_fp64_gumbel,
-            )
+            mcoplib_gumbel = _get_mcoplib_gumbel_sample()
+            if mcoplib_gumbel is not None:
+                sampled = mcoplib_gumbel(
+                    processed_logits,
+                    expanded_idx_mapping,
+                    self.sampling_states.temperature.gpu,
+                    self.sampling_states.seeds.gpu,
+                    pos,
+                    apply_temperature=False,
+                    is_drafting=False,
+                    use_fp64=self.use_fp64_gumbel,
+                    all_greedy=bool(
+                        np.all(
+                            self.sampling_states.temperature.np[idx_mapping_np] == 0.0
+                        )
+                    ),
+                )
+            else:
+                sampled = gumbel_sample(
+                    processed_logits,
+                    expanded_idx_mapping,
+                    self.sampling_states.temperature.gpu,
+                    self.sampling_states.seeds.gpu,
+                    pos,
+                    apply_temperature=False,
+                    is_drafting=False,
+                    use_fp64=self.use_fp64_gumbel,
+                )
         return sampled, processed_logits

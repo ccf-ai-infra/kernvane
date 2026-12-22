@@ -522,7 +522,7 @@ class SpeculativeConfig:
     also cover the tokens the drafter reads after each block, so engines
     sharing a KV store and external consumers of KV cache events must use the
     same setting."""
-    draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
+    draft_lm_head_quantization: Literal["fp8", "nvfp4", "int8"] | None = None
     """Quantize the drafter's copy of a target lm_head it shares (EAGLE and
     MTP). "fp8" uses per-row weight and per-token activation scales on the
     platform's FP8 linear kernel; "nvfp4" is weight-only on the platform's

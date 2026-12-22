@@ -3,12 +3,10 @@
 import pytest
 import torch
 
+import vllm.model_executor.layers.quantization.online.lm_head as online_lm_head
 import vllm_metax.envs as mx_envs
 from vllm_metax.models.qwen4_exp.metax.ops import hc as hc_ops
-from vllm_metax.patch.enhancement.performance import (
-    gdn_mtp_triton,
-    int8_lm_head_patch,
-)
+from vllm_metax.patch.enhancement.performance import gdn_mtp_triton
 
 
 @pytest.mark.parametrize(
@@ -54,7 +52,7 @@ def test_int8_lm_head_installed_quantizer_fidelity():
     """Invoke the installed _quantize_int8_per_channel path directly."""
     torch.manual_seed(42)
     w = torch.randn(512, 256, dtype=torch.bfloat16) * 0.05
-    w_kn, scales = int8_lm_head_patch._quantize_int8_per_channel(w)
+    w_kn, scales = online_lm_head._quantize_int8_per_channel(w)
     assert w_kn.dtype == torch.int8
     assert w_kn.shape == (256, 512)
     assert scales.shape == (512, 1)

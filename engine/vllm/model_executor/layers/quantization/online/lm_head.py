@@ -80,9 +80,77 @@ class _LMHeadNvfp4Method(OnlineLinearBase):
         return self.kernel.apply_weights(layer, x, bias)
 
 
+def _quantize_int8_per_channel(
+    weight: torch.Tensor, chunk_rows: int = 8192
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-row INT8 quantization of weight [N, K].
+
+    Returns column-major INT8 view [K, N] backed by contiguous [N, K] storage
+    and fp32 per-row scales [N, 1].
+    """
+    n, k = weight.shape
+    q_nk = torch.empty((n, k), dtype=torch.int8, device=weight.device)
+    scales = torch.empty((n, 1), dtype=torch.float32, device=weight.device)
+    for start in range(0, n, chunk_rows):
+        rows = slice(start, start + chunk_rows)
+        w_chunk = weight[rows].float()
+        amax = w_chunk.abs().amax(dim=-1, keepdim=True)
+        scale = (amax / 127.0).clamp_(min=1e-12)
+        q_nk[rows] = (w_chunk / scale).round().clamp_(-127.0, 127.0).to(torch.int8)
+        scales[rows] = scale
+    return q_nk.t(), scales
+
+
+def _resolve_int8_scaled_mm():
+    try:
+        from vllm_metax.model_executor.layers.quantization import (
+            _python_api_ops as mctlass_ops,
+        )
+
+        return mctlass_ops.cutlass_scaled_mm
+    except ImportError:
+        from vllm import _custom_ops as ops
+
+        return ops.cutlass_scaled_mm
+
+
+class _LMHeadInt8Method(OnlineLinearBase):
+    """Online symmetric per-row W8A8 INT8 lm_head using MCTLASS scaled_mm."""
+
+    activation_quant_key = None
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        w_kn, scales = _quantize_int8_per_channel(layer.weight)
+        replace_parameter(layer, "weight", w_kn)
+        replace_parameter(layer, "weight_scale", scales)
+        self._scaled_mm = _resolve_int8_scaled_mm()
+
+    def apply(
+        self,
+        layer: Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from vllm import _custom_ops as ops
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+        x_q, x_s, _ = ops.scaled_int8_quant(x_2d, None, None, symmetric=True)
+        out = self._scaled_mm(
+            x_q,
+            layer.weight,
+            scale_a=x_s,
+            scale_b=layer.weight_scale,
+            out_dtype=x.dtype,
+            bias=bias,
+        )
+        return out.view(*orig_shape[:-1], out.shape[-1])
+
+
 _LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
     "fp8": Fp8PtpcOnlineLinearMethod,
     "nvfp4": _LMHeadNvfp4Method,
+    "int8": _LMHeadInt8Method,
 }
 
 
@@ -129,7 +197,7 @@ _SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str]] = WeakKeyDiction
 
 
 def quantized_lm_head_copy(
-    lm_head: ParallelLMHead, quantization: Literal["fp8", "nvfp4"]
+    lm_head: ParallelLMHead, quantization: Literal["fp8", "nvfp4", "int8"]
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 

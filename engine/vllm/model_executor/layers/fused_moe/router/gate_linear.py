@@ -279,6 +279,18 @@ class GateLinear(ReplicatedLinear):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if current_platform.is_maca():
+            from vllm_metax.ops.c550_decode_ops import try_gate_linear_fp32
+
+            out = try_gate_linear_fp32(
+                x,
+                self.weight,
+                out_dtype=self.out_dtype,
+                no_bias=self._router_gemm_no_bias,
+            )
+            if out is not None:
+                return self._return(out)
+
         # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 out,
         # any dims w/ K divisible by 8)
         if (
