@@ -24,6 +24,11 @@ _F2_PINNED_IDX = 0
 
 _F2_V2_RESOLVED = False
 _F2_V2_FN = None
+_F2_V3_FN = None
+_F2_V4_FN = None
+_F2_V3_ENABLED = os.environ.get("VLLM_METAX_GDN_F2_C550_V3", "1") != "0"
+_F2_V4_ENABLED = os.environ.get("VLLM_METAX_GDN_F2_C550_V4", "1") != "0"
+_F2_V3_FAST_RCP = os.environ.get("VLLM_METAX_GDN_F2_V3_FAST_RCP", "0") == "1"
 _F2_SCRATCH_MAX_L = 4096
 _F2_SCRATCH: dict[
     tuple[torch.dtype, torch.device],
@@ -32,7 +37,7 @@ _F2_SCRATCH: dict[
 
 
 def _get_f2_v2_fn():
-    global _F2_V2_RESOLVED, _F2_V2_FN
+    global _F2_V2_RESOLVED, _F2_V2_FN, _F2_V3_FN, _F2_V4_FN
     if not _F2_V2_RESOLVED:
         from vllm_metax.ops.c550_qwen4_ops import (
             get_gdn_prefill_c550_ops,
@@ -41,6 +46,8 @@ def _get_f2_v2_fn():
         gdn_ext = get_gdn_prefill_c550_ops()
         if gdn_ext is not None:
             _F2_V2_FN = getattr(gdn_ext, "fused_conv1d_post_conv_f2_v2_c550", None)
+            _F2_V3_FN = getattr(gdn_ext, "fused_conv1d_post_conv_f2_v3_c550", None)
+            _F2_V4_FN = getattr(gdn_ext, "fused_conv1d_post_conv_f2_v4_c550", None)
         _F2_V2_RESOLVED = True
     return _F2_V2_FN
 
@@ -122,7 +129,7 @@ def build_gdn_f2_plan(
     if total_toks < f2_min_len:
         return None
     if os.environ.get("VLLM_METAX_GDN_F2_C550_V2", "1") != "0":
-        block_m = 16
+        block_m = 64 if (_F2_V4_ENABLED and total_toks >= 4096) else 16
     elif total_toks >= 6144:
         block_m = 64
     elif total_toks >= 2048:
@@ -435,6 +442,103 @@ def fused_conv1d_post_conv_f2(
             and chunk_off_ptr.is_contiguous()
         ):
             hpc = 4 if L <= 1024 else 16
+            if (
+                _F2_V4_ENABLED
+                and _F2_V4_FN is not None
+                and weight.is_contiguous()
+                and cs1 == 1
+                and ((cs0 | cs2) & 7) == 0
+                and (
+                    (
+                        conv_states.data_ptr()
+                        | q.data_ptr()
+                        | k.data_ptr()
+                        | v.data_ptr()
+                    )
+                    & 15
+                )
+                == 0
+                and q.is_contiguous()
+                and k.is_contiguous()
+                and v.is_contiguous()
+                and g.is_contiguous()
+                and beta.is_contiguous()
+            ):
+                _F2_V4_FN(
+                    mixed_qkv,
+                    weight,
+                    conv_states,
+                    cache_indices,
+                    has_initial_state,
+                    query_start_loc,
+                    batch_ptr,
+                    chunk_off_ptr,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    int(n_chunks),
+                    int(block_m),
+                    int(PAD_SLOT_ID),
+                    int(NULL_BLOCK_ID),
+                    bool(apply_l2norm),
+                    int(hpc),
+                )
+                return q, k, v, g, beta
+            if (
+                _F2_V3_ENABLED
+                and _F2_V3_FN is not None
+                and weight.is_contiguous()
+                and cs1 == 1
+                and ((cs0 | cs2) & 7) == 0
+                and (
+                    (
+                        conv_states.data_ptr()
+                        | q.data_ptr()
+                        | k.data_ptr()
+                        | v.data_ptr()
+                    )
+                    & 15
+                )
+                == 0
+                and q.is_contiguous()
+                and k.is_contiguous()
+                and v.is_contiguous()
+                and g.is_contiguous()
+                and beta.is_contiguous()
+            ):
+                _F2_V3_FN(
+                    mixed_qkv,
+                    weight,
+                    conv_states,
+                    cache_indices,
+                    has_initial_state,
+                    query_start_loc,
+                    batch_ptr,
+                    chunk_off_ptr,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    int(n_chunks),
+                    int(block_m),
+                    int(PAD_SLOT_ID),
+                    int(NULL_BLOCK_ID),
+                    bool(apply_l2norm),
+                    int(hpc),
+                    bool(_F2_V3_FAST_RCP),
+                )
+                return q, k, v, g, beta
             f2_v2_fn(
                 mixed_qkv,
                 weight,

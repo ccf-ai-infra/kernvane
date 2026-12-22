@@ -108,6 +108,7 @@ def test_env_kill_switches(monkeypatch: pytest.MonkeyPatch) -> None:
     assert c550_qwen4_ops.is_c550_hc_combine_norm_exact_enabled() is False
     assert c550_qwen4_ops.is_c550_qsa_topk_large_enabled() is False
     assert c550_qwen4_ops.is_c550_qsa_indexer_contig_fp16_enabled() is False
+    assert c550_qwen4_ops.is_c550_qsa_indexer_mctlass_enabled() is False
 
     monkeypatch.setenv("KERNVANE_C550_FAST_PREFILL_OPS", "1")
     monkeypatch.setenv("KERNVANE_C550_QSA_TOPK_LARGE", "0")
@@ -115,6 +116,9 @@ def test_env_kill_switches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("KERNVANE_C550_QSA_TOPK_LARGE", raising=False)
     monkeypatch.setenv("KERNVANE_C550_QSA_INDEXER_CONTIG_FP16", "0")
     assert c550_qwen4_ops.is_c550_qsa_indexer_contig_fp16_enabled() is False
+    monkeypatch.delenv("KERNVANE_C550_QSA_INDEXER_CONTIG_FP16", raising=False)
+    monkeypatch.setenv("KERNVANE_C550_QSA_INDEXER_MCTLASS", "0")
+    assert c550_qwen4_ops.is_c550_qsa_indexer_mctlass_enabled() is False
 
 
 def test_guard_matrix_rejects_cpu_and_bad_shapes() -> None:

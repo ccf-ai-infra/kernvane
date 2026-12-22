@@ -137,7 +137,6 @@ def chunk_fwd_kernel_o(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
-
 @triton.jit(do_not_specialize=["T"])
 def _chunk_fwd_kernel_o_direct(
     q,
@@ -216,6 +215,29 @@ def _chunk_fwd_kernel_o_direct(
     b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
+
+_GDN_CHUNK_O_C550_ENABLED = os.environ.get("VLLM_METAX_GDN_CHUNK_O_C550", "1") != "0"
+_GDN_CHUNK_O_C550_RESOLVED = False
+_GDN_CHUNK_O_C550_FN = None
+
+
+def _get_gdn_chunk_o_c550_fn():
+    global _GDN_CHUNK_O_C550_RESOLVED, _GDN_CHUNK_O_C550_FN
+    if not _GDN_CHUNK_O_C550_RESOLVED:
+        try:
+            from vllm_metax.ops.c550_qwen4_ops import (
+                get_gdn_prefill_c550_ops,
+            )
+
+            ext = get_gdn_prefill_c550_ops()
+            if ext is not None:
+                _GDN_CHUNK_O_C550_FN = getattr(ext, "chunk_fwd_o_c550", None)
+        except Exception:
+            _GDN_CHUNK_O_C550_FN = None
+        _GDN_CHUNK_O_C550_RESOLVED = True
+    return _GDN_CHUNK_O_C550_FN
+
+
 def chunk_fwd_o(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -244,6 +266,45 @@ def chunk_fwd_o(
         o = core_attn_out[: v.numel()].view(*v.shape)
     else:
         o = torch.empty_like(v)
+
+    if (
+        _GDN_CHUNK_O_C550_ENABLED
+        and K == 128
+        and V == 128
+        and BT == 64
+        and H == 32
+        and Hg == 16
+        and g is not None
+        and 0 < NT <= 65535
+        and B * H <= 65535
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and h.dtype == torch.bfloat16
+        and o.dtype == torch.bfloat16
+        and g.dtype == torch.float32
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and h.is_contiguous()
+        and g.is_contiguous()
+        and o.is_contiguous()
+        and (
+            (q.data_ptr() | k.data_ptr() | v.data_ptr() | h.data_ptr() | o.data_ptr())
+            & 15
+        )
+        == 0
+        and cu_seqlens is not None
+        and cu_seqlens.dtype == torch.int32
+        and cu_seqlens.is_contiguous()
+        and chunk_indices is not None
+        and chunk_indices.dtype == torch.int32
+        and chunk_indices.is_contiguous()
+    ):
+        _co_fn = _get_gdn_chunk_o_c550_fn()
+        if _co_fn is not None:
+            _co_fn(q, k, v, h, g, o, cu_seqlens, chunk_indices, float(scale))
+            return o
 
     if (
         K == 128
