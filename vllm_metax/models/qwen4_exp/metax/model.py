@@ -1475,6 +1475,11 @@ class Qwen4ExpForCausalLM(
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
+        import transformers
+
+        qwen4_moe_cfg = getattr(transformers, "Qwen4MoeConfig", None)
+        if isinstance(qwen4_moe_cfg, type):
+            return self.ctx.get_hf_config((Qwen4ExpConfig, qwen4_moe_cfg))
         return self.ctx.get_hf_config(Qwen4ExpConfig)
 
 
