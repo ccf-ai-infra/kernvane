@@ -156,6 +156,12 @@ def _fp8_kv_pages(
 ) -> tuple[torch.Tensor, int | None]:
     """The cache as the fp8 kernel's 64-token pages, and the block stride in
     rows when a block spans several pages."""
+    # MX kernels use logical slots and the original physical page stride.
+    # Never pad/truncate the last page or include adjacent layers in the view.
+    if kv_cache.shape[-1] in (288, 320) and is_mx_mla_int4_enabled():
+        if kv_cache.shape[1] != block_size:
+            raise ValueError("MX-MLA page size differs from the block table")
+        return kv_cache, None
     if block_size == 64:
         return kv_cache, None
     rows, block_stride_rows = flat_kv_row_view(kv_cache, block_size)
@@ -2327,14 +2333,10 @@ class FlashMLASparseImpl(
     ) -> None:
         if kv_cache_dtype == "fp8_ds_mla":
             if self.qk_rope_head_dim == 0 and is_mx_mla_int4_enabled():
-                concat_and_cache_mx_mla_int4(
-                    kv_c_normed, k_pe, kv_cache, slot_mapping
-                )
+                concat_and_cache_mx_mla_int4(kv_c_normed, k_pe, kv_cache, slot_mapping)
                 return
             if is_int8_kv_656_enabled():
-                concat_and_cache_mla_int8_656(
-                    kv_c_normed, k_pe, kv_cache, slot_mapping
-                )
+                concat_and_cache_mla_int8_656(kv_c_normed, k_pe, kv_cache, slot_mapping)
                 return
         super().do_kv_cache_update(
             kv_c_normed,

@@ -19,11 +19,11 @@ namespace kernvane_kernels {
 // ---------------------------------------------------------------------------
 // 1. Canonical MX-MLA-INT4 Layout ABI (NoPE-only D=512, e.g. Sage-S2.1-Flash)
 //    - GROUP_SIZE == 32 -> MX-MLA-288:
-//        Bytes [0..256)   : 512 symmetric INT4 values (2/byte, low=even, hi=odd)
-//        Bytes [256..288) : 16 BF16 per-group scales (amax / 7.0)
+//        Bytes [0..256)   : 512 symmetric INT4 values (2/byte, low=even,
+//        hi=odd) Bytes [256..288) : 16 BF16 per-group scales (amax / 7.0)
 //    - GROUP_SIZE == 16 -> MX-MLA-320:
-//        Bytes [0..256)   : 512 symmetric INT4 values (2/byte, low=even, hi=odd)
-//        Bytes [256..320) : 32 BF16 per-group scales (amax / 7.0)
+//        Bytes [0..256)   : 512 symmetric INT4 values (2/byte, low=even,
+//        hi=odd) Bytes [256..320) : 32 BF16 per-group scales (amax / 7.0)
 // ---------------------------------------------------------------------------
 template <int GROUP_SIZE>
 struct MxMlaInt4Layout {
@@ -32,8 +32,8 @@ struct MxMlaInt4Layout {
   static constexpr int kDim = 512;
   static constexpr int kGroupSize = GROUP_SIZE;
   static constexpr int kNumGroups = kDim / kGroupSize;
-  static constexpr int kDataBytes = kDim / 2;              // 256 B
-  static constexpr int kScaleBytes = kNumGroups * 2;       // 32 B (g32) / 64 B (g16)
+  static constexpr int kDataBytes = kDim / 2;         // 256 B
+  static constexpr int kScaleBytes = kNumGroups * 2;  // 32 B (g32) / 64 B (g16)
   static constexpr int kRowBytes = kDataBytes + kScaleBytes;  // 288 B / 320 B
 };
 
@@ -42,14 +42,14 @@ struct MxMlaInt4Layout {
 //     Single-slot packed layout per (block, slot, kv_head), 16-byte aligned:
 //     - HEAD_DIM == 128 -> 208 B/head/tok (2.46x HBM capacity vs 512 B BF16):
 //         Bytes [0..128)   : 128 signed INT8 Key values (4 groups of 32)
-//         Bytes [128..192) : 128 packed symmetric INT4 Value nibbles (4 groups of 32)
-//         Bytes [192..200) : 4 BF16 Key per-group scales (amax / 127.0)
+//         Bytes [128..192) : 128 packed symmetric INT4 Value nibbles (4 groups
+//         of 32) Bytes [192..200) : 4 BF16 Key per-group scales (amax / 127.0)
 //         Bytes [200..208) : 4 BF16 Value per-group scales (amax / 7.0)
 //     - HEAD_DIM == 256 -> 416 B/head/tok (2.46x HBM capacity vs 1024 B BF16):
 //         Bytes [0..256)   : 256 signed INT8 Key values (8 groups of 32)
-//         Bytes [256..384) : 256 packed symmetric INT4 Value nibbles (8 groups of 32)
-//         Bytes [384..400) : 8 BF16 Key per-group scales
-//         Bytes [400..416) : 8 BF16 Value per-group scales
+//         Bytes [256..384) : 256 packed symmetric INT4 Value nibbles (8 groups
+//         of 32) Bytes [384..400) : 8 BF16 Key per-group scales Bytes
+//         [400..416) : 8 BF16 Value per-group scales
 // ---------------------------------------------------------------------------
 template <int HEAD_DIM>
 struct MxGqaK8V4Layout {
@@ -70,7 +70,8 @@ struct MxGqaK8V4Layout {
 };
 
 // ---------------------------------------------------------------------------
-// 2. Host + Device BF16 bit conversion helpers (zero memcpy / strict-aliasing safe)
+// 2. Host + Device BF16 bit conversion helpers (zero memcpy / strict-aliasing
+// safe)
 // ---------------------------------------------------------------------------
 #if KK_GPU_BUILD
 __device__ __forceinline__ short float_to_bf16_bits(float x) {
@@ -80,7 +81,8 @@ __device__ __forceinline__ short float_to_bf16_bits(float x) {
 }
 
 __device__ __forceinline__ float bf16_bits_to_float(short raw) {
-  return __uint_as_float(static_cast<uint32_t>(static_cast<uint16_t>(raw)) << 16);
+  return __uint_as_float(static_cast<uint32_t>(static_cast<uint16_t>(raw))
+                         << 16);
 }
 
 __device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2_u32(float a, float b) {
@@ -91,14 +93,15 @@ __device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2_u32(float a, float b) {
   return ba | bb;
 }
 
-__device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2_fast(float a, float b) {
+__device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2_fast(float a,
+                                                              float b) {
   const uint32_t ua = __float_as_uint(a) + 0x8000u;
   const uint32_t ub = __float_as_uint(b) + 0x8000u;
-#if defined(__MACA_ARCH__)
+  #if defined(__MACA_ARCH__)
   return __builtin_mxc_byte_perm(ub, ua, 0x07060302);
-#else
+  #else
   return (ua >> 16) | (ub & 0xFFFF0000u);
-#endif
+  #endif
 }
 #else
 inline short float_to_bf16_bits(float x) {
@@ -126,7 +129,7 @@ __host__ __device__ __forceinline__
 #else
 inline
 #endif
-uint8_t pack_int4x2_sym(int8_t lo, int8_t hi) {
+    uint8_t pack_int4x2_sym(int8_t lo, int8_t hi) {
   return static_cast<uint8_t>((static_cast<uint8_t>(lo) & 0x0Fu) |
                               ((static_cast<uint8_t>(hi) & 0x0Fu) << 4));
 }
@@ -136,7 +139,7 @@ __host__ __device__ __forceinline__
 #else
 inline
 #endif
-int32_t sign_extend_nibble(uint32_t word, int bit_offset) {
+    int32_t sign_extend_nibble(uint32_t word, int bit_offset) {
   // Arithmetic right shift after left-aligning the 4-bit field to MSB;
   // compiles cleanly to single signed bitfield extract (sbfe) on xcore1000+.
   return static_cast<int32_t>(word << (28 - bit_offset)) >> 28;
@@ -147,9 +150,11 @@ __host__ __device__ __forceinline__
 #else
 inline
 #endif
-int32_t unpack_int4x4_to_i8x4(uint16_t packed4) {
-  // SWAR 4-bit two's-complement -> packed int8x4 in 4 integer ops (zero borrow):
-  //   spread nibbles into byte low-halves, then OR sign mask (bit3 * 0x1E = 0xF0).
+    int32_t unpack_int4x4_to_i8x4(uint16_t packed4) {
+  // SWAR 4-bit two's-complement -> packed int8x4 in 4 integer ops (zero
+  // borrow):
+  //   spread nibbles into byte low-halves, then OR sign mask (bit3 * 0x1E =
+  //   0xF0).
   const uint32_t w = static_cast<uint32_t>(packed4);
   const uint32_t t = (w & 0x000Fu) | ((w & 0x00F0u) << 4) |
                      ((w & 0x0F00u) << 8) | ((w & 0xF000u) << 12);
@@ -158,9 +163,10 @@ int32_t unpack_int4x4_to_i8x4(uint16_t packed4) {
 
 #if KK_GPU_BUILD
 __device__ __forceinline__ uint2 unpack_int4x8_to_i8x8_u2(uint32_t packed8) {
-  return make_uint2(
-      static_cast<uint32_t>(unpack_int4x4_to_i8x4(static_cast<uint16_t>(packed8 & 0xFFFFu))),
-      static_cast<uint32_t>(unpack_int4x4_to_i8x4(static_cast<uint16_t>(packed8 >> 16))));
+  return make_uint2(static_cast<uint32_t>(unpack_int4x4_to_i8x4(
+                        static_cast<uint16_t>(packed8 & 0xFFFFu))),
+                    static_cast<uint32_t>(unpack_int4x4_to_i8x4(
+                        static_cast<uint16_t>(packed8 >> 16))));
 }
 
 __device__ __forceinline__ uint32_t i8x2_to_bf16x2_exact(int8_t a, int8_t b) {
@@ -168,11 +174,11 @@ __device__ __forceinline__ uint32_t i8x2_to_bf16x2_exact(int8_t a, int8_t b) {
   // mantissa bits, so the top 16 bits of IEEE-754 fp32 are exact in BF16.
   const uint32_t ua = __float_as_uint(static_cast<float>(a));
   const uint32_t ub = __float_as_uint(static_cast<float>(b));
-#if defined(__MACA_ARCH__)
+  #if defined(__MACA_ARCH__)
   return __builtin_mxc_byte_perm(ub, ua, 0x07060302);
-#else
+  #else
   return (ua >> 16) | (ub & 0xFFFF0000u);
-#endif
+  #endif
 }
 
 __device__ __forceinline__ int8_t f32_to_i8_sat(float v) {
@@ -180,7 +186,8 @@ __device__ __forceinline__ int8_t f32_to_i8_sat(float v) {
   return static_cast<int8_t>(max(-127, min(127, x)));
 }
 
-__device__ __forceinline__ int32_t pack_i8x4(int8_t a, int8_t b, int8_t c, int8_t d) {
+__device__ __forceinline__ int32_t pack_i8x4(int8_t a, int8_t b, int8_t c,
+                                             int8_t d) {
   return static_cast<int32_t>(
       static_cast<uint32_t>(static_cast<uint8_t>(a)) |
       (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
@@ -213,10 +220,8 @@ __device__ __forceinline__ uint4 unpack_int4x8_to_bf16x8_u4(uint32_t packed8,
   const float q6 = static_cast<float>(sign_extend_nibble(packed8, 24)) * scale;
   const float q7 = static_cast<float>(sign_extend_nibble(packed8, 28)) * scale;
   return make_uint4(
-      pack_f32x2_to_bf16x2_u32(q0, q1),
-      pack_f32x2_to_bf16x2_u32(q2, q3),
-      pack_f32x2_to_bf16x2_u32(q4, q5),
-      pack_f32x2_to_bf16x2_u32(q6, q7));
+      pack_f32x2_to_bf16x2_u32(q0, q1), pack_f32x2_to_bf16x2_u32(q2, q3),
+      pack_f32x2_to_bf16x2_u32(q4, q5), pack_f32x2_to_bf16x2_u32(q6, q7));
 }
 
 __device__ __forceinline__ int8_t quant_float_to_int4_sym(float x,

@@ -80,7 +80,9 @@ def test_pin_prefill_vshield_skips_unwritten_and_dummy_blocks(monkeypatch):
     def fake_write(k, v, kv, sm, *, blk_to_vshield=None, vshield_pool=None):
         write_calls.append(sm.tolist())
 
-    monkeypatch.setattr("kernvane_kernels.ops.mx_gqa_k8v4.mx_gqa_k8v4_write", fake_write)
+    monkeypatch.setattr(
+        "kernvane_kernels.ops.mx_gqa_k8v4.mx_gqa_k8v4_write", fake_write
+    )
 
     k_dummy = torch.zeros((4, h_kv, d), dtype=torch.bfloat16)
     v_dummy = torch.zeros((4, h_kv, d), dtype=torch.bfloat16)
@@ -119,3 +121,89 @@ def test_pin_prefill_vshield_skips_unwritten_and_dummy_blocks(monkeypatch):
     # Block 6 (starts at offset 0) MUST be pinned in the local zone and mirrored
     assert int(st.blk_to_vshield[6].item()) >= st.sink_cap
     assert len(write_calls) == 1
+
+
+@pytest.mark.parametrize("option", ["softcap", "alibi", "sinks", "noncausal"])
+def test_incompatible_attention_rejected_before_packed_read(option):
+    from types import SimpleNamespace
+
+    aux = torch.ones(4)
+    q = torch.zeros((1, 4, 128), dtype=torch.bfloat16)
+    # No cache is allocated: the contract check must precede any packed read.
+    with pytest.raises(ValueError, match="MX-GQA"):
+        mod.forward_mx_gqa_k8v4(
+            q,
+            q,
+            q,
+            torch.empty(0),
+            SimpleNamespace(causal=option != "noncausal", num_actual_tokens=1),
+            q,
+            0.1,
+            (-1, -1),
+            30.0 if option == "softcap" else 0.0,
+            aux if option == "alibi" else None,
+            aux if option == "sinks" else None,
+            2,
+            None,
+        )
+
+
+def test_variable_continuation_including_empty_and_padded_requests():
+    offsets = torch.tensor([0, 3, 3, 4, 6], dtype=torch.int32)
+    context = torch.tensor([0, 10, 10, 17, 40], dtype=torch.int32)
+    ids, lens = mod._build_continuation_q_meta(offsets, context, 7)
+    assert ids.tolist() == [0, 0, 0, 2, 3, 3, 4]
+    assert lens.tolist() == [8, 9, 10, 7, 22, 23, 0]
+    assert ids.dtype == lens.dtype == torch.int32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_mixed_mtp_graph_refreshes_context(monkeypatch):
+    from types import SimpleNamespace
+    from kernvane_kernels.ops.mx_gqa_k8v4 import mx_gqa_k8v4_paged_decode
+
+    monkeypatch.setenv("KERNVANE_MX_GQA_SHIELD", "1")
+    # An average Q length of 2 does not imply uniform decode.
+    dev = "cuda"
+    q = torch.randn((4, 4, 128), device=dev, dtype=torch.bfloat16)
+    kv = torch.empty((40, 1, 16, 104), device=dev, dtype=torch.bfloat16)
+    bt = torch.tensor([[11], [33]], device=dev, dtype=torch.int32)
+    cu_q = torch.tensor([0, 1, 4], device=dev, dtype=torch.int32)
+    seq = torch.tensor([6, 9], device=dev, dtype=torch.int32)
+    slots = (bt.long() * 16 + torch.arange(16, device=dev)).flatten()
+    x = torch.randn((32, 1, 128), device=dev, dtype=torch.bfloat16)
+    mod.concat_and_cache_mx_gqa_k8v4(x, x, kv, slots)
+    meta = SimpleNamespace(
+        num_actual_tokens=4,
+        causal=True,
+        mx_uniform_decode=False,
+        query_start_loc=cu_q,
+        split_decode_num_reqs=2,
+        split_decode_num_tokens=4,
+        split_prefill_num_reqs=0,
+        split_decode_block_table=bt,
+        split_decode_seq_lens=seq,
+    )
+    out = torch.empty_like(q)
+
+    def run():
+        mod.forward_mx_gqa_k8v4(
+            q, x, x, kv, meta, out, 0.1, (-1, -1), 0.0, None, None, 2, None
+        )
+
+    run()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run()
+    seq.add_(2)
+    g.replay()
+    ref = mx_gqa_k8v4_paged_decode(
+        q,
+        kv.view(torch.uint8).transpose(1, 2),
+        bt,
+        seq,
+        0.1,
+        q_req_ids=torch.tensor([0, 1, 1, 1], device=dev, dtype=torch.int32),
+        q_ctx_lens=torch.tensor([8, 9, 10, 11], device=dev, dtype=torch.int32),
+    )
+    torch.testing.assert_close(out, ref, atol=0.01, rtol=0.01)
