@@ -623,6 +623,10 @@ int launch_mx_mla_int4_write(
     int group_size,
     void* stream_ptr) {
   if (num_tokens <= 0) return 0;
+  // Clear any stale recovered runtime error (e.g. PyTorch caching allocator
+  // speculative mcMalloc OOM retry under 1M context) so mcGetLastError() below
+  // reflects only this kernel launch.
+  (void)mcGetLastError();
   mcStream_t stream = reinterpret_cast<mcStream_t>(stream_ptr);
   const dim3 grid(num_tokens);
   const dim3 block(64);
@@ -664,6 +668,7 @@ int launch_mx_mla_int4_gather_upconvert(
     int group_size,
     void* stream_ptr) {
   if (num_tokens <= 0) return 0;
+  (void)mcGetLastError();
   mcStream_t stream = reinterpret_cast<mcStream_t>(stream_ptr);
   const dim3 grid(num_tokens);
   const dim3 block(64);
@@ -714,6 +719,7 @@ int launch_mx_mla_int4_sparse_decode(
   if (num_q <= 0 || num_heads <= 0) return 0;
   if (num_splits < 1 || num_splits > 64) return -2;
   if (group_size != 32 && group_size != 16) return -1;
+  (void)mcGetLastError();
   mcStream_t stream = reinterpret_cast<mcStream_t>(stream_ptr);
   const bool use_h8 = (num_heads <= 8);
   const int h_tile = use_h8 ? 8 : 16;
