@@ -688,21 +688,39 @@ class DFlashQwen3Model(nn.Module):
         if v_scale is not None:
             all_v.mul_(v_scale)
 
-        # --- Per-layer cache insert ---
         all_k_final = all_k_flat.view(L, num_ctx, nkv, hd)
+        self._store_context_kv(all_k_final, all_v, context_slot_mapping)
+
+    def _store_context_kv(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        context_slot_mapping: torch.Tensor | list[torch.Tensor | None],
+    ) -> None:
+        # vllm#72422: write every layer's context K/V in one Triton launch.
+        # MACA is cuda-alike (torch device type "cuda") but not PlatformEnum.CUDA,
+        # so gate on is_cuda_alike() instead of upstream's is_cuda().
+        if current_platform.is_cuda_alike():
+            from vllm.v1.attention.ops.batched_kv_cache import (
+                try_batched_kv_cache_update,
+            )
+
+            if try_batched_kv_cache_update(
+                self._attn_layers, key, value, context_slot_mapping
+            ):
+                return
         per_layer = isinstance(context_slot_mapping, (list, tuple))
-        for i in range(L):
+        for i, attn in enumerate(self._attn_layers):
             slot_mapping = (
                 context_slot_mapping[i] if per_layer else context_slot_mapping
             )
             if slot_mapping is None:
                 continue  # dummy run: skip cache ops
-            attn = self._attn_layers[i]
             kv_cache = attn.kv_cache
             attn.impl.do_kv_cache_update(
                 attn,
-                all_k_final[i],
-                all_v[i],
+                key[i],
+                value[i],
                 kv_cache,
                 slot_mapping,
             )
