@@ -3,18 +3,22 @@
 // Reserved.
 //
 // Native MetaX C550 (xcore1000 / wave64) MX-MLA-INT4 KV Cache Kernels:
-//   - MX-MLA-288 (GROUP_SIZE=32): 256 B INT4 NoPE + 32 B BF16 scales (56% smaller vs 656 B)
-//   - MX-MLA-320 (GROUP_SIZE=16): 256 B INT4 NoPE + 64 B BF16 scales (51% smaller vs 656 B)
+//   - MX-MLA-288 (GROUP_SIZE=32): 256 B INT4 NoPE + 32 B BF16 scales (56%
+//   smaller vs 656 B)
+//   - MX-MLA-320 (GROUP_SIZE=16): 256 B INT4 NoPE + 64 B BF16 scales (51%
+//   smaller vs 656 B)
 //
 // Kernels:
 //   1. launch_mx_mla_int4_write: online INT4+BF16-scale quantize & cache write
-//   2. launch_mx_mla_int4_gather_upconvert: paged gather & BF16 upconvert (Prefill)
+//   2. launch_mx_mla_int4_gather_upconvert: paged gather & BF16 upconvert
+//   (Prefill)
 //   3. launch_mx_mla_int4_sparse_decode: Wave64 BF16-MMA Split-K sparse decode
 //
 // Safety: strictly bounded loops, zero spin-waits, zero cross-CTA atomics,
 // 100% static-shape CUDAGraph compatible.
 
 #include "arch.cuh"
+#include "launch_guard.cuh"
 #include "kv_quant_atom.cuh"
 #include "mma_atom.cuh"
 
@@ -30,12 +34,10 @@ namespace kernvane_kernels {
 template <int GROUP_SIZE>
 __global__ void mx_mla_int4_write_kernel(
     const __maca_bfloat16* __restrict__ kv_c,  // [T, 512]
-    uint8_t* __restrict__ kv_cache,            // [num_blocks, block_size, kRowBytes] (possibly block-strided)
+    uint8_t* __restrict__ kv_cache,  // [num_blocks, block_size, kRowBytes]
+                                     // (possibly block-strided)
     const int64_t* __restrict__ slot_mapping,  // [T]
-    int num_tokens,
-    int kv_c_stride_t,
-    int64_t total_slots,
-    int64_t block_size,
+    int num_tokens, int kv_c_stride_t, int64_t total_slots, int64_t block_size,
     int64_t cache_stride_block) {
   using Layout = MxMlaInt4Layout<GROUP_SIZE>;
   const int tok = blockIdx.x;
@@ -45,7 +47,8 @@ __global__ void mx_mla_int4_write_kernel(
   if (slot < 0 || slot >= total_slots) return;
 
   const int lane = threadIdx.x;  // 0..63, handles 8 dims [lane*8 .. lane*8+7]
-  const __maca_bfloat16* src = kv_c + static_cast<int64_t>(tok) * kv_c_stride_t + lane * 8;
+  const __maca_bfloat16* src =
+      kv_c + static_cast<int64_t>(tok) * kv_c_stride_t + lane * 8;
 
   // Coalesced 128-bit load of 8 BF16 values
   const uint4 raw = *reinterpret_cast<const uint4*>(src);
@@ -59,9 +62,11 @@ __global__ void mx_mla_int4_write_kernel(
   }
 
   // Group-level amax reduction across 2 lanes (g16) or 4 lanes (g32)
-  local_amax = fmaxf(local_amax, __shfl_xor_sync(KK_FULL_WAVE_MASK, local_amax, 1));
+  local_amax =
+      fmaxf(local_amax, __shfl_xor_sync(KK_FULL_WAVE_MASK, local_amax, 1));
   if constexpr (GROUP_SIZE == 32) {
-    local_amax = fmaxf(local_amax, __shfl_xor_sync(KK_FULL_WAVE_MASK, local_amax, 2));
+    local_amax =
+        fmaxf(local_amax, __shfl_xor_sync(KK_FULL_WAVE_MASK, local_amax, 2));
   }
 
   const float raw_scale = fmaxf(local_amax, 1e-6f) / 7.0f;
@@ -77,10 +82,9 @@ __global__ void mx_mla_int4_write_kernel(
                                quant_float_to_int4_sym(vals[5], inv_scale));
   uint8_t b3 = pack_int4x2_sym(quant_float_to_int4_sym(vals[6], inv_scale),
                                quant_float_to_int4_sym(vals[7], inv_scale));
-  const uint32_t packed8 = static_cast<uint32_t>(b0) |
-                           (static_cast<uint32_t>(b1) << 8) |
-                           (static_cast<uint32_t>(b2) << 16) |
-                           (static_cast<uint32_t>(b3) << 24);
+  const uint32_t packed8 =
+      static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8) |
+      (static_cast<uint32_t>(b2) << 16) | (static_cast<uint32_t>(b3) << 24);
 
   const int64_t blk = slot / block_size;
   const int64_t off = slot - blk * block_size;
@@ -99,13 +103,11 @@ __global__ void mx_mla_int4_write_kernel(
 // ---------------------------------------------------------------------------
 template <int GROUP_SIZE>
 __global__ void mx_mla_int4_gather_upconvert_kernel(
-    const uint8_t* __restrict__ kv_cache,      // [num_blocks, block_size, kRowBytes]
+    const uint8_t* __restrict__ kv_cache,      // [num_blocks, block_size,
+                                               // kRowBytes]
     __maca_bfloat16* __restrict__ dst_bf16,    // [num_tokens, 512]
     const int64_t* __restrict__ slot_indices,  // [num_tokens]
-    int num_tokens,
-    int dst_stride_t,
-    int64_t total_slots,
-    int64_t block_size,
+    int num_tokens, int dst_stride_t, int64_t total_slots, int64_t block_size,
     int64_t cache_stride_block) {
   using Layout = MxMlaInt4Layout<GROUP_SIZE>;
   const int tok = blockIdx.x;
@@ -113,7 +115,8 @@ __global__ void mx_mla_int4_gather_upconvert_kernel(
 
   const int64_t slot = slot_indices[tok];
   const int lane = threadIdx.x;  // 0..63, handles 8 dims
-  __maca_bfloat16* out = dst_bf16 + static_cast<int64_t>(tok) * dst_stride_t + lane * 8;
+  __maca_bfloat16* out =
+      dst_bf16 + static_cast<int64_t>(tok) * dst_stride_t + lane * 8;
 
   if (slot < 0 || slot >= total_slots) {
     *reinterpret_cast<uint4*>(out) = make_uint4(0, 0, 0, 0);
@@ -122,24 +125,31 @@ __global__ void mx_mla_int4_gather_upconvert_kernel(
 
   const int64_t blk = slot / block_size;
   const int64_t off = slot - blk * block_size;
-  const uint8_t* row = kv_cache + blk * cache_stride_block + off * Layout::kRowBytes;
+  const uint8_t* row =
+      kv_cache + blk * cache_stride_block + off * Layout::kRowBytes;
   const uint32_t packed8 = reinterpret_cast<const uint32_t*>(row)[lane];
   constexpr int kLanesPerGroup = GROUP_SIZE / 8;
-  const short scale_bf16 =
-      reinterpret_cast<const short*>(row + Layout::kDataBytes)[lane / kLanesPerGroup];
+  const short scale_bf16 = reinterpret_cast<const short*>(
+      row + Layout::kDataBytes)[lane / kLanesPerGroup];
   const float scale = bf16_bits_to_float(scale_bf16);
 
-  const bf16x4 lo4 = unpack_int4x4_to_bf16x4(static_cast<uint16_t>(packed8 & 0xFFFFu), scale);
-  const bf16x4 hi4 = unpack_int4x4_to_bf16x4(static_cast<uint16_t>(packed8 >> 16), scale);
+  const bf16x4 lo4 =
+      unpack_int4x4_to_bf16x4(static_cast<uint16_t>(packed8 & 0xFFFFu), scale);
+  const bf16x4 hi4 =
+      unpack_int4x4_to_bf16x4(static_cast<uint16_t>(packed8 >> 16), scale);
 
-  const uint32_t w0 = static_cast<uint32_t>(static_cast<uint16_t>(lo4[0])) |
-                      (static_cast<uint32_t>(static_cast<uint16_t>(lo4[1])) << 16);
-  const uint32_t w1 = static_cast<uint32_t>(static_cast<uint16_t>(lo4[2])) |
-                      (static_cast<uint32_t>(static_cast<uint16_t>(lo4[3])) << 16);
-  const uint32_t w2 = static_cast<uint32_t>(static_cast<uint16_t>(hi4[0])) |
-                      (static_cast<uint32_t>(static_cast<uint16_t>(hi4[1])) << 16);
-  const uint32_t w3 = static_cast<uint32_t>(static_cast<uint16_t>(hi4[2])) |
-                      (static_cast<uint32_t>(static_cast<uint16_t>(hi4[3])) << 16);
+  const uint32_t w0 =
+      static_cast<uint32_t>(static_cast<uint16_t>(lo4[0])) |
+      (static_cast<uint32_t>(static_cast<uint16_t>(lo4[1])) << 16);
+  const uint32_t w1 =
+      static_cast<uint32_t>(static_cast<uint16_t>(lo4[2])) |
+      (static_cast<uint32_t>(static_cast<uint16_t>(lo4[3])) << 16);
+  const uint32_t w2 =
+      static_cast<uint32_t>(static_cast<uint16_t>(hi4[0])) |
+      (static_cast<uint32_t>(static_cast<uint16_t>(hi4[1])) << 16);
+  const uint32_t w3 =
+      static_cast<uint32_t>(static_cast<uint16_t>(hi4[2])) |
+      (static_cast<uint32_t>(static_cast<uint16_t>(hi4[3])) << 16);
   *reinterpret_cast<uint4*>(out) = make_uint4(w0, w1, w2, w3);
 }
 
@@ -162,14 +172,14 @@ __global__ void mx_mla_int4_gather_upconvert_kernel(
 // ---------------------------------------------------------------------------
 template <int GROUP_SIZE>
 __device__ __forceinline__ void prefetch_kv_chunk(
-    const uint8_t* __restrict__ kv_cache,
-    int32_t slot,
-    int chunk16,
-    uint4& data_out,
-    uint32_t& scale_out) {
+    const uint8_t* __restrict__ kv_cache, int32_t slot, int block_size,
+    int64_t block_gap, int chunk16, uint4& data_out, uint32_t& scale_out) {
   using Layout = MxMlaInt4Layout<GROUP_SIZE>;
   if (slot >= 0) {
-    const uint8_t* row = kv_cache + static_cast<int64_t>(slot) * Layout::kRowBytes;
+    // Top-k indices never include other layers' rows between pages.
+    int64_t offset = static_cast<int64_t>(slot) * Layout::kRowBytes;
+    if (block_gap != 0) offset += (slot / block_size) * block_gap;
+    const uint8_t* row = kv_cache + offset;
     data_out = reinterpret_cast<const uint4*>(row)[chunk16];
     if constexpr (GROUP_SIZE == 32) {
       const uint16_t s =
@@ -187,21 +197,16 @@ __device__ __forceinline__ void prefetch_kv_chunk(
 
 template <int GROUP_SIZE, int H_TILE, bool DIRECT_OUT>
 __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
-    const __maca_bfloat16* __restrict__ q,       // [num_q, H_q, 512+]
-    const uint8_t* __restrict__ kv_cache,        // [num_slots, kRowBytes]
-    const int32_t* __restrict__ indices,         // [num_q, topk]
-    float* __restrict__ partial_o,               // [num_q, num_splits, H_q, 512]
-    float* __restrict__ partial_lse,             // [num_q, num_splits, H_q]
-    __maca_bfloat16* __restrict__ direct_out,    // [num_q, H_q, 512]
-    float* __restrict__ direct_lse,              // [num_q, H_q]
-    float softmax_scale,
-    int num_q,
-    int num_heads,
-    int topk,
-    int num_splits,
-    int q_stride_q,
-    int q_stride_h,
-    int64_t total_slots) {
+    const __maca_bfloat16* __restrict__ q,     // [num_q, H_q, 512+]
+    const uint8_t* __restrict__ kv_cache,      // [num_slots, kRowBytes]
+    const int32_t* __restrict__ indices,       // [num_q, topk]
+    float* __restrict__ partial_o,             // [num_q, num_splits, H_q, 512]
+    float* __restrict__ partial_lse,           // [num_q, num_splits, H_q]
+    __maca_bfloat16* __restrict__ direct_out,  // [num_q, H_q, 512]
+    float* __restrict__ direct_lse,            // [num_q, H_q]
+    float softmax_scale, int num_q, int num_heads, int topk, int num_splits,
+    int q_stride_q, int q_stride_h, int64_t total_slots, int block_size,
+    int64_t block_gap) {
   using Layout = MxMlaInt4Layout<GROUP_SIZE>;
   using MmaI8 = MmaAtom_Wave64_16x16x16_I8;
   using MmaBf16 = MmaAtom_Wave64_16x16x16_BF16;
@@ -217,45 +222,51 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
   const int h_base = blockIdx.z * H_TILE;
   if (q_idx >= num_q || h_base >= num_heads) return;
 
-  const int tid = threadIdx.x;     // 0..255
-  const int wid = tid >> 6;        // 0..3 (owns 128 dims of D=512)
-  const int lane = tid & 63;       // 0..63
-  const int row = lane & 15;       // 0..15 (head h for Q/S/P/O, tok/d for K/V)
-  const int grp = lane >> 4;       // 0..3
+  const int tid = threadIdx.x;  // 0..255
+  const int wid = tid >> 6;     // 0..3 (owns 128 dims of D=512)
+  const int lane = tid & 63;    // 0..63
+  const int row = lane & 15;    // 0..15 (head h for Q/S/P/O, tok/d for K/V)
+  const int grp = lane >> 4;    // 0..3
   const int n0 = grp * 4;
   const int d_wave_base = wid * 128;
   const int q_d_base = d_wave_base + grp * 4;
 
   // Cooperative 16x16 loader coordinates
-  const int r_ld = tid >> 4;       // 0..15 (token in tile)
-  const int c_ld = tid & 15;       // 0..15 (16B chunk = 32 INT4 dims)
+  const int r_ld = tid >> 4;  // 0..15 (token in tile)
+  const int c_ld = tid & 15;  // 0..15 (16B chunk = 32 INT4 dims)
 
   // Shared memory: ~11.2 KB (H_TILE=8, g32) / ~13.2 KB (H_TILE=16, g32)
-  // sc_s is [group][tok] so all 16 row-lanes broadcast 1 aligned float4 per group!
+  // sc_s is [group][tok] so all 16 row-lanes broadcast 1 aligned float4 per
+  // group!
   __shared__ int8_t kv_i8_s[BN][KV_STRIDE];
   __shared__ float sc_s[Layout::kNumGroups][BN + 4];
   __shared__ float red_s[4][H_TILE][BN];
   __shared__ int32_t idx_s[BN];
 
   // Dynamically quantize Q slice [H_TILE, 128] to per-head per-wave INT8 once
-  // (2-pass L1-cached read avoids keeping 32 extra FP32 VGPRs alive -> higher occupancy!)
+  // (2-pass L1-cached read avoids keeping 32 extra FP32 VGPRs alive -> higher
+  // occupancy!)
   int32_t q_i8[8];
   float q_scale = 0.0f;
   const int h_global = h_base + row;
   const bool valid_h = (row < H_TILE) && (h_global < num_heads);
 
   if (valid_h) {
-    const __maca_bfloat16* q_h =
-        q + static_cast<int64_t>(q_idx) * q_stride_q +
-        static_cast<int64_t>(h_global) * q_stride_h;
+    const __maca_bfloat16* q_h = q + static_cast<int64_t>(q_idx) * q_stride_q +
+                                 static_cast<int64_t>(h_global) * q_stride_h;
     float qmax = 0.0f;
 #pragma unroll
     for (int kt = 0; kt < 8; ++kt) {
-      const uint2 raw = *reinterpret_cast<const uint2*>(q_h + q_d_base + kt * 16);
-      qmax = fmaxf(qmax, fabsf(bf16_bits_to_float(static_cast<short>(raw.x & 0xFFFFu))));
-      qmax = fmaxf(qmax, fabsf(bf16_bits_to_float(static_cast<short>(raw.x >> 16))));
-      qmax = fmaxf(qmax, fabsf(bf16_bits_to_float(static_cast<short>(raw.y & 0xFFFFu))));
-      qmax = fmaxf(qmax, fabsf(bf16_bits_to_float(static_cast<short>(raw.y >> 16))));
+      const uint2 raw =
+          *reinterpret_cast<const uint2*>(q_h + q_d_base + kt * 16);
+      qmax = fmaxf(
+          qmax, fabsf(bf16_bits_to_float(static_cast<short>(raw.x & 0xFFFFu))));
+      qmax = fmaxf(qmax,
+                   fabsf(bf16_bits_to_float(static_cast<short>(raw.x >> 16))));
+      qmax = fmaxf(
+          qmax, fabsf(bf16_bits_to_float(static_cast<short>(raw.y & 0xFFFFu))));
+      qmax = fmaxf(qmax,
+                   fabsf(bf16_bits_to_float(static_cast<short>(raw.y >> 16))));
     }
     qmax = fmaxf(qmax, __shfl_xor_sync(KK_FULL_WAVE_MASK, qmax, 16));
     qmax = fmaxf(qmax, __shfl_xor_sync(KK_FULL_WAVE_MASK, qmax, 32));
@@ -263,12 +274,17 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
     const float q_inv = (qmax > 0.0f) ? (127.0f / qmax) : 0.0f;
 #pragma unroll
     for (int kt = 0; kt < 8; ++kt) {
-      const uint2 raw = *reinterpret_cast<const uint2*>(q_h + q_d_base + kt * 16);
+      const uint2 raw =
+          *reinterpret_cast<const uint2*>(q_h + q_d_base + kt * 16);
       q_i8[kt] = pack_i8x4(
-          f32_to_i8_sat(bf16_bits_to_float(static_cast<short>(raw.x & 0xFFFFu)) * q_inv),
-          f32_to_i8_sat(bf16_bits_to_float(static_cast<short>(raw.x >> 16)) * q_inv),
-          f32_to_i8_sat(bf16_bits_to_float(static_cast<short>(raw.y & 0xFFFFu)) * q_inv),
-          f32_to_i8_sat(bf16_bits_to_float(static_cast<short>(raw.y >> 16)) * q_inv));
+          f32_to_i8_sat(
+              bf16_bits_to_float(static_cast<short>(raw.x & 0xFFFFu)) * q_inv),
+          f32_to_i8_sat(bf16_bits_to_float(static_cast<short>(raw.x >> 16)) *
+                        q_inv),
+          f32_to_i8_sat(
+              bf16_bits_to_float(static_cast<short>(raw.y & 0xFFFFu)) * q_inv),
+          f32_to_i8_sat(bf16_bits_to_float(static_cast<short>(raw.y >> 16)) *
+                        q_inv));
     }
   } else {
 #pragma unroll
@@ -296,11 +312,13 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
     int32_t s = (ki < topk) ? idx_row[ki] : -1;
     if (s < 0 || static_cast<int64_t>(s) >= total_slots) s = -1;
     cur_slot = s;
-    prefetch_kv_chunk<GROUP_SIZE>(kv_cache, cur_slot, c_ld, cur_data, cur_scale);
+    prefetch_kv_chunk<GROUP_SIZE>(kv_cache, cur_slot, block_size, block_gap,
+                                  c_ld, cur_data, cur_scale);
   }
 
   for (int k0 = split_id * BN; k0 < topk; k0 += k_stride) {
-    // 1. Branchless SWAR unpack 32 INT4 -> 32 signed INT8 into kv_i8_s + transposed sc_s
+    // 1. Branchless SWAR unpack 32 INT4 -> 32 signed INT8 into kv_i8_s +
+    // transposed sc_s
     //    (cur_data and cur_scale are already 0 when cur_slot < 0!)
     if (c_ld == 0) {
       idx_s[r_ld] = cur_slot;
@@ -313,10 +331,13 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
     *reinterpret_cast<uint4*>(dst_i8 + 0) = make_uint4(u0.x, u0.y, u1.x, u1.y);
     *reinterpret_cast<uint4*>(dst_i8 + 16) = make_uint4(u2.x, u2.y, u3.x, u3.y);
     if constexpr (GROUP_SIZE == 32) {
-      sc_s[c_ld][r_ld] = bf16_bits_to_float(static_cast<short>(cur_scale & 0xFFFFu));
+      sc_s[c_ld][r_ld] =
+          bf16_bits_to_float(static_cast<short>(cur_scale & 0xFFFFu));
     } else {
-      sc_s[c_ld * 2 + 0][r_ld] = bf16_bits_to_float(static_cast<short>(cur_scale & 0xFFFFu));
-      sc_s[c_ld * 2 + 1][r_ld] = bf16_bits_to_float(static_cast<short>(cur_scale >> 16));
+      sc_s[c_ld * 2 + 0][r_ld] =
+          bf16_bits_to_float(static_cast<short>(cur_scale & 0xFFFFu));
+      sc_s[c_ld * 2 + 1][r_ld] =
+          bf16_bits_to_float(static_cast<short>(cur_scale >> 16));
     }
     __syncthreads();  // Barrier 1: kv_i8_s, sc_s, idx_s ready
 
@@ -329,7 +350,8 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
       int32_t ns = (next_ki < topk) ? idx_row[next_ki] : -1;
       if (ns < 0 || static_cast<int64_t>(ns) >= total_slots) ns = -1;
       next_slot = ns;
-      prefetch_kv_chunk<GROUP_SIZE>(kv_cache, next_slot, c_ld, next_data, next_scale);
+      prefetch_kv_chunk<GROUP_SIZE>(kv_cache, next_slot, block_size, block_gap,
+                                    c_ld, next_data, next_scale);
     }
 
     // Zero-barrier all-(-1) tile detection via broadcast int4 + 2 shfl_xor:
@@ -347,7 +369,8 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
       continue;
     }
 
-    // 2. Branchless Hybrid INT8-MMA Q @ K^T with broadcast float4 per-group scales
+    // 2. Branchless Hybrid INT8-MMA Q @ K^T with broadcast float4 per-group
+    // scales
     f32x4 s0 = f32x4{0.0f, 0.0f, 0.0f, 0.0f};
     if constexpr (GROUP_SIZE == 32) {
 #pragma unroll
@@ -359,7 +382,8 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
         const int32_t kb1 = *reinterpret_cast<const int32_t*>(
             &kv_i8_s[row][q_d_base + (g * 2 + 1) * 16]);
         sg = MmaI8::mma(kb1, q_i8[g * 2 + 1], sg);
-        const float4 scv = *reinterpret_cast<const float4*>(&sc_s[wid * 4 + g][n0]);
+        const float4 scv =
+            *reinterpret_cast<const float4*>(&sc_s[wid * 4 + g][n0]);
         s0[0] = fmaf(static_cast<float>(sg[0]), scv.x, s0[0]);
         s0[1] = fmaf(static_cast<float>(sg[1]), scv.y, s0[1]);
         s0[2] = fmaf(static_cast<float>(sg[2]), scv.z, s0[2]);
@@ -369,10 +393,11 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
 #pragma unroll
       for (int g = 0; g < 8; ++g) {
         i32x4 sg = i32x4{0, 0, 0, 0};
-        const int32_t kb = *reinterpret_cast<const int32_t*>(
-            &kv_i8_s[row][q_d_base + g * 16]);
+        const int32_t kb =
+            *reinterpret_cast<const int32_t*>(&kv_i8_s[row][q_d_base + g * 16]);
         sg = MmaI8::mma(kb, q_i8[g], sg);
-        const float4 scv = *reinterpret_cast<const float4*>(&sc_s[wid * 8 + g][n0]);
+        const float4 scv =
+            *reinterpret_cast<const float4*>(&sc_s[wid * 8 + g][n0]);
         s0[0] = fmaf(static_cast<float>(sg[0]), scv.x, s0[0]);
         s0[1] = fmaf(static_cast<float>(sg[1]), scv.y, s0[1]);
         s0[2] = fmaf(static_cast<float>(sg[2]), scv.z, s0[2]);
@@ -393,15 +418,21 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
       const float4 p1 = *reinterpret_cast<const float4*>(&red_s[1][row][n0]);
       const float4 p2 = *reinterpret_cast<const float4*>(&red_s[2][row][n0]);
       const float4 p3 = *reinterpret_cast<const float4*>(&red_s[3][row][n0]);
-      sc[0] = (idx_s[n0 + 0] >= 0) ? (p0.x + p1.x + p2.x + p3.x) * sm_scale_log2 : -1e30f;
-      sc[1] = (idx_s[n0 + 1] >= 0) ? (p0.y + p1.y + p2.y + p3.y) * sm_scale_log2 : -1e30f;
-      sc[2] = (idx_s[n0 + 2] >= 0) ? (p0.z + p1.z + p2.z + p3.z) * sm_scale_log2 : -1e30f;
-      sc[3] = (idx_s[n0 + 3] >= 0) ? (p0.w + p1.w + p2.w + p3.w) * sm_scale_log2 : -1e30f;
+      sc[0] = (idx_s[n0 + 0] >= 0) ? (p0.x + p1.x + p2.x + p3.x) * sm_scale_log2
+                                   : -1e30f;
+      sc[1] = (idx_s[n0 + 1] >= 0) ? (p0.y + p1.y + p2.y + p3.y) * sm_scale_log2
+                                   : -1e30f;
+      sc[2] = (idx_s[n0 + 2] >= 0) ? (p0.z + p1.z + p2.z + p3.z) * sm_scale_log2
+                                   : -1e30f;
+      sc[3] = (idx_s[n0 + 3] >= 0) ? (p0.w + p1.w + p2.w + p3.w) * sm_scale_log2
+                                   : -1e30f;
     }
 
     float tile_max = fmaxf(fmaxf(sc[0], sc[1]), fmaxf(sc[2], sc[3]));
-    tile_max = fmaxf(tile_max, __shfl_xor_sync(KK_FULL_WAVE_MASK, tile_max, 16));
-    tile_max = fmaxf(tile_max, __shfl_xor_sync(KK_FULL_WAVE_MASK, tile_max, 32));
+    tile_max =
+        fmaxf(tile_max, __shfl_xor_sync(KK_FULL_WAVE_MASK, tile_max, 16));
+    tile_max =
+        fmaxf(tile_max, __shfl_xor_sync(KK_FULL_WAVE_MASK, tile_max, 32));
     const float new_m = fmaxf(m_max, tile_max);
     const float alpha = (m_max > -1e20f) ? exp2f(m_max - new_m) : 0.0f;
 
@@ -428,13 +459,17 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
     }
     m_max = new_m;
 
-    // 4. BF16-MMA P @ V: broadcast float4 per-group scale + fast byte_perm BF16 pack
+    // 4. BF16-MMA P @ V: broadcast float4 per-group scale + fast byte_perm BF16
+    // pack
     if constexpr (GROUP_SIZE == 32) {
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
-        const float4 scv = *reinterpret_cast<const float4*>(&sc_s[wid * 4 + g][n0]);
-        const uint32_t p01 = pack_f32x2_to_bf16x2_fast(e0[0] * scv.x, e0[1] * scv.y);
-        const uint32_t p23 = pack_f32x2_to_bf16x2_fast(e0[2] * scv.z, e0[3] * scv.w);
+        const float4 scv =
+            *reinterpret_cast<const float4*>(&sc_s[wid * 4 + g][n0]);
+        const uint32_t p01 =
+            pack_f32x2_to_bf16x2_fast(e0[0] * scv.x, e0[1] * scv.y);
+        const uint32_t p23 =
+            pack_f32x2_to_bf16x2_fast(e0[2] * scv.z, e0[3] * scv.w);
         const bf16x4 pa = bf16x4{
             static_cast<short>(p01 & 0xFFFFu),
             static_cast<short>(p01 >> 16),
@@ -461,9 +496,12 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
     } else {
 #pragma unroll
       for (int dt = 0; dt < 8; ++dt) {
-        const float4 scv = *reinterpret_cast<const float4*>(&sc_s[wid * 8 + dt][n0]);
-        const uint32_t p01 = pack_f32x2_to_bf16x2_fast(e0[0] * scv.x, e0[1] * scv.y);
-        const uint32_t p23 = pack_f32x2_to_bf16x2_fast(e0[2] * scv.z, e0[3] * scv.w);
+        const float4 scv =
+            *reinterpret_cast<const float4*>(&sc_s[wid * 8 + dt][n0]);
+        const uint32_t p01 =
+            pack_f32x2_to_bf16x2_fast(e0[0] * scv.x, e0[1] * scv.y);
+        const uint32_t p23 =
+            pack_f32x2_to_bf16x2_fast(e0[2] * scv.z, e0[3] * scv.w);
         const bf16x4 pa = bf16x4{
             static_cast<short>(p01 & 0xFFFFu),
             static_cast<short>(p01 >> 16),
@@ -496,15 +534,17 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     if constexpr (DIRECT_OUT) {
       short* dst_o = reinterpret_cast<short*>(
-          direct_out + (static_cast<int64_t>(q_idx) * num_heads + h_global) * 512 +
+          direct_out +
+          (static_cast<int64_t>(q_idx) * num_heads + h_global) * 512 +
           d_wave_base);
 #pragma unroll
       for (int dt = 0; dt < 8; ++dt) {
-        const uint32_t w0 = pack_f32x2_to_bf16x2_u32(
-            o_acc[dt][0] * inv_l, o_acc[dt][1] * inv_l);
-        const uint32_t w1 = pack_f32x2_to_bf16x2_u32(
-            o_acc[dt][2] * inv_l, o_acc[dt][3] * inv_l);
-        *reinterpret_cast<uint2*>(dst_o + dt * 16 + grp * 4) = make_uint2(w0, w1);
+        const uint32_t w0 = pack_f32x2_to_bf16x2_u32(o_acc[dt][0] * inv_l,
+                                                     o_acc[dt][1] * inv_l);
+        const uint32_t w1 = pack_f32x2_to_bf16x2_u32(o_acc[dt][2] * inv_l,
+                                                     o_acc[dt][3] * inv_l);
+        *reinterpret_cast<uint2*>(dst_o + dt * 16 + grp * 4) =
+            make_uint2(w0, w1);
       }
       if (wid == 0 && grp == 0 && direct_lse != nullptr) {
         direct_lse[static_cast<int64_t>(q_idx) * num_heads + h_global] =
@@ -516,9 +556,9 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
       float* dst_o = partial_o + (split_base + h_global) * 512 + d_wave_base;
 #pragma unroll
       for (int dt = 0; dt < 8; ++dt) {
-        *reinterpret_cast<float4*>(dst_o + dt * 16 + grp * 4) = make_float4(
-            o_acc[dt][0] * inv_l, o_acc[dt][1] * inv_l,
-            o_acc[dt][2] * inv_l, o_acc[dt][3] * inv_l);
+        *reinterpret_cast<float4*>(dst_o + dt * 16 + grp * 4) =
+            make_float4(o_acc[dt][0] * inv_l, o_acc[dt][1] * inv_l,
+                        o_acc[dt][2] * inv_l, o_acc[dt][3] * inv_l);
       }
       if (wid == 0 && grp == 0) {
         // Keep partial_lse in log2 space for fast exp2f in combine kernel
@@ -539,9 +579,7 @@ __global__ void mx_mla_int4_splitk_combine_kernel(
     const float* __restrict__ partial_lse,  // [num_q, num_splits, H_q] (log2)
     __maca_bfloat16* __restrict__ out,      // [num_q, H_q, 512]
     float* __restrict__ out_lse,            // [num_q, H_q] (natural log)
-    int num_q,
-    int num_heads,
-    int num_splits) {
+    int num_q, int num_heads, int num_splits) {
   constexpr float kLn2 = 0.6931471805599453f;
   const int q_idx = blockIdx.x;
   const int h = blockIdx.y;
@@ -552,9 +590,12 @@ __global__ void mx_mla_int4_splitk_combine_kernel(
 
   if (threadIdx.x < 64) {
     const int s = threadIdx.x;
-    const float v = (s < num_splits)
-                        ? partial_lse[(static_cast<int64_t>(q_idx) * num_splits + s) * num_heads + h]
-                        : -1e30f;
+    const float v =
+        (s < num_splits)
+            ? partial_lse[(static_cast<int64_t>(q_idx) * num_splits + s) *
+                              num_heads +
+                          h]
+            : -1e30f;
     float max_lse = v;
     max_lse = fmaxf(max_lse, __shfl_xor_sync(KK_FULL_WAVE_MASK, max_lse, 32));
     max_lse = fmaxf(max_lse, __shfl_xor_sync(KK_FULL_WAVE_MASK, max_lse, 16));
@@ -602,8 +643,10 @@ __global__ void mx_mla_int4_splitk_combine_kernel(
   }
   short* dst = reinterpret_cast<short*>(
       out + (static_cast<int64_t>(q_idx) * num_heads + h) * 512 + d4);
-  const uint32_t w0 = pack_f32x2_to_bf16x2_u32(acc.x * inv_sum, acc.y * inv_sum);
-  const uint32_t w1 = pack_f32x2_to_bf16x2_u32(acc.z * inv_sum, acc.w * inv_sum);
+  const uint32_t w0 =
+      pack_f32x2_to_bf16x2_u32(acc.x * inv_sum, acc.y * inv_sum);
+  const uint32_t w1 =
+      pack_f32x2_to_bf16x2_u32(acc.z * inv_sum, acc.w * inv_sum);
   *reinterpret_cast<uint2*>(dst) = make_uint2(w0, w1);
 }
 
@@ -611,45 +654,29 @@ __global__ void mx_mla_int4_splitk_combine_kernel(
 
 extern "C" {
 
-int launch_mx_mla_int4_write(
-    const void* kv_c_ptr,
-    void* kv_cache_ptr,
-    const void* slot_mapping_ptr,
-    int num_tokens,
-    int kv_c_stride_t,
-    int64_t total_slots,
-    int64_t block_size,
-    int64_t cache_stride_block,
-    int group_size,
-    void* stream_ptr) {
+int launch_mx_mla_int4_write(const void* kv_c_ptr, void* kv_cache_ptr,
+                             const void* slot_mapping_ptr, int num_tokens,
+                             int kv_c_stride_t, int64_t total_slots,
+                             int64_t block_size, int64_t cache_stride_block,
+                             int group_size, void* stream_ptr) {
   if (num_tokens <= 0) return 0;
-  // Clear any stale recovered runtime error (e.g. PyTorch caching allocator
-  // speculative mcMalloc OOM retry under 1M context) so mcGetLastError() below
-  // reflects only this kernel launch.
-  (void)mcGetLastError();
   mcStream_t stream = reinterpret_cast<mcStream_t>(stream_ptr);
+  if (const int err = kernvane_kernels::check_maca_prelaunch(stream))
+    return err;
   const dim3 grid(num_tokens);
   const dim3 block(64);
   if (group_size == 32) {
     kernvane_kernels::mx_mla_int4_write_kernel<32><<<grid, block, 0, stream>>>(
         reinterpret_cast<const __maca_bfloat16*>(kv_c_ptr),
         reinterpret_cast<uint8_t*>(kv_cache_ptr),
-        reinterpret_cast<const int64_t*>(slot_mapping_ptr),
-        num_tokens,
-        kv_c_stride_t,
-        total_slots,
-        block_size,
-        cache_stride_block);
+        reinterpret_cast<const int64_t*>(slot_mapping_ptr), num_tokens,
+        kv_c_stride_t, total_slots, block_size, cache_stride_block);
   } else if (group_size == 16) {
     kernvane_kernels::mx_mla_int4_write_kernel<16><<<grid, block, 0, stream>>>(
         reinterpret_cast<const __maca_bfloat16*>(kv_c_ptr),
         reinterpret_cast<uint8_t*>(kv_cache_ptr),
-        reinterpret_cast<const int64_t*>(slot_mapping_ptr),
-        num_tokens,
-        kv_c_stride_t,
-        total_slots,
-        block_size,
-        cache_stride_block);
+        reinterpret_cast<const int64_t*>(slot_mapping_ptr), num_tokens,
+        kv_c_stride_t, total_slots, block_size, cache_stride_block);
   } else {
     return -1;
   }
@@ -657,104 +684,93 @@ int launch_mx_mla_int4_write(
 }
 
 int launch_mx_mla_int4_gather_upconvert(
-    const void* kv_cache_ptr,
-    void* dst_bf16_ptr,
-    const void* slot_indices_ptr,
-    int num_tokens,
-    int dst_stride_t,
-    int64_t total_slots,
-    int64_t block_size,
-    int64_t cache_stride_block,
-    int group_size,
-    void* stream_ptr) {
+    const void* kv_cache_ptr, void* dst_bf16_ptr, const void* slot_indices_ptr,
+    int num_tokens, int dst_stride_t, int64_t total_slots, int64_t block_size,
+    int64_t cache_stride_block, int group_size, void* stream_ptr) {
   if (num_tokens <= 0) return 0;
-  (void)mcGetLastError();
   mcStream_t stream = reinterpret_cast<mcStream_t>(stream_ptr);
+  if (const int err = kernvane_kernels::check_maca_prelaunch(stream))
+    return err;
   const dim3 grid(num_tokens);
   const dim3 block(64);
   if (group_size == 32) {
-    kernvane_kernels::mx_mla_int4_gather_upconvert_kernel<32><<<grid, block, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(kv_cache_ptr),
-        reinterpret_cast<__maca_bfloat16*>(dst_bf16_ptr),
-        reinterpret_cast<const int64_t*>(slot_indices_ptr),
-        num_tokens,
-        dst_stride_t,
-        total_slots,
-        block_size,
-        cache_stride_block);
+    kernvane_kernels::mx_mla_int4_gather_upconvert_kernel<32>
+        <<<grid, block, 0, stream>>>(
+            reinterpret_cast<const uint8_t*>(kv_cache_ptr),
+            reinterpret_cast<__maca_bfloat16*>(dst_bf16_ptr),
+            reinterpret_cast<const int64_t*>(slot_indices_ptr), num_tokens,
+            dst_stride_t, total_slots, block_size, cache_stride_block);
   } else if (group_size == 16) {
-    kernvane_kernels::mx_mla_int4_gather_upconvert_kernel<16><<<grid, block, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(kv_cache_ptr),
-        reinterpret_cast<__maca_bfloat16*>(dst_bf16_ptr),
-        reinterpret_cast<const int64_t*>(slot_indices_ptr),
-        num_tokens,
-        dst_stride_t,
-        total_slots,
-        block_size,
-        cache_stride_block);
+    kernvane_kernels::mx_mla_int4_gather_upconvert_kernel<16>
+        <<<grid, block, 0, stream>>>(
+            reinterpret_cast<const uint8_t*>(kv_cache_ptr),
+            reinterpret_cast<__maca_bfloat16*>(dst_bf16_ptr),
+            reinterpret_cast<const int64_t*>(slot_indices_ptr), num_tokens,
+            dst_stride_t, total_slots, block_size, cache_stride_block);
   } else {
     return -1;
   }
   return static_cast<int>(mcGetLastError());
 }
 
-int launch_mx_mla_int4_sparse_decode(
-    const void* q_ptr,
-    const void* kv_cache_ptr,
-    const void* indices_ptr,
-    void* partial_o_ptr,
-    void* partial_lse_ptr,
-    void* out_ptr,
-    void* out_lse_ptr,
-    float softmax_scale,
-    int num_q,
-    int num_heads,
-    int topk,
-    int num_splits,
-    int q_stride_q,
-    int q_stride_h,
-    int64_t total_slots,
-    int group_size,
-    void* stream_ptr) {
+int launch_mx_mla_int4_sparse_decode_v2(
+    const void* q_ptr, const void* kv_cache_ptr, const void* indices_ptr,
+    void* partial_o_ptr, void* partial_lse_ptr, void* out_ptr,
+    void* out_lse_ptr, float softmax_scale, int num_q, int num_heads, int topk,
+    int num_splits, int q_stride_q, int q_stride_h, int64_t total_slots,
+    int block_size, int64_t block_gap, int group_size, void* stream_ptr) {
   if (num_q <= 0 || num_heads <= 0) return 0;
   if (num_splits < 1 || num_splits > 64) return -2;
   if (group_size != 32 && group_size != 16) return -1;
-  (void)mcGetLastError();
   mcStream_t stream = reinterpret_cast<mcStream_t>(stream_ptr);
+  if (const int err = kernvane_kernels::check_maca_prelaunch(stream))
+    return err;
   const bool use_h8 = (num_heads <= 8);
   const int h_tile = use_h8 ? 8 : 16;
   const int head_groups = (num_heads + h_tile - 1) / h_tile;
   const dim3 grid_split(num_q, num_splits, head_groups);
   const dim3 block_split(256);
 
-#define KK_LAUNCH_SPLITK(G, H, D)                                              \
-  kernvane_kernels::mx_mla_int4_sparse_decode_splitk_kernel<G, H, D>           \
-      <<<grid_split, block_split, 0, stream>>>(                                \
-          reinterpret_cast<const __maca_bfloat16*>(q_ptr),                     \
-          reinterpret_cast<const uint8_t*>(kv_cache_ptr),                      \
-          reinterpret_cast<const int32_t*>(indices_ptr),                       \
-          reinterpret_cast<float*>(partial_o_ptr),                             \
-          reinterpret_cast<float*>(partial_lse_ptr),                           \
-          reinterpret_cast<__maca_bfloat16*>(out_ptr),                         \
-          reinterpret_cast<float*>(out_lse_ptr),                               \
-          softmax_scale, num_q, num_heads, topk, num_splits, q_stride_q,       \
-          q_stride_h, total_slots)
+#define KK_LAUNCH_SPLITK(G, H, D)                                           \
+  kernvane_kernels::mx_mla_int4_sparse_decode_splitk_kernel<G, H, D>        \
+      <<<grid_split, block_split, 0, stream>>>(                             \
+          reinterpret_cast<const __maca_bfloat16*>(q_ptr),                  \
+          reinterpret_cast<const uint8_t*>(kv_cache_ptr),                   \
+          reinterpret_cast<const int32_t*>(indices_ptr),                    \
+          reinterpret_cast<float*>(partial_o_ptr),                          \
+          reinterpret_cast<float*>(partial_lse_ptr),                        \
+          reinterpret_cast<__maca_bfloat16*>(out_ptr),                      \
+          reinterpret_cast<float*>(out_lse_ptr), softmax_scale, num_q,      \
+          num_heads, topk, num_splits, q_stride_q, q_stride_h, total_slots, \
+          block_size, block_gap)
 
   if (group_size == 32) {
     if (use_h8) {
-      if (num_splits == 1) { KK_LAUNCH_SPLITK(32, 8, true); }
-      else { KK_LAUNCH_SPLITK(32, 8, false); }
+      if (num_splits == 1) {
+        KK_LAUNCH_SPLITK(32, 8, true);
+      } else {
+        KK_LAUNCH_SPLITK(32, 8, false);
+      }
     } else {
-      if (num_splits == 1) { KK_LAUNCH_SPLITK(32, 16, true); }
-      else { KK_LAUNCH_SPLITK(32, 16, false); }
+      if (num_splits == 1) {
+        KK_LAUNCH_SPLITK(32, 16, true);
+      } else {
+        KK_LAUNCH_SPLITK(32, 16, false);
+      }
     }
   } else {
     if (use_h8) {
-      if (num_splits == 1) { KK_LAUNCH_SPLITK(16, 8, true); }
-      else { KK_LAUNCH_SPLITK(16, 8, false); }
+      if (num_splits == 1) {
+        KK_LAUNCH_SPLITK(16, 8, true);
+      } else {
+        KK_LAUNCH_SPLITK(16, 8, false);
+      }
     } else {
-      if (num_splits == 1) { KK_LAUNCH_SPLITK(16, 16, true); }
-      else { KK_LAUNCH_SPLITK(16, 16, false); }
+      if (num_splits == 1) {
+        KK_LAUNCH_SPLITK(16, 16, true);
+      } else {
+        KK_LAUNCH_SPLITK(16, 16, false);
+      }
     }
   }
 #undef KK_LAUNCH_SPLITK
@@ -762,14 +778,13 @@ int launch_mx_mla_int4_sparse_decode(
   if (num_splits > 1) {
     const dim3 grid_comb(num_q, num_heads);
     const dim3 block_comb(128);
-    kernvane_kernels::mx_mla_int4_splitk_combine_kernel<<<grid_comb, block_comb, 0, stream>>>(
-        reinterpret_cast<const float*>(partial_o_ptr),
-        reinterpret_cast<const float*>(partial_lse_ptr),
-        reinterpret_cast<__maca_bfloat16*>(out_ptr),
-        reinterpret_cast<float*>(out_lse_ptr),
-        num_q,
-        num_heads,
-        num_splits);
+    kernvane_kernels::
+        mx_mla_int4_splitk_combine_kernel<<<grid_comb, block_comb, 0, stream>>>(
+            reinterpret_cast<const float*>(partial_o_ptr),
+            reinterpret_cast<const float*>(partial_lse_ptr),
+            reinterpret_cast<__maca_bfloat16*>(out_ptr),
+            reinterpret_cast<float*>(out_lse_ptr), num_q, num_heads,
+            num_splits);
   }
 
   return static_cast<int>(mcGetLastError());

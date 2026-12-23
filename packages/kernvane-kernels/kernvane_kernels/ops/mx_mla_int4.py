@@ -24,12 +24,12 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # kv_c_ptr
         ctypes.c_void_p,  # kv_cache_ptr
         ctypes.c_void_p,  # slot_mapping_ptr
-        ctypes.c_int,     # num_tokens
-        ctypes.c_int,     # kv_c_stride_t
-        ctypes.c_int64,   # total_slots
-        ctypes.c_int64,   # block_size
-        ctypes.c_int64,   # cache_stride_block
-        ctypes.c_int,     # group_size
+        ctypes.c_int,  # num_tokens
+        ctypes.c_int,  # kv_c_stride_t
+        ctypes.c_int64,  # total_slots
+        ctypes.c_int64,  # block_size
+        ctypes.c_int64,  # cache_stride_block
+        ctypes.c_int,  # group_size
         ctypes.c_void_p,  # stream_ptr
     ]
     lib.launch_mx_mla_int4_write.restype = ctypes.c_int
@@ -38,17 +38,17 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # kv_cache_ptr
         ctypes.c_void_p,  # dst_bf16_ptr
         ctypes.c_void_p,  # slot_indices_ptr
-        ctypes.c_int,     # num_tokens
-        ctypes.c_int,     # dst_stride_t
-        ctypes.c_int64,   # total_slots
-        ctypes.c_int64,   # block_size
-        ctypes.c_int64,   # cache_stride_block
-        ctypes.c_int,     # group_size
+        ctypes.c_int,  # num_tokens
+        ctypes.c_int,  # dst_stride_t
+        ctypes.c_int64,  # total_slots
+        ctypes.c_int64,  # block_size
+        ctypes.c_int64,  # cache_stride_block
+        ctypes.c_int,  # group_size
         ctypes.c_void_p,  # stream_ptr
     ]
     lib.launch_mx_mla_int4_gather_upconvert.restype = ctypes.c_int
 
-    lib.launch_mx_mla_int4_sparse_decode.argtypes = [
+    lib.launch_mx_mla_int4_sparse_decode_v2.argtypes = [
         ctypes.c_void_p,  # q_ptr
         ctypes.c_void_p,  # kv_cache_ptr
         ctypes.c_void_p,  # indices_ptr
@@ -56,18 +56,20 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # partial_lse_ptr
         ctypes.c_void_p,  # out_ptr
         ctypes.c_void_p,  # out_lse_ptr
-        ctypes.c_float,   # softmax_scale
-        ctypes.c_int,     # num_q
-        ctypes.c_int,     # num_heads
-        ctypes.c_int,     # topk
-        ctypes.c_int,     # num_splits
-        ctypes.c_int,     # q_stride_q
-        ctypes.c_int,     # q_stride_h
-        ctypes.c_int64,   # total_slots
-        ctypes.c_int,     # group_size
+        ctypes.c_float,  # softmax_scale
+        ctypes.c_int,  # num_q
+        ctypes.c_int,  # num_heads
+        ctypes.c_int,  # topk
+        ctypes.c_int,  # num_splits
+        ctypes.c_int,  # q_stride_q
+        ctypes.c_int,  # q_stride_h
+        ctypes.c_int64,  # total_slots
+        ctypes.c_int,  # block_size
+        ctypes.c_int64,  # block_gap
+        ctypes.c_int,  # group_size
         ctypes.c_void_p,  # stream_ptr
     ]
-    lib.launch_mx_mla_int4_sparse_decode.restype = ctypes.c_int
+    lib.launch_mx_mla_int4_sparse_decode_v2.restype = ctypes.c_int
     return lib
 
 
@@ -98,19 +100,32 @@ def choose_num_splits(num_q: int, num_heads: int, topk: int, num_sms: int = 104)
     return max(1, splits)
 
 
-def _kv_cache_block_layout(kv_cache: torch.Tensor, row_bytes: int) -> tuple[torch.Tensor, int, int, int]:
+def _kv_cache_block_layout(
+    kv_cache: torch.Tensor, row_bytes: int
+) -> tuple[torch.Tensor, int, int, int]:
     """Return ``(cache_u8, total_slots, block_size, cache_stride_block_bytes)``."""
     cache_u8 = kv_cache.view(torch.uint8)
-    assert cache_u8.shape[-1] == row_bytes and cache_u8.stride(-1) == 1, (
-        f"Expected last dim {row_bytes} (stride 1), got shape={tuple(cache_u8.shape)} "
-        f"stride={tuple(cache_u8.stride())}"
-    )
+    if (
+        cache_u8.ndim not in (2, 3)
+        or cache_u8.shape[-1] != row_bytes
+        or cache_u8.stride(-1) != 1
+    ):
+        raise ValueError(
+            f"Invalid packed KV layout: {cache_u8.shape}, expected {row_bytes} bytes per row"
+        )
+    block_size = cache_u8.shape[1] if cache_u8.ndim == 3 else 1
+    if (
+        block_size < 1
+        or cache_u8.stride(0) < block_size * row_bytes
+        or cache_u8.stride(0) % 16
+        or cache_u8.storage_offset() % 16
+    ):
+        raise ValueError("MX-MLA requires non-overlapping, 16-byte aligned pages")
     if cache_u8.ndim == 2:
         return cache_u8, cache_u8.shape[0], 1, cache_u8.stride(0)
     if cache_u8.ndim == 3:
-        assert cache_u8.stride(1) == row_bytes, (
-            f"Expected row stride {row_bytes}, got stride={tuple(cache_u8.stride())}"
-        )
+        if cache_u8.stride(1) != row_bytes:
+            raise ValueError("MX-MLA requires packed rows within a page")
         return (
             cache_u8,
             cache_u8.shape[0] * cache_u8.shape[1],
@@ -134,6 +149,8 @@ def mx_mla_int4_write(
     cache_u8, total_slots, block_size, cache_stride_block = _kv_cache_block_layout(
         kv_cache, row_bytes
     )
+    if kv_c.stride(-1) != 1 or slot_mapping.numel() < kv_c.shape[0]:
+        raise ValueError("Expected packed features and one slot per input row")
     slots = slot_mapping.reshape(-1)
     if slots.dtype != torch.int64 or not slots.is_contiguous():
         slots = slots.to(torch.int64).contiguous()
@@ -169,7 +186,17 @@ def mx_mla_int4_gather_upconvert(
     n = slots.numel()
     if dst_bf16 is None:
         dst_bf16 = torch.empty((n, 512), dtype=torch.bfloat16, device=kv_cache.device)
+    if (
+        dst_bf16.dtype != torch.bfloat16
+        or dst_bf16.ndim != 2
+        or dst_bf16.shape[0] < n
+        or dst_bf16.shape[1] < 512
+        or dst_bf16.stride(1) != 1
+        or dst_bf16.stride(0) < 512
+    ):
+        raise ValueError("Invalid gather destination")
     if n == 0 or kv_cache.numel() == 0:
+        dst_bf16[:n, :512].zero_()
         return dst_bf16
     cache_u8, total_slots, block_size, cache_stride_block = _kv_cache_block_layout(
         kv_cache, row_bytes
@@ -209,7 +236,7 @@ def mx_mla_int4_sparse_decode(
 
     Args:
         q: [num_q, H_q, 512+] BF16 (or [B, S_q, H_q, 512+] BF16; dims > 512 ignored)
-        kv_cache: [..., RowBytes] uint8/int8 (contiguous)
+        kv_cache: [blocks, rows, RowBytes] or [rows, RowBytes]; indices exclude page padding
         indices: [num_q, topk] int32 (or [B, S_q, topk] int32), -1 for masked slots
     Returns:
         (out, lse) matching q's leading shape with D_v = 512.
@@ -229,15 +256,15 @@ def mx_mla_int4_sparse_decode(
         raise ValueError(f"Expected 3D or 4D q, got shape={tuple(q.shape)}")
 
     assert q_3d.dtype == torch.bfloat16 and D >= 512 and q_3d.stride(2) == 1
-    cache_u8 = kv_cache.view(torch.uint8)
-    assert cache_u8.shape[-1] == row_bytes and cache_u8.is_contiguous()
+    cache_u8, total_slots, block_size, block_stride = _kv_cache_block_layout(
+        kv_cache, row_bytes
+    )
     if idx_2d.dtype != torch.int32 or not idx_2d.is_contiguous():
         idx_2d = idx_2d.to(torch.int32).contiguous()
     num_q = q_3d.shape[0]
     topk = idx_2d.shape[1]
-    avail_bytes = cache_u8.untyped_storage().nbytes() - cache_u8.storage_offset()
-    total_slots = max(cache_u8.numel() // row_bytes, avail_bytes // row_bytes)
-
+    if idx_2d.ndim != 2 or idx_2d.shape[0] != num_q:
+        raise ValueError("Expected one row of indices per query")
     if num_splits is None:
         num_splits = choose_num_splits(num_q, H_q, topk)
 
@@ -254,9 +281,13 @@ def mx_mla_int4_sparse_decode(
 
     if num_splits > 1:
         if partial_o is None:
-            partial_o = torch.empty((num_q, num_splits, H_q, 512), dtype=torch.float32, device=dev)
+            partial_o = torch.empty(
+                (num_q, num_splits, H_q, 512), dtype=torch.float32, device=dev
+            )
         if partial_lse is None:
-            partial_lse = torch.empty((num_q, num_splits, H_q), dtype=torch.float32, device=dev)
+            partial_lse = torch.empty(
+                (num_q, num_splits, H_q), dtype=torch.float32, device=dev
+            )
         po_ptr = partial_o.data_ptr()
         pl_ptr = partial_lse.data_ptr()
     else:
@@ -265,7 +296,7 @@ def mx_mla_int4_sparse_decode(
 
     lib = LIBRARY.load()
     stream = torch.cuda.current_stream(dev).cuda_stream
-    rc = lib.launch_mx_mla_int4_sparse_decode(
+    rc = lib.launch_mx_mla_int4_sparse_decode_v2(
         q_3d.data_ptr(),
         cache_u8.data_ptr(),
         idx_2d.data_ptr(),
@@ -281,11 +312,13 @@ def mx_mla_int4_sparse_decode(
         q_3d.stride(0),
         q_3d.stride(1),
         total_slots,
+        block_size,
+        block_stride - block_size * row_bytes,
         group_size,
         stream,
     )
     if rc != 0:
-        raise RuntimeError(f"launch_mx_mla_int4_sparse_decode failed with rc={rc}")
+        raise RuntimeError(f"launch_mx_mla_int4_sparse_decode_v2 failed with rc={rc}")
 
     if orig_ndim == 4:
         return out.view(B, S_q, H_q, 512), out_lse.view(B, S_q, H_q)

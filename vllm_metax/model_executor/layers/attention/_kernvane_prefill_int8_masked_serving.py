@@ -182,7 +182,8 @@ def attempt(layer, q, cache, meta):
     row_stride_blk = block_stride_rows if block_stride_rows is not None else page_size
     if (
         pages.ndim != 3
-        or pages.shape[1:] != (64, expected_slot_bytes)
+        or pages.shape[1:]
+        != (page_size if use_mx_mla_int4 else 64, expected_slot_bytes)
         or pages.stride(-1) != 1
         or pages.dtype not in (torch.int8, torch.uint8)
     ):
@@ -200,13 +201,13 @@ def attempt(layer, q, cache, meta):
             )
         return gather_selected(pages.view(torch.int8), phys_slots.to(torch.int32))
 
-    def _gather_logical(logical_idx: torch.Tensor, bt_row: torch.Tensor) -> torch.Tensor:
+    def _gather_logical(
+        logical_idx: torch.Tensor, bt_row: torch.Tensor
+    ) -> torch.Tensor:
         if use_mx_mla_int4:
-            phys = (
-                bt_row[(logical_idx // page_size).long()].to(torch.int64)
-                * row_stride_blk
-                + (logical_idx % page_size).to(torch.int64)
-            )
+            phys = bt_row[(logical_idx // page_size).long()].to(
+                torch.int64
+            ) * row_stride_blk + (logical_idx % page_size).to(torch.int64)
             return _gather_phys_slots(phys)
         latent_i8 = c550_gather_int8_656_bf16(
             pages.view(torch.int8),
@@ -260,7 +261,8 @@ def attempt(layer, q, cache, meta):
             idx_b = torch.arange(cb, device=q.device, dtype=torch.int32)
             page_b = meta.block_table[b, (idx_b // page_size).long()]
             slots_parts.append(
-                (page_b.to(torch.int64) * row_stride_blk + (idx_b % page_size).to(torch.int64))
+                page_b.to(torch.int64) * row_stride_blk
+                + (idx_b % page_size).to(torch.int64)
             )
             topk_list.append(refs[qs:qe])
             q_lens.append(qe - qs)
