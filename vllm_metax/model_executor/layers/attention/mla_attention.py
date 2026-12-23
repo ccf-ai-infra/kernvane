@@ -1403,6 +1403,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, vllm_config.model_config
         )
+        from vllm_metax.v1.attention.ops.mla_kv_mx_int4 import (
+            is_mx_mla_int4_enabled,
+            mx_mla_int4_row_bytes,
+        )
+
+        state_content_bytes = (
+            mx_mla_int4_row_bytes()
+            if (
+                self.kv_cache_dtype == "fp8_ds_mla"
+                and self.qk_rope_head_dim == 0
+                and is_mx_mla_int4_enabled()
+            )
+            else {"fp8_ds_mla": 656, "nvfp4_ds_mla": 352}.get(self.kv_cache_dtype)
+        )
         common_kwargs = dict(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
@@ -1414,9 +1428,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # ds_mla layouts pack NoPE + RoPE + scales into one opaque per-token
             # blob, so the size is not derivable from head_size.
             # See flashmla_sparse.py.
-            state_content_bytes={"fp8_ds_mla": 656, "nvfp4_ds_mla": 352}.get(
-                self.kv_cache_dtype
-            ),
+            state_content_bytes=state_content_bytes,
         )
         if self.sliding_window is not None:
             return SlidingWindowMLASpec(
