@@ -191,6 +191,7 @@ class CudaGraphManager:
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
+        self.capture_stream_override: torch.cuda.Stream | None = None
 
         self._graphs_captured = False
 
@@ -514,7 +515,12 @@ class CudaGraphManager:
             progress_bar_desc: Description shown on the capture progress bar.
 
         """
-        with graph_capture(device=self.device), ExitStack() as stack:
+        capture_context = (
+            graph_capture(device=self.device)
+            if self.capture_stream_override is None
+            else graph_capture(device=self.device, stream=self.capture_stream_override)
+        )
+        with capture_context, ExitStack() as stack:
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)
