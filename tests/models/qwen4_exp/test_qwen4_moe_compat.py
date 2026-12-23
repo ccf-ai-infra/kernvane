@@ -4,11 +4,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import vllm_metax.models as metax_models
 from vllm.config.engram import _NGRAM_LAYER_FIELDS, model_has_engram_layers
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
@@ -94,11 +94,22 @@ def test_qwen4_moe_speculative_mtp_mapping(model_type: str):
     assert converted.n_predict == 1
 
 
-def test_vllm_metax_registers_qwen4_moe_architectures():
-    metax_models_init = Path("vllm_metax/models/__init__.py").read_text()
-    for arch in (
-        '"Qwen4MoeForCausalLM"',
-        '"Qwen4MoeForConditionalGeneration"',
-        '"Qwen4MoeMTP"',
-    ):
-        assert arch in metax_models_init
+def test_vllm_metax_registers_qwen4_moe_architectures(monkeypatch):
+    registered: dict[str, str] = {}
+    monkeypatch.setattr(
+        metax_models.ModelRegistry,
+        "register_model",
+        lambda arch, target: registered.__setitem__(arch, target),
+    )
+
+    metax_models.register_model()
+
+    assert (
+        registered["Qwen4MoeForCausalLM"]
+        == "vllm_metax.models.qwen4_exp:Qwen4ExpForCausalLM"
+    )
+    assert (
+        registered["Qwen4MoeForConditionalGeneration"]
+        == "vllm_metax.models.qwen4_exp:Qwen4ExpForConditionalGeneration"
+    )
+    assert registered["Qwen4MoeMTP"] == "vllm_metax.models.qwen4_exp:Qwen4ExpMTP"
