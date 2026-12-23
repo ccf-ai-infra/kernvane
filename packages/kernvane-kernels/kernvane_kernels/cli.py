@@ -25,6 +25,7 @@ from kernvane_kernels.runtime.state_tuner import (
     ModelSignature,
     WorkloadEnvelope,
     recommend_state_config,
+    policy_key,
     save_state_policy,
 )
 from kernvane_kernels.runtime.tuner import (
@@ -118,21 +119,45 @@ def main(argv: list[str] | None = None) -> None:
         "tune-state",
         help="Run unified L1+L2+L3 KV/Linear-state autotuner for any model directory",
     )
-    ts.add_argument("--model", type=Path, required=True, help="Model directory containing config.json")
+    ts.add_argument(
+        "--model",
+        type=Path,
+        required=True,
+        help="Model directory containing config.json",
+    )
     ts.add_argument(
         "--quality-tier",
         default="lossless",
         choices=tuple(QUALITY_TIER_MIN_COS.keys()),
         help="Accuracy gate tier (default: lossless)",
     )
-    ts.add_argument("--tp", type=int, default=1, help="Tensor parallel size (default: 1)")
-    ts.add_argument("--avail-kv-gib", type=float, default=32.0, help="Available KV HBM GiB/rank")
-    ts.add_argument("--concurrency", type=int, default=16, help="Target concurrent sessions")
-    ts.add_argument("--avg-ctx", type=int, default=32768, help="Average context length in tokens")
+    ts.add_argument(
+        "--tp", type=int, default=1, help="Tensor parallel size (default: 1)"
+    )
+    ts.add_argument(
+        "--avail-kv-gib", type=float, default=32.0, help="Available KV HBM GiB/rank"
+    )
+    ts.add_argument(
+        "--concurrency", type=int, default=16, help="Target concurrent sessions"
+    )
+    ts.add_argument(
+        "--avg-ctx", type=int, default=32768, help="Average context length in tokens"
+    )
     ts.add_argument("--turns", type=int, default=2, help="Expected multi-turn count")
-    ts.add_argument("--bench-l2", action="store_true", help="Run live GPU L2 kernel microbenchmarks")
-    ts.add_argument("--output", type=Path, default=None, help="Optional JSON output path")
-    ts.add_argument("--install", action="store_true", help="Save policy JSON into cache dir")
+    ts.add_argument(
+        "--bench-l2", action="store_true", help="Run live GPU L2 kernel microbenchmarks"
+    )
+    ts.add_argument(
+        "--output", type=Path, default=None, help="Optional JSON output path"
+    )
+    ts.add_argument(
+        "--l1-results",
+        type=Path,
+        help="Calibration JSON with matching policy_key and l1_scores; scores use PLUGIN[:STATE_DTYPE] keys",
+    )
+    ts.add_argument(
+        "--install", action="store_true", help="Save policy JSON into cache dir"
+    )
 
     args = parser.parse_args(argv)
 
@@ -208,20 +233,33 @@ def main(argv: list[str] | None = None) -> None:
             avg_ctx_len=args.avg_ctx,
             turns=args.turns,
         )
+        scores = None
+        if args.l1_results:
+            evidence = json.loads(args.l1_results.read_text(encoding="utf-8"))
+            if (
+                not isinstance(evidence, dict)
+                or not isinstance(evidence.get("l1_scores"), dict)
+                or evidence.get("policy_key")
+                != policy_key(sig, hw, wl, args.quality_tier)
+            ):
+                parser.error(
+                    "L1 calibration does not match model, hardware, tier or workload"
+                )
+            scores = evidence["l1_scores"]
         report = recommend_state_config(
             sig,
             hw,
             wl,
             quality_tier=args.quality_tier,
             run_l2_bench=args.bench_l2,
+            l1_overrides=scores,
         )
-        if args.output is not None or args.install:
-            dest = save_state_policy(report, output=args.output)
-            report["saved_path"] = str(dest)
+        if args.output is not None:
+            report["saved_path"] = str(save_state_policy(report, output=args.output))
+        if args.install:
+            report["installed_path"] = str(save_state_policy(report))
         print(json.dumps(report, indent=2))
         return
-        for path in written:
-            print(f"Saved dispatch table: {path}")
 
 
 if __name__ == "__main__":

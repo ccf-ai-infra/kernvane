@@ -803,6 +803,7 @@ def apply_kv_policy(
     env: dict[str, str],
     added_env: dict[str, str],
     *,
+    workload_path: Path | None = None,
     user_extra: list[str] | None = None,
     user_env: dict[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str], dict[str, str], dict[str, object] | None]:
@@ -813,9 +814,7 @@ def apply_kv_policy(
     """
     if kv_policy not in KV_POLICIES:
         known = ", ".join(KV_POLICIES)
-        raise ValueError(
-            f"Unknown --kv-policy {kv_policy!r}. Choose from: {known}"
-        )
+        raise ValueError(f"Unknown --kv-policy {kv_policy!r}. Choose from: {known}")
     if kv_policy == "off":
         return list(extra), dict(env), dict(added_env), None
 
@@ -824,71 +823,97 @@ def apply_kv_policy(
     hw = st.HardwareCaps.detect()
     tp_size = _infer_tp_size(extra)
 
-    report: dict[str, object] | None = None
-    if kv_policy == "auto":
-        cached = st.default_state_policy_path(hw.arch, sig.model_name)
-        if cached.is_file():
-            try:
-                loaded = json.loads(cached.read_text(encoding="utf-8"))
-                if (
-                    loaded.get("schema_version") == st.STATE_POLICY_SCHEMA_VERSION
-                    and loaded.get("recommended")
-                ):
-                    report = loaded
-            except (OSError, ValueError):
-                report = None
-
-    if report is None:
-        tier = "lossless" if kv_policy == "auto" else kv_policy
-        workload = st.WorkloadEnvelope(tp_size=tp_size)
-        report = st.recommend_state_config(sig, hw, workload, quality_tier=tier)
+    tier = "lossless" if kv_policy == "auto" else kv_policy
+    workload = st.WorkloadEnvelope(tp_size=tp_size)
+    if workload_path is not None:
+        data = json.loads(workload_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("workload"), dict):
+            raise ValueError("Expected a tune-state report with a workload object")
+        workload = st.WorkloadEnvelope(**data["workload"])
+        if workload.tp_size != tp_size:
+            raise ValueError("--kv-workload TP must match the serving TP")
+    report = st.load_or_recommend(sig, hw, workload, tier)
 
     rec = report.get("recommended")
     if not isinstance(rec, dict):
-        return list(extra), dict(env), dict(added_env), {
-            "policy": kv_policy,
-            "plugin": None,
-            "status": "NO_MATCH",
-        }
+        return (
+            list(extra),
+            dict(env),
+            dict(added_env),
+            {
+                "policy": kv_policy,
+                "plugin": None,
+                "status": "NO_MATCH",
+            },
+        )
+
+    # A policy describes one complete, calibrated layout. Never mix a
+    # different manual block size, state dtype or shield mode with its claims.
+    flags = user_extra if user_extra is not None else extra
+    protected_env = user_env if user_env is not None else env
+    cli = rec["cli_flags"]
+    pairs = dict(zip(cli[::2], cli[1::2], strict=True))
+    conflicts = [
+        key
+        for key, value in rec["env_flags"].items()
+        if key in protected_env and protected_env[key] != value
+    ]
+    for flag, value in pairs.items():
+        current = _get_cli_flag_value(extra, flag)
+        if current is not None and current != value:
+            conflicts.append(flag)
+    if sig.attn_family == "gqa" and _get_cli_flag_value(
+        extra, "--kv-cache-dtype"
+    ) not in (None, "auto", "bfloat16"):
+        conflicts.append("--kv-cache-dtype")
+    if _get_cli_flag_value(extra, "--dtype") not in (None, "auto", "bfloat16", "bf16"):
+        conflicts.append("--dtype")
+    if conflicts:
+        # Report actual settings, not the estimates for the discarded proposal.
+        return (
+            list(extra),
+            dict(env),
+            dict(added_env),
+            {
+                "policy": kv_policy,
+                "status": "OVERRIDDEN",
+                "plugin": None,
+                "proposed_plugin": rec["plugin"],
+                "overrides": conflicts,
+                "block_size": _get_cli_flag_value(extra, "--block-size"),
+                "linear_state_dtype": _get_cli_flag_value(
+                    extra, "--mamba-ssm-cache-dtype"
+                ),
+            },
+        )
 
     resolved_env = dict(env)
     resolved_added = dict(added_env)
-    protected_env = user_env if user_env is not None else {}
-    for key, val in dict(rec.get("env_flags", {})).items():
+    for key, val in rec["env_flags"].items():
         if key not in protected_env:
-            resolved_env[key] = str(val)
-            resolved_added[key] = str(val)
-
+            resolved_env[key] = val
+            resolved_added[key] = val
     resolved_extra = list(extra)
-    protected_flags = user_extra if user_extra is not None else extra
-    cli_tokens = list(rec.get("cli_flags", []))
-    idx = 0
-    while idx < len(cli_tokens):
-        tok = str(cli_tokens[idx])
-        if tok.startswith("--") and idx + 1 < len(cli_tokens) and not str(
-            cli_tokens[idx + 1]
-        ).startswith("--"):
-            val = str(cli_tokens[idx + 1])
-            if not _has_cli_flag(protected_flags, tok) and not _has_cli_flag(
-                resolved_extra, tok
-            ):
-                resolved_extra.extend([tok, val])
-            idx += 2
-        else:
-            if not _has_cli_flag(protected_flags, tok) and not _has_cli_flag(
-                resolved_extra, tok
-            ):
-                resolved_extra.append(tok)
-            idx += 1
-
+    for flag, value in pairs.items():
+        if not _has_cli_flag(flags, flag) and not _has_cli_flag(resolved_extra, flag):
+            resolved_extra.extend([flag, value])
     summary: dict[str, object] = {
         "policy": kv_policy,
-        "quality_tier": report.get("quality_tier"),
-        "plugin": rec.get("plugin"),
-        "linear_state_dtype": rec.get("linear_state_dtype"),
-        "block_size": rec.get("block_size"),
-        "mamba_pad_pct": rec.get("mamba_pad_pct"),
-        "max_kv_tokens": rec.get("max_kv_tokens"),
+        "quality_tier": tier,
+        "status": "APPLIED",
+        **{
+            key: rec[key]
+            for key in (
+                "plugin",
+                "linear_state_dtype",
+                "block_size",
+                "mamba_pad_pct",
+                "max_kv_tokens",
+                "l1_source",
+                "l2_source",
+                "l3_source",
+            )
+        },
     }
     return resolved_extra, resolved_env, resolved_added, summary
 
@@ -1074,6 +1099,7 @@ def serve(args):
         env,
         added_env,
         user_extra=raw_extra,
+        workload_path=getattr(args, "kv_workload", None),
         user_env=base_env,
     )
 
@@ -1422,6 +1448,11 @@ def main():
             "Automatic KV/state layout policy via kernvane-kernels state_tuner "
             "(off, auto, strict, lossless, max-cap; default: off)."
         ),
+    )
+    serve_parser.add_argument(
+        "--kv-workload",
+        type=Path,
+        help="Use the workload envelope from a tune-state report; TP must match",
     )
     serve_parser.add_argument("extra", nargs=argparse.REMAINDER)
     for parser in (plan_parser, build_parser, serve_parser, deps_parser):

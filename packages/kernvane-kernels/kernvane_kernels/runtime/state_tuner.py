@@ -8,15 +8,16 @@ hardware generations via three orthogonal boundaries:
   2. HardwareCaps     (probed from runtime/arch.py)
   3. StateFormatPlugin Registry (each native backend registers its ABI + L2 bench)
 
-Quality tiers enforce hard accuracy gates:
-  - strict   : min_cos >= 0.9990 (zero-loss compression / FP16 linear state / offload)
-  - lossless : min_cos >= 0.9960 (auto-enables Sink+Local V-Shield or MLA-320)
-  - max-cap  : min_cos >= 0.9900 (maximum HBM capacity)
+Strict/lossless gate reduced precision on supplied calibration data, not
+per-plugin priors. Cosine thresholds are not guarantees of bitwise identity.
+Max-cap is an explicit exploratory mode; all L3 results are estimates.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import tempfile
 import math
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -25,7 +26,7 @@ from typing import Any
 
 from kernvane_kernels.runtime.jit import cache_dir
 
-STATE_POLICY_SCHEMA_VERSION = 1
+STATE_POLICY_SCHEMA_VERSION = 2
 
 QUALITY_TIER_MIN_COS: dict[str, float] = {
     "strict": 0.9990,
@@ -63,20 +64,14 @@ class HardwareCaps:
                 )
         except Exception:
             pass
-        return cls(
-            arch="xcore1000",
-            wave_size=64,
-            num_cus=104,
-            hbm_gb=64.0,
-            hbm_bw_gbps=1500.0,
-            native_mma_dtypes=("int8", "bf16", "fp16"),
-        )
+        # An offline dry-run is not evidence that MetaX kernels are available.
+        return cls("unknown", 0, 0, 0.0, 1000.0, ())
 
 
 @dataclass(frozen=True)
 class ModelSignature:
     model_name: str
-    attn_family: str          # "gqa" | "mla" | "sparse_mla"
+    attn_family: str  # "gqa" | "mla" | "sparse_mla"
     num_attn_layers: int
     num_q_heads: int
     num_kv_heads: int
@@ -93,6 +88,7 @@ class ModelSignature:
     index_head_dim: int = 0
     index_kpool: int = 1
     index_topk: int = 0
+    config_digest: str = ""
 
     @property
     def shape_key(self) -> str:
@@ -105,17 +101,15 @@ class ModelSignature:
 
     @classmethod
     def from_config_dict(cls, model_name: str, cfg: dict[str, Any]) -> ModelSignature:
+        digest = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
         tc = cfg.get("text_config", cfg)
         layer_types = tc.get("layer_types") or []
         n_total = int(tc["num_hidden_layers"])
         if layer_types:
             n_lin = sum(1 for x in layer_types if x == "linear_attention")
-        elif (
-            int(tc.get("full_attention_interval", 0)) > 1
-            and (
-                int(tc.get("linear_num_value_heads", 0)) > 0
-                or bool(tc.get("linear_attn_config"))
-            )
+        elif int(tc.get("full_attention_interval", 0)) > 1 and (
+            int(tc.get("linear_num_value_heads", 0)) > 0
+            or bool(tc.get("linear_attn_config"))
         ):
             interval = int(tc["full_attention_interval"])
             n_lin = n_total - (n_total // interval)
@@ -130,6 +124,7 @@ class ModelSignature:
             lin_fam = "kda" if (n_lin > 0 and lcfg) else ("gdn" if n_lin > 0 else None)
             return cls(
                 model_name=model_name,
+                config_digest=digest,
                 attn_family=attn_family,
                 num_attn_layers=n_attn,
                 num_q_heads=int(tc["num_attention_heads"]),
@@ -152,6 +147,7 @@ class ModelSignature:
         has_idx = "indexer_head_dim" in tc
         return cls(
             model_name=model_name,
+            config_digest=digest,
             attn_family="gqa",
             num_attn_layers=n_attn,
             num_q_heads=int(tc["num_attention_heads"]),
@@ -186,6 +182,24 @@ class WorkloadEnvelope:
     avg_ctx_len: int = 32768
     turns: int = 2
     out_tokens_per_turn: int = 256
+
+    def __post_init__(self) -> None:
+        if any(
+            type(x) is not int or x <= 0
+            for x in (
+                self.tp_size,
+                self.concurrency,
+                self.avg_ctx_len,
+                self.turns,
+                self.out_tokens_per_turn,
+            )
+        ) or (
+            not math.isfinite(self.avail_kv_gib_per_rank)
+            or self.avail_kv_gib_per_rank <= 0
+        ):
+            raise ValueError(
+                "State tuning needs positive TP, memory and workload dimensions"
+            )
 
 
 @dataclass(frozen=True)
@@ -224,15 +238,21 @@ def _bench_mx_mla(group_size: int) -> Callable[[int, int, ModelSignature, int], 
         kv[:, 256:].view(torch.int16).fill_(0x3C00)
         q = torch.randn((B, H, 512), dtype=torch.bfloat16, device=dev)
         idx = torch.full((B, topk), -1, dtype=torch.int32, device=dev)
-        idx[:, :valid] = torch.randint(0, num_slots, (B, valid), dtype=torch.int32, device=dev)
+        idx[:, :valid] = torch.randint(
+            0, num_slots, (B, valid), dtype=torch.int32, device=dev
+        )
         out = torch.empty((B, H, 512), dtype=torch.bfloat16, device=dev)
         for _ in range(5):
-            mx_mla_int4_sparse_decode(q, kv, idx, 512**-0.5, out=out, group_size=group_size)
+            mx_mla_int4_sparse_decode(
+                q, kv, idx, 512**-0.5, out=out, group_size=group_size
+            )
         torch.cuda.synchronize()
         s, e = torch.cuda.Event(True), torch.cuda.Event(True)
         s.record()
         for _ in range(25):
-            mx_mla_int4_sparse_decode(q, kv, idx, 512**-0.5, out=out, group_size=group_size)
+            mx_mla_int4_sparse_decode(
+                q, kv, idx, 512**-0.5, out=out, group_size=group_size
+            )
         e.record()
         torch.cuda.synchronize()
         return s.elapsed_time(e) * 1000.0 / 25
@@ -240,7 +260,9 @@ def _bench_mx_mla(group_size: int) -> Callable[[int, int, ModelSignature, int], 
     return _run
 
 
-def _bench_mx_gqa_k8v4(use_shield: bool) -> Callable[[int, int, ModelSignature, int], float]:
+def _bench_mx_gqa_k8v4(
+    use_shield: bool,
+) -> Callable[[int, int, ModelSignature, int], float]:
     def _run(B: int, L: int, sig: ModelSignature, tp: int) -> float:
         import torch
 
@@ -255,23 +277,35 @@ def _bench_mx_gqa_k8v4(use_shield: bool) -> Callable[[int, int, ModelSignature, 
         H_kv = max(1, sig.num_kv_heads // tp)
         D = sig.head_dim
         bs = 16
-        blks_per_req = max(1, L // bs)
+        blks_per_req = max(1, (L + bs - 1) // bs)
         num_blks = B * blks_per_req
         sb = mx_gqa_k8v4_slot_bytes(D)
-        kv = torch.randint(0, 127, (num_blks, bs, H_kv, sb), dtype=torch.uint8, device=dev)
+        kv = torch.randint(
+            0, 127, (num_blks, bs, H_kv, sb), dtype=torch.uint8, device=dev
+        )
         kv[..., D + D // 2 :].view(torch.int16).fill_(0x3C00)
         q = torch.randn((B, H_q, D), dtype=torch.bfloat16, device=dev)
         bt = torch.arange(num_blks, dtype=torch.int32, device=dev).view(B, blks_per_req)
         sl = torch.full((B,), L, dtype=torch.int32, device=dev)
         out = torch.empty_like(q)
         ns = choose_gqa_num_splits(B, H_q, H_kv, D)
-        po = torch.empty((B, H_q, ns, D), dtype=torch.float32, device=dev) if ns > 1 else None
-        plse = torch.empty((B, H_q, ns), dtype=torch.float32, device=dev) if ns > 1 else None
+        po = (
+            torch.empty((B, H_q, ns, D), dtype=torch.float32, device=dev)
+            if ns > 1
+            else None
+        )
+        plse = (
+            torch.empty((B, H_q, ns), dtype=torch.float32, device=dev)
+            if ns > 1
+            else None
+        )
         blk_map = vs_pool = None
-        if use_shield and blks_per_req >= 4:
+        if use_shield:
             blk_map = torch.full((num_blks,), -1, dtype=torch.int32, device=dev)
             n_sh = min(20, blks_per_req)
-            vs_pool = torch.randn((B * n_sh, bs, H_kv, D), dtype=torch.bfloat16, device=dev)
+            vs_pool = torch.randn(
+                (B * n_sh, bs, H_kv, D), dtype=torch.bfloat16, device=dev
+            )
             cur = 0
             for b in range(B):
                 chosen = list(range(min(4, blks_per_req)))
@@ -282,18 +316,34 @@ def _bench_mx_gqa_k8v4(use_shield: bool) -> Callable[[int, int, ModelSignature, 
                     cur += 1
         for _ in range(5):
             mx_gqa_k8v4_paged_decode(
-                q, kv, bt, sl, D**-0.5, out=out,
-                blk_to_vshield=blk_map, vshield_pool=vs_pool,
-                num_splits=ns, partial_o=po, partial_lse=plse,
+                q,
+                kv,
+                bt,
+                sl,
+                D**-0.5,
+                out=out,
+                blk_to_vshield=blk_map,
+                vshield_pool=vs_pool,
+                num_splits=ns,
+                partial_o=po,
+                partial_lse=plse,
             )
         torch.cuda.synchronize()
         s, e = torch.cuda.Event(True), torch.cuda.Event(True)
         s.record()
         for _ in range(25):
             mx_gqa_k8v4_paged_decode(
-                q, kv, bt, sl, D**-0.5, out=out,
-                blk_to_vshield=blk_map, vshield_pool=vs_pool,
-                num_splits=ns, partial_o=po, partial_lse=plse,
+                q,
+                kv,
+                bt,
+                sl,
+                D**-0.5,
+                out=out,
+                blk_to_vshield=blk_map,
+                vshield_pool=vs_pool,
+                num_splits=ns,
+                partial_o=po,
+                partial_lse=plse,
             )
         e.record()
         torch.cuda.synchronize()
@@ -306,9 +356,12 @@ STATE_PLUGIN_REGISTRY: tuple[StateFormatPlugin, ...] = (
     StateFormatPlugin(
         name="MLA-656B-INT8",
         attn_families=("mla", "sparse_mla"),
-        supported_arches=("xcore1000", "any"),
+        supported_arches=("xcore1000",),
         bytes_per_head_tok_fn=lambda s: 656,
-        env_flags={"KERNVANE_SAGE21_INT8_KV_656": "1", "KERNVANE_SAGE21_MX_MLA_INT4": "0"},
+        env_flags={
+            "KERNVANE_SAGE21_INT8_KV_656": "1",
+            "KERNVANE_SAGE21_MX_MLA_INT4": "0",
+        },
         cli_flags=("--kv-cache-dtype", "fp8_ds_mla"),
         default_l1_cos=0.9999,
         requires_block_size=256,
@@ -320,7 +373,10 @@ STATE_PLUGIN_REGISTRY: tuple[StateFormatPlugin, ...] = (
         attn_families=("mla", "sparse_mla"),
         supported_arches=("xcore1000",),
         bytes_per_head_tok_fn=lambda s: 320,
-        env_flags={"KERNVANE_SAGE21_INT8_KV_656": "1", "KERNVANE_SAGE21_MX_MLA_INT4": "320"},
+        env_flags={
+            "KERNVANE_SAGE21_INT8_KV_656": "1",
+            "KERNVANE_SAGE21_MX_MLA_INT4": "320",
+        },
         cli_flags=("--kv-cache-dtype", "fp8_ds_mla"),
         default_l1_cos=0.9968,
         requires_block_size=256,
@@ -331,7 +387,10 @@ STATE_PLUGIN_REGISTRY: tuple[StateFormatPlugin, ...] = (
         attn_families=("mla", "sparse_mla"),
         supported_arches=("xcore1000",),
         bytes_per_head_tok_fn=lambda s: 288,
-        env_flags={"KERNVANE_SAGE21_INT8_KV_656": "1", "KERNVANE_SAGE21_MX_MLA_INT4": "1"},
+        env_flags={
+            "KERNVANE_SAGE21_INT8_KV_656": "1",
+            "KERNVANE_SAGE21_MX_MLA_INT4": "1",
+        },
         cli_flags=("--kv-cache-dtype", "fp8_ds_mla"),
         default_l1_cos=0.9940,
         requires_block_size=256,
@@ -424,6 +483,35 @@ def solve_hybrid_alignment(
     return best
 
 
+def policy_key(
+    sig: ModelSignature, hw: HardwareCaps, workload: WorkloadEnvelope, tier: str
+) -> str:
+    payload = [
+        STATE_POLICY_SCHEMA_VERSION,
+        asdict(sig),
+        asdict(hw),
+        asdict(workload),
+        tier,
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
+def _validated_scores(
+    values: dict[str, float], *, latency: bool = False
+) -> dict[str, float]:
+    if not isinstance(values, dict) or any(
+        not isinstance(k, str)
+        or type(v) not in (int, float)
+        or not math.isfinite(v)
+        or (v <= 0 if latency else not -1 <= v <= 1)
+        for k, v in values.items()
+    ):
+        raise ValueError("Invalid state calibration data")
+    return dict(values)
+
+
 def recommend_state_config(
     sig: ModelSignature,
     hw: HardwareCaps,
@@ -432,6 +520,7 @@ def recommend_state_config(
     quality_tier: str = "lossless",
     run_l2_bench: bool = False,
     l1_overrides: dict[str, float] | None = None,
+    l2_overrides: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Run L1 gate + L2 tactic lookup/bench + L3 memory-wall solver."""
     if quality_tier not in QUALITY_TIER_MIN_COS:
@@ -440,27 +529,45 @@ def recommend_state_config(
             f"choose from {tuple(QUALITY_TIER_MIN_COS)}"
         )
     min_cos = QUALITY_TIER_MIN_COS[quality_tier]
-    l1_scores = l1_overrides or {}
+    l1_scores = _validated_scores({} if l1_overrides is None else l1_overrides)
+    timings = _validated_scores(
+        {} if l2_overrides is None else l2_overrides, latency=True
+    )
+    if (
+        sig.num_attn_layers <= 0
+        or sig.num_q_heads <= 0
+        or sig.num_kv_heads <= 0
+        or sig.head_dim <= 0
+    ):
+        raise ValueError("Invalid attention geometry")
+    if run_l2_bench and hw.arch != "xcore1000":
+        raise ValueError("Native L2 benchmarks require a supported MetaX device")
 
     ranked: list[dict[str, Any]] = []
     for plugin in STATE_PLUGIN_REGISTRY:
         if sig.attn_family not in plugin.attn_families:
             continue
-        if hw.arch not in plugin.supported_arches and "any" not in plugin.supported_arches:
+        if (
+            hw.arch not in plugin.supported_arches
+            and "any" not in plugin.supported_arches
+        ):
             continue
-        if plugin.supported_head_dims and sig.head_dim not in plugin.supported_head_dims:
+        if (
+            plugin.supported_head_dims
+            and sig.head_dim not in plugin.supported_head_dims
+        ):
             continue
-        if sig.has_rope_in_kv and "mla" in sig.attn_family and plugin.name.startswith("MX-MLA"):
-            # MX-MLA-288/320 is specialized for NoPE-only MLA (qk_rope_head_dim == 0)
+        if "mla" in sig.attn_family and (
+            sig.kv_lora_rank != 512
+            or (
+                plugin.name.startswith("MX-MLA")
+                and (sig.has_rope_in_kv or not sig.has_indexer)
+            )
+        ):
             continue
-
-        cos = l1_scores.get(plugin.name, plugin.default_l1_cos)
-        if cos < min_cos:
-            ranked.append({
-                "plugin": plugin.name,
-                "status": f"REJECTED_L1(cos={cos:.4f}<{min_cos:.4f})",
-                "est_wall_s": float("inf"),
-            })
+        if sig.num_q_heads % workload.tp_size or (
+            sig.num_kv_heads % workload.tp_size and workload.tp_size % sig.num_kv_heads
+        ):
             continue
 
         h_kv_rank = (
@@ -479,6 +586,36 @@ def recommend_state_config(
         else:
             lin_candidates = ("float16", "float32")
         for lin_dt in lin_candidates:
+            # Never transfer KV-only accuracy to a different recurrent state.
+            key = plugin.name if lin_dt == "none" else f"{plugin.name}:{lin_dt}"
+            baseline = plugin.name == "GQA-BF16" and lin_dt in ("none", "float32")
+            if baseline:
+                cos, source = 1.0, "reference"
+            elif key in l1_scores:
+                cos, source = l1_scores[key], "calibration"
+            elif quality_tier == "max-cap":
+                cos, source = plugin.default_l1_cos, "prior"
+            else:
+                ranked.append(
+                    {
+                        "plugin": plugin.name,
+                        "linear_state_dtype": lin_dt,
+                        "status": "NEEDS_CALIBRATION",
+                        "calibration_key": key,
+                    }
+                )
+                continue
+            if cos < min_cos:
+                ranked.append(
+                    {
+                        "plugin": plugin.name,
+                        "linear_state_dtype": lin_dt,
+                        "status": "REJECTED_L1",
+                        "l1_cos": cos,
+                        "l1_source": source,
+                    }
+                )
+                continue
             align = solve_hybrid_alignment(
                 sig,
                 bpt_layer,
@@ -490,15 +627,29 @@ def recommend_state_config(
             )
 
             # L2 decode step latency
-            if run_l2_bench and plugin.bench_us_fn is not None:
-                step_us = plugin.bench_us_fn(
+            if not align["max_kv_tokens"]:
+                ranked.append(
+                    {"plugin": plugin.name, "status": "INSUFFICIENT_CAPACITY"}
+                )
+                continue
+            if (
+                run_l2_bench
+                and plugin.bench_us_fn is not None
+                and plugin.name not in timings
+            ):
+                timings[plugin.name] = plugin.bench_us_fn(
                     min(workload.concurrency, 16),
                     min(workload.avg_ctx_len, 16384),
                     sig,
                     workload.tp_size,
                 )
+                _validated_scores(timings, latency=True)
+            if plugin.name in timings and plugin.bench_us_fn is not None:
+                step_us = timings[plugin.name]
             else:
-                eff_l = min(workload.avg_ctx_len, sig.index_topk or workload.avg_ctx_len)
+                eff_l = min(
+                    workload.avg_ctx_len, sig.index_topk or workload.avg_ctx_len
+                )
                 read_bytes = workload.concurrency * eff_l * bpt_layer
                 step_us = max(
                     plugin.analytical_floor_us,
@@ -518,7 +669,9 @@ def recommend_state_config(
                 else 6800.0 * workload.tp_size
             )
             t1_pref = active_kv / prefill_tps
-            t2_pref = (active_kv * (1.0 - pfx_hit) + workload.concurrency * 200) / prefill_tps
+            t2_pref = (
+                active_kv * (1.0 - pfx_hit) + workload.concurrency * 200
+            ) / prefill_tps
             decode_step_ms = (sig.num_attn_layers * step_us / 1000.0) + (
                 20.0 if "mla" in sig.attn_family else 14.0
             )
@@ -530,29 +683,41 @@ def recommend_state_config(
             cli = list(plugin.cli_flags)
             if align["block_size"] and "--block-size" not in cli:
                 cli.extend(["--block-size", str(align["block_size"])])
-            if lin_dt in ("float16", "bfloat16"):
+            if lin_dt in ("float16", "bfloat16", "float32"):
                 cli.extend(["--mamba-ssm-cache-dtype", lin_dt])
 
-            ranked.append({
-                "plugin": plugin.name,
-                "linear_state_dtype": lin_dt,
-                "status": "PASS",
-                "l1_cos": cos,
-                "block_size": align["block_size"],
-                "mamba_pad_pct": align["mamba_pad_pct"],
-                "max_kv_tokens": align["max_kv_tokens"],
-                "pfx_hit_est": round(pfx_hit * 100, 1),
-                "attn_us_per_layer": round(step_us, 1),
-                "est_wall_s": round(est_wall, 2),
-                "env_flags": dict(plugin.env_flags),
-                "cli_flags": cli,
-            })
+            ranked.append(
+                {
+                    "plugin": plugin.name,
+                    "linear_state_dtype": lin_dt,
+                    "status": "PASS",
+                    "l1_cos": cos,
+                    "l1_source": source,
+                    "l2_source": "microbenchmark"
+                    if plugin.name in timings and plugin.bench_us_fn is not None
+                    else "estimate",
+                    "l3_source": "estimate",
+                    "block_size": align["block_size"],
+                    "mamba_pad_pct": align["mamba_pad_pct"],
+                    "max_kv_tokens": align["max_kv_tokens"],
+                    "pfx_hit_est": round(pfx_hit * 100, 1),
+                    "attn_us_per_layer": round(step_us, 1),
+                    "est_wall_s": round(est_wall, 2),
+                    "env_flags": dict(plugin.env_flags),
+                    "cli_flags": cli,
+                }
+            )
 
-    ranked.sort(key=lambda r: (r["est_wall_s"], -r.get("max_kv_tokens", 0)))
+    ranked.sort(
+        key=lambda r: (r.get("est_wall_s", math.inf), -r.get("max_kv_tokens", 0))
+    )
     best = next((r for r in ranked if r["status"] == "PASS"), None)
     return {
         "schema_version": STATE_POLICY_SCHEMA_VERSION,
         "arch": hw.arch,
+        "policy_key": policy_key(sig, hw, workload, quality_tier),
+        "l1_scores": l1_scores,
+        "l2_us": timings,
         "quality_tier": quality_tier,
         "model": asdict(sig),
         "workload": asdict(workload),
@@ -561,16 +726,53 @@ def recommend_state_config(
     }
 
 
-def default_state_policy_path(arch: str, model_name: str) -> Path:
-    safe_arch = arch.strip().lower() or "unknown"
+def default_state_policy_path(arch: str, model_name: str, key: str) -> Path:
+    safe_arch = "".join(c for c in arch if c.isalnum()) or "unknown"
     safe_model = "".join(c if c.isalnum() or c in "-_." else "_" for c in model_name)
-    return cache_dir() / f"state_policy_{safe_arch}_{safe_model}.json"
+    if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+        raise ValueError("Invalid policy key")
+    return cache_dir() / f"state_policy_{safe_arch}_{safe_model[:48]}_{key}.json"
+
+
+def load_or_recommend(
+    sig: ModelSignature, hw: HardwareCaps, workload: WorkloadEnvelope, tier: str
+) -> dict[str, Any]:
+    """Reuse only matching observations. Rebuild all launch flags from the registry."""
+    key = policy_key(sig, hw, workload, tier)
+    path = default_state_policy_path(hw.arch, sig.model_name, key)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            isinstance(data, dict)
+            and data.get("schema_version") == STATE_POLICY_SCHEMA_VERSION
+            and data.get("policy_key") == key
+            and data.get("quality_tier") == tier
+            and data.get("model") == asdict(sig)
+            and data.get("arch") == hw.arch
+            and data.get("workload") == asdict(workload)
+        ):
+            return recommend_state_config(
+                sig,
+                hw,
+                workload,
+                quality_tier=tier,
+                l1_overrides=_validated_scores(data.get("l1_scores", {})),
+                l2_overrides=_validated_scores(data.get("l2_us", {}), latency=True),
+            )
+    except (OSError, ValueError, OverflowError):
+        pass
+    return recommend_state_config(sig, hw, workload, quality_tier=tier)
 
 
 def save_state_policy(report: dict[str, Any], output: Path | None = None) -> Path:
     dest = output or default_state_policy_path(
-        report["arch"], report["model"]["model_name"]
+        report["arch"], report["model"]["model_name"], report["policy_key"]
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(
+        "w", dir=dest.parent, delete=False, encoding="utf-8"
+    ) as tmp:
+        tmp.write(payload)
+    Path(tmp.name).replace(dest)
     return dest

@@ -180,7 +180,7 @@ def test_cli_dry_run_agent_and_mooncake():
 
 
 def test_cli_dry_run_kv_policy_gqa_and_hybrid_models(tmp_path: Path):
-    # Standard GQA model (Qwen3-8B style) -> lossless picks MX-GQA-K8V4-SHIELD
+    # Standard GQA model (Qwen3-8B style) -> no measured scores: preserve reference precision
     gqa_dir = tmp_path / "qwen3_gqa"
     gqa_dir.mkdir()
     (gqa_dir / "config.json").write_text(
@@ -213,11 +213,11 @@ def test_cli_dry_run_kv_policy_gqa_and_hybrid_models(tmp_path: Path):
         check=True,
     )
     payload_gqa = json.loads(proc_gqa.stdout)
-    assert payload_gqa["kv_policy"]["plugin"] == "MX-GQA-K8V4-SHIELD"
-    assert payload_gqa["env_overrides"]["KERNVANE_MX_GQA_K8V4"] == "1"
-    assert payload_gqa["env_overrides"]["KERNVANE_MX_GQA_SHIELD"] == "1"
+    assert payload_gqa["kv_policy"]["plugin"] == "GQA-BF16"
+    assert payload_gqa["env_overrides"]["KERNVANE_MX_GQA_K8V4"] == "0"
+    assert payload_gqa["env_overrides"]["KERNVANE_MX_GQA_SHIELD"] == "0"
 
-    # Hybrid GQA + GDN model (D=256) -> lossless picks K8V4-SHIELD + FP16 SSM cache
+    # Hybrid GQA + GDN model (D=256) -> unverified linear-state reduction is disabled
     hyb_dir = tmp_path / "qwen38_hybrid"
     hyb_dir.mkdir()
     (hyb_dir / "config.json").write_text(
@@ -257,13 +257,13 @@ def test_cli_dry_run_kv_policy_gqa_and_hybrid_models(tmp_path: Path):
         check=True,
     )
     payload_hyb = json.loads(proc_hyb.stdout)
-    assert payload_hyb["kv_policy"]["plugin"] == "MX-GQA-K8V4-SHIELD"
-    assert payload_hyb["kv_policy"]["linear_state_dtype"] == "float16"
+    assert payload_hyb["kv_policy"]["plugin"] == "GQA-BF16"
+    assert payload_hyb["kv_policy"]["linear_state_dtype"] == "float32"
     assert "--mamba-ssm-cache-dtype" in payload_hyb["vllm_cmd"]
-    assert payload_hyb["kv_policy"]["mamba_pad_pct"] <= 5.0
+    assert payload_hyb["kv_policy"]["l1_source"] == "reference"
 
 
-def test_kv_policy_respects_user_env_and_flag_overrides(tmp_path: Path):
+def test_kv_policy_respects_user_env_and_flag_overrides(tmp_path: Path, monkeypatch):
     kv = _load_kernvane_tool()
     gqa_dir = tmp_path / "qwen3_gqa"
     gqa_dir.mkdir()
@@ -279,6 +279,23 @@ def test_kv_policy_respects_user_env_and_flag_overrides(tmp_path: Path):
         ),
         encoding="utf-8",
     )
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    st = kv._import_state_tuner()
+    hw = st.HardwareCaps("xcore1000", 64, 104, 64.0, 1500.0, ("int8", "bf16", "fp16"))
+    monkeypatch.setattr(st.HardwareCaps, "detect", lambda: hw)
+    st.save_state_policy(
+        st.recommend_state_config(
+            st.ModelSignature.from_model_dir(gqa_dir),
+            hw,
+            st.WorkloadEnvelope(),
+            l1_overrides={"MX-GQA-K8V4-SHIELD": 0.998},
+        )
+    )
+    fresh = kv.apply_kv_policy("auto", str(gqa_dir), [], {}, {})[3]
+    assert fresh["plugin"] == "MX-GQA-K8V4-SHIELD"
+    changed = kv.apply_kv_policy("auto", str(gqa_dir), ["-tp", "4"], {}, {})[3]
+    assert changed["plugin"] == "GQA-BF16"
+    assert changed["max_kv_tokens"] != fresh["max_kv_tokens"]
     flags, env, added, summary = kv.apply_kv_policy(
         "lossless",
         str(gqa_dir),
@@ -288,9 +305,13 @@ def test_kv_policy_respects_user_env_and_flag_overrides(tmp_path: Path):
         user_extra=["--block-size", "64"],
         user_env={"KERNVANE_MX_GQA_SHIELD": "0"},
     )
-    assert summary is not None and summary["plugin"] == "MX-GQA-K8V4-SHIELD"
+    assert summary is not None and summary["plugin"] is None
+    assert summary["status"] == "OVERRIDDEN"
+    assert summary["proposed_plugin"] == "MX-GQA-K8V4-SHIELD"
+    assert summary["block_size"] == "64"
+    assert "max_kv_tokens" not in summary
     assert env["KERNVANE_MX_GQA_SHIELD"] == "0"
-    assert env["KERNVANE_MX_GQA_K8V4"] == "1"
-    assert added == {"KERNVANE_MX_GQA_K8V4": "1"}
+    assert "KERNVANE_MX_GQA_K8V4" not in env
+    assert added == {}
     assert kv._get_cli_flag_value(flags, "--block-size") == "64"
     assert flags.count("--block-size") == 1
