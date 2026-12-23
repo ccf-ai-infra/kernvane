@@ -15,6 +15,8 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 
+from vllm_metax import envs as metax_envs
+
 
 @triton.jit
 def _e4m3_to_fp16_scaled256_i32(bits):
@@ -49,26 +51,6 @@ def _assert_q_k_dtypes(q: torch.Tensor, k_cache: torch.Tensor) -> None:
         assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
 
 
-_QSA_IDX_COALESCED_CACHED = (
-    os.environ.get("VLLM_METAX_QSA_INDEXER_COALESCED", "1") != "0"
-)
-_QSA_INDEX_SHARE_CACHED = os.environ.get("VLLM_METAX_QSA_INDEX_SHARE", "0") != "0"
-_QSA_HIST_TOPK_CACHED = os.environ.get("VLLM_METAX_QSA_HIST_TOPK", "1") != "0"
-_QSA_IDX_FAST_PAGE_CACHED = (
-    os.environ.get("VLLM_METAX_QSA_INDEXER_FAST_PAGE", "1") != "0"
-)
-_QSA_IDX_DECODE_C550_CACHED = (
-    os.environ.get("VLLM_METAX_QSA_INDEXER_DECODE_C550", "1") != "0"
-)
-_QSA_TRITON_TOPK_CACHED = os.environ.get("VLLM_METAX_QSA_TRITON_TOPK", "1") != "0"
-_QSA_SKIP_LE_TOPK_CACHED = os.environ.get("VLLM_METAX_QSA_SKIP_LE_TOPK", "1") != "0"
-_QSA_DECODE_CLAMP_CACHED = os.environ.get("VLLM_METAX_QSA_DECODE_CLAMP", "1") != "0"
-_QSA_SCORE_EARLY_EXIT_CACHED = (
-    os.environ.get("VLLM_METAX_QSA_SCORE_EARLY_EXIT", "1") != "0"
-)
-_QSA_TOPK_TILE_MAX_PRUNE_CACHED = (
-    os.environ.get("VLLM_METAX_QSA_TOPK_TILE_MAX_PRUNE", "1") != "0"
-)
 _QSA_IDX_GLUE_C550_RESOLVED = False
 _QSA_FILL_DENSE_C550_FN = None
 _QSA_EXPAND_INDICES_C550_FN = None
@@ -82,7 +64,7 @@ def _get_qsa_idx_glue_c550_fns():
     if not _QSA_IDX_GLUE_C550_RESOLVED:
         _QSA_FILL_DENSE_C550_FN = None
         _QSA_EXPAND_INDICES_C550_FN = None
-        if os.environ.get("VLLM_METAX_QSA_EXPAND_STG128", "1") != "0":
+        if os.environ.get("KERNVANE_C550_QSA_EXPAND_STG128", "1") != "0":
             try:
                 from vllm_metax.ops.c550_qwen4_ops import get_qsa_prefill_c550_ops
 
@@ -98,18 +80,18 @@ def _get_qsa_idx_glue_c550_fns():
 
 
 def use_coalesced_qsa_indexer_prefill() -> bool:
-    """Use Stage 0 coalesced-write QSA indexer prefill kernel on MetaX C500."""
-    return _QSA_IDX_COALESCED_CACHED
+    """Use Stage 0 coalesced-write QSA indexer prefill kernel on MetaX devices."""
+    return metax_envs.VLLM_METAX_QSA_INDEXER_COALESCED
 
 
 def use_qsa_index_share() -> bool:
-    """Use Patch 2A Anchor-Shared Decode Indexer on MetaX C500."""
-    return _QSA_INDEX_SHARE_CACHED
+    """Opt-in Anchor-Shared Decode Indexer (defaults to False for exact per-row)."""
+    return metax_envs.VLLM_METAX_QSA_INDEX_SHARE
 
 
 def use_qsa_hist_topk() -> bool:
-    """Use Phase A Wave64-safe 2-Pass Histogram TopK on MetaX C550/C500."""
-    return _QSA_HIST_TOPK_CACHED
+    """Use Wave64-safe 2-Pass Histogram TopK on MetaX devices."""
+    return metax_envs.VLLM_METAX_QSA_HIST_TOPK
 
 
 _HIST_TOPK_EQ_CAP = 2048
@@ -1786,7 +1768,9 @@ def warmup_qsa_mqa_paged_decode(
             shape=(num_rows, columns),
         )
         tiles_per_program = _decode_tiles_per_program(num_requests, columns)
-        fast_page_lookup = block_n <= page_size and _QSA_IDX_FAST_PAGE_CACHED
+        fast_page_lookup = (
+            block_n <= page_size and metax_envs.VLLM_METAX_QSA_INDEXER_FAST_PAGE
+        )
         _qsa_mqa_paged_uniform_kernel.warmup(
             q_ptr,
             k_cache_ptr,
@@ -1831,7 +1815,9 @@ def warmup_qsa_mqa_paged_decode(
         except ImportError:
             pass
     if k_cache.dtype != torch.float8_e4m3fn and use_qsa_index_share():
-        fast_page_lookup = block_n <= page_size and _QSA_IDX_FAST_PAGE_CACHED
+        fast_page_lookup = (
+            block_n <= page_size and metax_envs.VLLM_METAX_QSA_INDEXER_FAST_PAGE
+        )
         tpp_pairs = (
             ((1, 4), (min(2, max_num_reqs), 8))
             if (is_fp8_uint8 and block_n == _DECODE_FP8_BLOCK_N)
@@ -1840,7 +1826,7 @@ def warmup_qsa_mqa_paged_decode(
         for nr, tpp in tpp_pairs:
             q_ptr = TritonWarmupTensor(q_dtype, shape=(nr, num_heads, head_dim))
             logits_ptr = TritonWarmupTensor(torch.float32, shape=(nr, columns))
-            if _QSA_IDX_DECODE_C550_CACHED:
+            if os.environ.get("VLLM_METAX_QSA_INDEXER_DECODE_C550", "1") != "0":
                 from vllm_metax.ops.c550_qwen4_ops import get_qsa_decode_mma_c550_ops
 
                 get_qsa_decode_mma_c550_ops()
@@ -1980,7 +1966,7 @@ def _prefill_logits(
         split_fast = (
             (not write_tmax)
             and first_invalid_col is not None
-            and os.environ.get("VLLM_METAX_QSA_INDEXER_SPLIT_FAST", "1") != "0"
+            and os.environ.get("KERNVANE_C550_QSA_INDEXER_SPLIT_FAST", "1") != "0"
         )
         fi_tensor = (
             first_invalid_col if first_invalid_col is not None else query_start_loc
@@ -2046,7 +2032,7 @@ def _prefill_logits(
         token_to_req = torch.bucketize(rows, relative_starts[1:], right=True)
         block_n = 32
         block_d = triton.next_power_of_2(q.shape[-1])
-        early_exit = _QSA_SCORE_EARLY_EXIT_CACHED
+        early_exit = metax_envs.VLLM_METAX_QSA_SCORE_EARLY_EXIT
         _qsa_index_score_kernel[(num_queries, triton.cdiv(logits_width, block_n))](
             q[query_offset : query_offset + num_queries],
             k_cache,
@@ -2082,7 +2068,9 @@ def _prefill_logits(
     BLOCK_N = int(os.environ.get("VLLM_METAX_QSA_INDEXER_BLOCK_N", default_bn))
     default_kt = "32" if BLOCK_N == 64 else "16"
     K_TILES = int(os.environ.get("VLLM_METAX_QSA_INDEXER_K_TILES", default_kt))
-    fast_page_lookup = BLOCK_N <= page_size and _QSA_IDX_FAST_PAGE_CACHED
+    fast_page_lookup = (
+        BLOCK_N <= page_size and metax_envs.VLLM_METAX_QSA_INDEXER_FAST_PAGE
+    )
     effective_max_q = (
         num_queries if max_query_len <= 0 else min(num_queries, max_query_len)
     )
@@ -2245,12 +2233,12 @@ def _topk(
     if rows == 0 or width == 0:
         return
     selected = min(width, columns)
-    if _QSA_TRITON_TOPK_CACHED:
+    if metax_envs.VLLM_METAX_QSA_TRITON_TOPK:
         width_p2 = triton.next_power_of_2(width)
         if use_qsa_hist_topk():
             num_splits = _select_hist_topk_splits(rows, columns)
             if (
-                os.environ.get("VLLM_METAX_QSA_MMA_RADIX_FUSED", "1") != "0"
+                os.environ.get("KERNVANE_C550_QSA_MMA_RADIX_FUSED", "1") != "0"
                 and logits.is_cuda
                 and logits.dtype == torch.float32
                 and visible_blocks.dtype == torch.int32
@@ -2493,7 +2481,7 @@ def qsa_select_paged_decode(
 
     """
     if (
-        os.environ.get("VLLM_METAX_QSA_INDEXER_FALLBACK", "0") == "1"
+        os.environ.get("KERNVANE_C550_QSA_INDEXER_FALLBACK", "0") == "1"
         and k_cache.dtype != torch.uint8
     ):
         from .qsa_indexer_fallback import (
@@ -2535,7 +2523,7 @@ def qsa_select_paged_decode(
     if (
         max_seq_len is not None
         and max_seq_len > 0
-        and _QSA_DECODE_CLAMP_CACHED
+        and metax_envs.VLLM_METAX_QSA_DECODE_CLAMP
         and not torch.cuda.is_current_stream_capturing()
     ):
         clamped_columns = round_up(triton.cdiv(max_seq_len, compress_ratio), 64)
@@ -2543,8 +2531,12 @@ def qsa_select_paged_decode(
     else:
         columns = full_columns
 
-    use_triton_topk = _QSA_TRITON_TOPK_CACHED
-    skip_le_topk = block_topk if (use_triton_topk and _QSA_SKIP_LE_TOPK_CACHED) else 0
+    use_triton_topk = metax_envs.VLLM_METAX_QSA_TRITON_TOPK
+    skip_le_topk = (
+        block_topk
+        if (use_triton_topk and metax_envs.VLLM_METAX_QSA_SKIP_LE_TOPK)
+        else 0
+    )
 
     if (
         skip_le_topk > 0
@@ -2602,7 +2594,7 @@ def qsa_select_paged_decode(
         and block_indices.dtype == torch.int32
         and block_indices.stride(1) == 1
         and not torch.compiler.is_compiling()
-        and _QSA_IDX_DECODE_C550_CACHED
+        and os.environ.get("VLLM_METAX_QSA_INDEXER_DECODE_C550", "1") != "0"
     ):
         from vllm_metax.ops.c550_qwen4_ops import get_qsa_decode_mma_c550_ops
 
@@ -2673,7 +2665,9 @@ def qsa_select_paged_decode(
     else:
         tiles_per_program = _decode_tiles_per_program(num_requests, columns)
 
-    fast_page_lookup = block_n <= page_size and _QSA_IDX_FAST_PAGE_CACHED
+    fast_page_lookup = (
+        block_n <= page_size and metax_envs.VLLM_METAX_QSA_INDEXER_FAST_PAGE
+    )
     grid = (
         num_requests,
         triton.cdiv(columns, block_n * tiles_per_program),
@@ -2779,10 +2773,10 @@ def qsa_select_paged_prefill(
     # compress_ratio=4 block share identical visible_blocks (zero causal leakage).
     # Scoring 1 anchor per 4-token block cuts 128K-512K prefill indexer cost by ~4x!
     _pf_share_min_ctx = int(
-        os.environ.get("VLLM_METAX_QSA_PREFILL_BLOCK_SHARE_MIN_CTX", "32768")
+        os.environ.get("KERNVANE_C550_QSA_PREFILL_BLOCK_SHARE_MIN_CTX", "32768")
     )
     if (
-        os.environ.get("VLLM_METAX_QSA_PREFILL_BLOCK_SHARE", "0") != "0"
+        metax_envs.VLLM_METAX_QSA_PREFILL_BLOCK_SHARE
         and compress_ratio == 4
         and max_seq_len > _pf_share_min_ctx
         and rows >= 256
@@ -2851,8 +2845,12 @@ def qsa_select_paged_prefill(
             block_indices.copy_(anchor_out.index_select(0, row_to_anchor))
             return
 
-    use_triton_topk = _QSA_TRITON_TOPK_CACHED
-    skip_le_topk = block_topk if (use_triton_topk and _QSA_SKIP_LE_TOPK_CACHED) else 0
+    use_triton_topk = metax_envs.VLLM_METAX_QSA_TRITON_TOPK
+    skip_le_topk = (
+        block_topk
+        if (use_triton_topk and metax_envs.VLLM_METAX_QSA_SKIP_LE_TOPK)
+        else 0
+    )
     # Instant zero-scoring bypass when every request fits within token_topk (<= 2048)!
     if skip_le_topk > 0 and max_seq_len > 0 and max_seq_len <= token_topk:
         fill_c550_fn, _ = _get_qsa_idx_glue_c550_fns()
@@ -3141,7 +3139,7 @@ def qsa_select_paged_prefill(
         and use_qsa_hist_topk()
         and logits_width <= 131072
         and block_topk <= 512
-        and os.environ.get("VLLM_METAX_QSA_LDS_TOPK_EXACT", "1") != "0"
+        and os.environ.get("KERNVANE_C550_QSA_LDS_TOPK_EXACT", "1") != "0"
         and get_qsa_topk_large_c550_ops() is not None
     )
 
@@ -3174,7 +3172,7 @@ def qsa_select_paged_prefill(
         and use_qsa_hist_topk()
         and num_tmax_cols > block_topk * 2
         and num_tmax_cols <= 65535
-        and _QSA_TOPK_TILE_MAX_PRUNE_CACHED
+        and os.environ.get("VLLM_METAX_QSA_TOPK_TILE_MAX_PRUNE", "1") != "0"
     ):
         try:
             tile_max_workspace = q.new_empty(

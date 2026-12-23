@@ -216,7 +216,6 @@ def _chunk_fwd_kernel_o_direct(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
-_GDN_CHUNK_O_C550_ENABLED = os.environ.get("VLLM_METAX_GDN_CHUNK_O_C550", "1") != "0"
 _GDN_CHUNK_O_C550_RESOLVED = False
 _GDN_CHUNK_O_C550_FN = None
 
@@ -268,7 +267,7 @@ def chunk_fwd_o(
         o = torch.empty_like(v)
 
     if (
-        _GDN_CHUNK_O_C550_ENABLED
+        os.environ.get("VLLM_METAX_GDN_CHUNK_O_C550", "1") != "0"
         and K == 128
         and V == 128
         and BT == 64

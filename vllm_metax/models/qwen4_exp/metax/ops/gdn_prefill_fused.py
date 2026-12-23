@@ -17,6 +17,8 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
+from vllm_metax import envs as metax_envs
+
 _F2_PINNED_SLOTS = 8
 _F2_PINNED_RING: list[torch.Tensor | None] = [None] * _F2_PINNED_SLOTS
 _F2_PINNED_EVENTS: list[torch.cuda.Event | None] = [None] * _F2_PINNED_SLOTS
@@ -26,9 +28,6 @@ _F2_V2_RESOLVED = False
 _F2_V2_FN = None
 _F2_V3_FN = None
 _F2_V4_FN = None
-_F2_V3_ENABLED = os.environ.get("VLLM_METAX_GDN_F2_C550_V3", "1") != "0"
-_F2_V4_ENABLED = os.environ.get("VLLM_METAX_GDN_F2_C550_V4", "1") != "0"
-_F2_V3_FAST_RCP = os.environ.get("VLLM_METAX_GDN_F2_V3_FAST_RCP", "0") == "1"
 _F2_SCRATCH_MAX_L = 4096
 _F2_SCRATCH: dict[
     tuple[torch.dtype, torch.device],
@@ -129,7 +128,9 @@ def build_gdn_f2_plan(
     if total_toks < f2_min_len:
         return None
     if os.environ.get("VLLM_METAX_GDN_F2_C550_V2", "1") != "0":
-        block_m = 64 if (_F2_V4_ENABLED and total_toks >= 4096) else 16
+        block_m = (
+            64 if (metax_envs.VLLM_METAX_GDN_F2_C550_V4 and total_toks >= 4096) else 16
+        )
     elif total_toks >= 6144:
         block_m = 64
     elif total_toks >= 2048:
@@ -443,7 +444,7 @@ def fused_conv1d_post_conv_f2(
         ):
             hpc = 4 if L <= 1024 else 16
             if (
-                _F2_V4_ENABLED
+                metax_envs.VLLM_METAX_GDN_F2_C550_V4
                 and _F2_V4_FN is not None
                 and weight.is_contiguous()
                 and cs1 == 1
@@ -491,7 +492,7 @@ def fused_conv1d_post_conv_f2(
                 )
                 return q, k, v, g, beta
             if (
-                _F2_V3_ENABLED
+                metax_envs.VLLM_METAX_GDN_F2_C550_V3
                 and _F2_V3_FN is not None
                 and weight.is_contiguous()
                 and cs1 == 1
@@ -536,7 +537,7 @@ def fused_conv1d_post_conv_f2(
                     int(NULL_BLOCK_ID),
                     bool(apply_l2norm),
                     int(hpc),
-                    bool(_F2_V3_FAST_RCP),
+                    os.environ.get("KERNVANE_C550_GDN_F2_V3_FAST_RCP", "0") == "1",
                 )
                 return q, k, v, g, beta
             f2_v2_fn(

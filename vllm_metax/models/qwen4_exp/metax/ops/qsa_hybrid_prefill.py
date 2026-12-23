@@ -10,20 +10,13 @@ Supports exact NUM_SPLITS matching baseline _select_config (1, 2, 4) so every pr
 from __future__ import annotations
 
 import os
-
-_QSA_SPARSE_2ROW_ENABLED = os.environ.get("VLLM_METAX_QSA_SPARSE_2ROW_C550", "1") != "0"
-_QSA_SPARSE_HM_NVFP4_ENABLED = (
-    os.environ.get("VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550", "1") != "0"
-)
-_QSA_SPARSE_HM_NVFP4_MIN_KV = int(
-    os.environ.get("VLLM_METAX_QSA_SPARSE_HM_NVFP4_MIN_KV", "65536")
-)
-_QSA_DENSE_REV_ALL = os.environ.get("VLLM_METAX_QSA_DENSE_REV_ALL", "1") != "0"
 from typing import Any
 
 import numpy as np
 import torch
 from vllm.triton_utils import tl, triton
+
+from vllm_metax import envs as metax_envs
 
 _HYBRID_PINNED_SLOTS = 64
 _HYBRID_DQ_SCRATCH_MAX_KV = 8192
@@ -758,7 +751,7 @@ def _build_hybrid_plan(
     num_reqs = len(s_lens)
     if num_reqs == 0 or len(q_starts) < num_reqs + 1:
         return None
-    if q_starts[num_reqs] != num_tokens:
+    if int(q_starts[0]) != 0 or int(q_starts[num_reqs]) != num_tokens:
         return None
 
     first_pref_req = 0
@@ -787,8 +780,9 @@ def _build_hybrid_plan(
     cur_group: list[int] = []
     cur_group_kv = 0
     for r in range(first_pref_req, num_reqs):
+        q_len = int(q_starts[r + 1]) - int(q_starts[r])
         s_len = int(s_lens[r])
-        if s_len > single_max_kv:
+        if s_len <= 0 or s_len < q_len or s_len > single_max_kv:
             return None
         total_kv_all += s_len
         if cur_group and (cur_group_kv + s_len > group_max_kv):
@@ -894,24 +888,16 @@ def try_qsa_hybrid_nvfp4_prefill(
     )
     if block_n != 32:
         return False
+    if attn_metadata.block_table.shape[0] < plan["num_reqs"]:
+        return False
 
     # Decide per-group whether pure HM-NVFP4 (3.56x smaller HBM & VRAM, bd=0 vs FP16 2row) applies.
     hm_ext = None
-    hm_min_kv = int(
-        os.environ.get(
-            "VLLM_METAX_QSA_SPARSE_HM_NVFP4_MIN_KV", str(_QSA_SPARSE_HM_NVFP4_MIN_KV)
-        )
-    )
-    hm_runtime_en = (
-        os.environ.get(
-            "VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550",
-            "1" if _QSA_SPARSE_HM_NVFP4_ENABLED else "0",
-        )
-        != "0"
-    )
+    hm_min_kv = metax_envs.VLLM_METAX_QSA_SPARSE_HM_NVFP4_MIN_KV
+    hm_runtime_en = metax_envs.VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550
     if (
         hm_runtime_en
-        and _QSA_SPARSE_2ROW_ENABLED
+        and metax_envs.VLLM_METAX_QSA_SPARSE_2ROW_C550
         and num_splits == 1
         and k_cache.dim() == 4
         and k_cache.shape[2] == 2
@@ -946,7 +932,7 @@ def try_qsa_hybrid_nvfp4_prefill(
             hm_ext = _cand_ext
 
     hm_blk4_ok = (
-        os.environ.get("VLLM_METAX_QSA_SPARSE_HM_BLK4_C550", "1") != "0"
+        metax_envs.VLLM_METAX_QSA_SPARSE_HM_BLK4_C550
         and hm_ext is not None
         and selection_width <= 2080
         and hasattr(hm_ext, "qsa_repack_nvfp4_paged_to_hm_blk4")
@@ -1145,7 +1131,7 @@ def try_qsa_hybrid_nvfp4_prefill(
         and token_to_req.dtype == torch.int32
         and token_to_req.is_contiguous()
     )
-    dense_rev_all = _QSA_DENSE_REV_ALL
+    dense_rev_all = os.environ.get("VLLM_METAX_QSA_DENSE_REV_ALL", "1") != "0"
 
     for grp, use_hm in zip(plan["groups"], grp_use_hm):
         g_kv = grp["total_kv"]
@@ -1358,7 +1344,7 @@ def try_qsa_hybrid_nvfp4_prefill(
                 _p_ext = get_qsa_sparse_mma_c550_ops()
                 if _p_ext is not None:
                     if (
-                        _QSA_SPARSE_2ROW_ENABLED
+                        metax_envs.VLLM_METAX_QSA_SPARSE_2ROW_C550
                         and n_sp >= 256
                         and logical_indices.shape[1] >= selection_width + 1
                         and k_dq.stride(0) == 256

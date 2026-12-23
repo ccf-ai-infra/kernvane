@@ -78,9 +78,20 @@ if TYPE_CHECKING:
     VLLM_METAX_FAST_KV_COPY: bool = True
     VLLM_METAX_GDN_WY_FUSED_C550: bool = True
     VLLM_METAX_GDN_MERGE16_C550: bool = True
+    VLLM_METAX_GDN_CHUNK_H_C550: bool = True
+    VLLM_METAX_GDN_CHUNK_O_C550: bool = True
+    VLLM_METAX_GDN_F2_C550_V3: bool = True
+    VLLM_METAX_GDN_F2_C550_V4: bool = True
     VLLM_METAX_HC_COMBINE_NORM_QUANT_V2: bool = True
     VLLM_METAX_HC_COMBINE_NORM_QUANT_V2_NT: int = 512
     VLLM_METAX_QSA_INDEX_QK_SPLITK: bool = True
+    VLLM_METAX_QSA_INDEXER_MCTLASS_C550: bool = True
+    VLLM_METAX_QSA_INDEXER_BM64_U16_C550: bool = True
+    VLLM_METAX_QSA_PREFILL_BLOCK_SHARE: bool = False
+    VLLM_METAX_QSA_SPARSE_2ROW_C550: bool = True
+    VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550: bool = True
+    VLLM_METAX_QSA_SPARSE_HM_BLK4_C550: bool = True
+    VLLM_METAX_QSA_SPARSE_HM_NVFP4_MIN_KV: int = 65536
     VLLM_METAX_QWEN4_C550_OPS: bool = True
     VLLM_METAX_GDN_FUSE_QKVZ_BA: bool = False
     VLLM_METAX_QSA_FUSE_QKV_INDEX: bool = False
@@ -376,6 +387,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAX_GDN_MERGE16_C550": lambda: (
         os.getenv("VLLM_METAX_GDN_MERGE16_C550", "1") != "0"
     ),
+    # Enable native C550 Wave64 GDN chunk_delta_h prefill kernel.
+    "VLLM_METAX_GDN_CHUNK_H_C550": lambda: (
+        os.getenv("VLLM_METAX_GDN_CHUNK_H_C550", "1") != "0"
+    ),
+    # Enable native C550 Wave64 GDN chunk_fwd_o prefill kernel.
+    "VLLM_METAX_GDN_CHUNK_O_C550": lambda: (
+        os.getenv("VLLM_METAX_GDN_CHUNK_O_C550", "1") != "0"
+    ),
+    # Enable C550 F2 v3 fused conv1d + post_conv_prep GDN prefill kernel.
+    "VLLM_METAX_GDN_F2_C550_V3": lambda: (
+        os.getenv("VLLM_METAX_GDN_F2_C550_V3", "1") != "0"
+    ),
+    # Enable C550 F2 v4 fused conv1d + post_conv_prep GDN prefill kernel.
+    "VLLM_METAX_GDN_F2_C550_V4": lambda: (
+        os.getenv("VLLM_METAX_GDN_F2_C550_V4", "1") != "0"
+    ),
     # Enable v2 fused HyperConnection combine+norm+INT8-quant C550 kernel.
     "VLLM_METAX_HC_COMBINE_NORM_QUANT_V2": lambda: (
         os.getenv("VLLM_METAX_HC_COMBINE_NORM_QUANT_V2", "1") != "0"
@@ -387,6 +414,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable split-K QSA indexer QK scoring path for long decode contexts.
     "VLLM_METAX_QSA_INDEX_QK_SPLITK": lambda: (
         os.getenv("VLLM_METAX_QSA_INDEX_QK_SPLITK", "1") != "0"
+    ),
+    # Enable C550 mctlassEx FP16 GEMM QSA indexer prefill scorer.
+    "VLLM_METAX_QSA_INDEXER_MCTLASS_C550": lambda: (
+        os.getenv("VLLM_METAX_QSA_INDEXER_MCTLASS_C550", "1") != "0"
+    ),
+    # Enable C550 Wave64 BM64/U16 exact QSA indexer prefill scorer + top-k.
+    "VLLM_METAX_QSA_INDEXER_BM64_U16_C550": lambda: (
+        os.getenv("VLLM_METAX_QSA_INDEXER_BM64_U16_C550", "1") != "0"
+    ),
+    # Opt in to block-aligned query sharing in long-context QSA prefill indexer.
+    "VLLM_METAX_QSA_PREFILL_BLOCK_SHARE": lambda: (
+        os.getenv("VLLM_METAX_QSA_PREFILL_BLOCK_SHARE", "0") == "1"
+    ),
+    # Enable C550 2-row fused QSA sparse prefill MMA kernel.
+    "VLLM_METAX_QSA_SPARSE_2ROW_C550": lambda: (
+        os.getenv("VLLM_METAX_QSA_SPARSE_2ROW_C550", "1") != "0"
+    ),
+    # Enable C550 HM-NVFP4 QSA sparse prefill MMA kernel for long contexts.
+    "VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550": lambda: (
+        os.getenv("VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550", "1") != "0"
+    ),
+    # Enable C550 blk4-packed HM-NVFP4 QSA sparse prefill MMA kernel.
+    "VLLM_METAX_QSA_SPARSE_HM_BLK4_C550": lambda: (
+        os.getenv("VLLM_METAX_QSA_SPARSE_HM_BLK4_C550", "1") != "0"
+    ),
+    # Minimum KV token count to activate HM-NVFP4 QSA sparse prefill kernel.
+    "VLLM_METAX_QSA_SPARSE_HM_NVFP4_MIN_KV": lambda: int(
+        os.getenv("VLLM_METAX_QSA_SPARSE_HM_NVFP4_MIN_KV", "65536")
     ),
     # Legacy alias for KERNVANE_C550_QWEN4_OPS native decode kernels.
     "VLLM_METAX_QWEN4_C550_OPS": lambda: (

@@ -10,10 +10,22 @@
 #include <maca_bfloat16.h>
 #include <maca_fp16.h>
 #include <mctlass/maca_kernel_utils.hpp>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
+
+#ifndef C550_CHECK_CUDA
+  #define C550_CHECK_CUDA(x) \
+    TORCH_CHECK((x).is_cuda(), #x " must be a CUDA/MACA tensor")
+  #define C550_CHECK_OPT_CUDA(x)                                            \
+    if ((x).has_value() && (x)->defined()) {                                \
+      TORCH_CHECK((x).value().is_cuda(), #x " must be a CUDA/MACA tensor"); \
+    }
+#endif
 
 namespace {
 
@@ -3876,7 +3888,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
   const int k = (vis < selected) ? vis : selected;
   int32_t* out_row = out_ptr + static_cast<int64_t>(row) * stride_out_row;
 
-  if ((skip_le_topk > 0 && vis <= skip_le_topk) || vis <= selected) {
+  if (skip_le_topk > 0 && vis <= skip_le_topk) {
     for (int c = tid; c < width; c += BLOCK_THREADS) {
       out_row[c] = (c < k) ? c : -1;
     }
@@ -3889,6 +3901,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
     return;
   }
 
+  constexpr uint32_t NEG_INF_KEY = 0x007FFFFFu;
   const float* row_logits =
       logits_ptr + static_cast<int64_t>(row) * stride_logits_row;
   const int n_tiles = (vis + 15) >> 4;
@@ -4238,7 +4251,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
             int b = static_cast<int>(fp32_key_to_bin2048_lds_exact(kj));
             if (b > thr) {
               int pos = atomicAdd(&s_out_cnt, 1);
-              if (pos < k) out_row[pos] = col0 + j;
+              if (pos < k) out_row[pos] = (kj > NEG_INF_KEY) ? (col0 + j) : -1;
             } else if (b == thr && need_eq > 0) {
               int p = atomicAdd(&s_cand_cnt, 1);
               if (p < 2048) {
@@ -4254,7 +4267,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
               int b = static_cast<int>(fp32_key_to_bin2048_lds_exact(kj));
               if (b > thr) {
                 int pos = atomicAdd(&s_out_cnt, 1);
-                if (pos < k) out_row[pos] = col0 + j;
+                if (pos < k)
+                  out_row[pos] = (kj > NEG_INF_KEY) ? (col0 + j) : -1;
               } else if (b == thr && need_eq > 0) {
                 int p = atomicAdd(&s_cand_cnt, 1);
                 if (p < 2048) {
@@ -4282,7 +4296,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
       int b = static_cast<int>(fp32_key_to_bin2048_lds_exact(kv));
       if (!eq_only_in_cand && b > thr) {
         int pos = atomicAdd(&s_out_cnt, 1);
-        if (pos < k) out_row[pos] = smem_a.cand.cols[i];
+        if (pos < k)
+          out_row[pos] = (kv > NEG_INF_KEY) ? smem_a.cand.cols[i] : -1;
       } else if (b == thr && need_eq > 0) {
         if (kv < lmin) lmin = kv;
         if (kv > lmax) lmax = kv;
@@ -4297,10 +4312,11 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
     if (need_eq > 0) {
       if (s_n_eq == need_eq) {
         for (int i = tid; i < cand_n; i += BLOCK_THREADS) {
-          if (static_cast<int>(
-                  fp32_key_to_bin2048_lds_exact(smem_a.cand.keys[i])) == thr) {
+          uint32_t kv = smem_a.cand.keys[i];
+          if (static_cast<int>(fp32_key_to_bin2048_lds_exact(kv)) == thr) {
             int pos = atomicAdd(&s_out_cnt, 1);
-            if (pos < k) out_row[pos] = smem_a.cand.cols[i];
+            if (pos < k)
+              out_row[pos] = (kv > NEG_INF_KEY) ? smem_a.cand.cols[i] : -1;
           }
         }
       } else {
@@ -4362,15 +4378,58 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
           if (static_cast<int>(fp32_key_to_bin2048_lds_exact(kv)) == thr &&
               kv > exact_thr) {
             int pos = atomicAdd(&s_out_cnt, 1);
-            if (pos < k) out_row[pos] = smem_a.cand.cols[i];
+            if (pos < k)
+              out_row[pos] = (kv > NEG_INF_KEY) ? smem_a.cand.cols[i] : -1;
           }
         }
         __syncthreads();
-        for (int i = tid; i < cand_n; i += BLOCK_THREADS) {
-          uint32_t kv = smem_a.cand.keys[i];
-          if (kv == exact_thr) {
-            int pos = atomicAdd(&s_out_cnt, 1);
-            if (pos < k) out_row[pos] = smem_a.cand.cols[i];
+        const int rem = k - s_out_cnt;
+        if (rem > 0) {
+          int eq_l = 0;
+          for (int i = tid; i < cand_n; i += BLOCK_THREADS) {
+            if (smem_a.cand.keys[i] == exact_thr) ++eq_l;
+          }
+          int wc = warp_inclusive_scan_sum_64(eq_l);
+          if (lid == 63) warp_sums[wid] = wc;
+          __syncthreads();
+          int eq_tot = 0;
+#pragma unroll
+          for (int w = 0; w < NUM_WARPS; ++w) eq_tot += warp_sums[w];
+          __syncthreads();
+          int exact_col_thr = vis - 1;
+          if (eq_tot > rem) {
+            int c_lo = 0, c_hi = vis - 1;
+            for (; c_lo < c_hi;) {
+              int c_mid = c_lo + ((c_hi - c_lo) >> 1);
+              int cnt = 0;
+              for (int i = tid; i < cand_n; i += BLOCK_THREADS) {
+                if (smem_a.cand.keys[i] == exact_thr &&
+                    smem_a.cand.cols[i] <= c_mid) {
+                  ++cnt;
+                }
+              }
+              int wcc = warp_inclusive_scan_sum_64(cnt);
+              if (lid == 63) warp_sums[wid] = wcc;
+              __syncthreads();
+              int tot = 0;
+#pragma unroll
+              for (int w = 0; w < NUM_WARPS; ++w) tot += warp_sums[w];
+              if (tot >= rem)
+                c_hi = c_mid;
+              else
+                c_lo = c_mid + 1;
+              __syncthreads();
+            }
+            exact_col_thr = c_lo;
+          }
+          for (int i = tid; i < cand_n; i += BLOCK_THREADS) {
+            if (smem_a.cand.keys[i] == exact_thr &&
+                smem_a.cand.cols[i] <= exact_col_thr) {
+              int pos = atomicAdd(&s_out_cnt, 1);
+              if (pos < k)
+                out_row[pos] =
+                    (exact_thr > NEG_INF_KEY) ? smem_a.cand.cols[i] : -1;
+            }
           }
         }
       }
@@ -4448,26 +4507,93 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
               if (static_cast<int>(fp32_key_to_bin2048_lds_exact(kj)) == thr &&
                   kj > exact_thr) {
                 int pos = atomicAdd(&s_out_cnt, 1);
-                if (pos < k) out_row[pos] = col0 + j;
+                if (pos < k)
+                  out_row[pos] = (kj > NEG_INF_KEY) ? (col0 + j) : -1;
               }
             }
         }
       }
       __syncthreads();
-      for (int base = 0; base < total_elems; base += STEP_F4) {
-        int idx4 = base + tid * 4;
-        if (idx4 < total_elems) {
-          int col0 =
-              pruned ? (static_cast<int>(s_surv[idx4 >> 4]) * 16 + (idx4 & 15))
-                     : idx4;
-          for (int j = 0; j < 4; ++j)
-            if (col0 + j < vis) {
-              uint32_t kj = fp32_to_ordered_u32_exact(row_logits[col0 + j]);
-              if (kj == exact_thr) {
-                int pos = atomicAdd(&s_out_cnt, 1);
-                if (pos < k) out_row[pos] = col0 + j;
+      const int rem = k - s_out_cnt;
+      if (rem > 0) {
+        int eq_l = 0;
+        for (int base = 0; base < total_elems; base += STEP_F4) {
+          int idx4 = base + tid * 4;
+          if (idx4 < total_elems) {
+            int col0 =
+                pruned
+                    ? (static_cast<int>(s_surv[idx4 >> 4]) * 16 + (idx4 & 15))
+                    : idx4;
+            for (int j = 0; j < 4; ++j)
+              if (col0 + j < vis) {
+                uint32_t kj = fp32_to_ordered_u32_exact(row_logits[col0 + j]);
+                if (kj == exact_thr) ++eq_l;
+              }
+          }
+        }
+        int wc = warp_inclusive_scan_sum_64(eq_l);
+        if (lid == 63) warp_sums[wid] = wc;
+        __syncthreads();
+        int eq_tot = 0;
+#pragma unroll
+        for (int w = 0; w < NUM_WARPS; ++w) eq_tot += warp_sums[w];
+        __syncthreads();
+        int exact_col_thr = vis - 1;
+        if (eq_tot > rem) {
+          int c_lo = 0, c_hi = vis - 1;
+          for (; c_lo < c_hi;) {
+            int c_mid = c_lo + ((c_hi - c_lo) >> 1);
+            int cnt = 0;
+            for (int base = 0; base < total_elems; base += STEP_F4) {
+              int idx4 = base + tid * 4;
+              if (idx4 < total_elems) {
+                int col0 = pruned ? (static_cast<int>(s_surv[idx4 >> 4]) * 16 +
+                                     (idx4 & 15))
+                                  : idx4;
+                if (col0 > c_mid) continue;
+                for (int j = 0; j < 4; ++j) {
+                  int cj = col0 + j;
+                  if (cj < vis && cj <= c_mid) {
+                    uint32_t kj = fp32_to_ordered_u32_exact(row_logits[cj]);
+                    if (kj == exact_thr) ++cnt;
+                  }
+                }
               }
             }
+            int wcc = warp_inclusive_scan_sum_64(cnt);
+            if (lid == 63) warp_sums[wid] = wcc;
+            __syncthreads();
+            int tot = 0;
+#pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) tot += warp_sums[w];
+            if (tot >= rem)
+              c_hi = c_mid;
+            else
+              c_lo = c_mid + 1;
+            __syncthreads();
+          }
+          exact_col_thr = c_lo;
+        }
+        for (int base = 0; base < total_elems; base += STEP_F4) {
+          int idx4 = base + tid * 4;
+          if (idx4 < total_elems) {
+            int col0 =
+                pruned
+                    ? (static_cast<int>(s_surv[idx4 >> 4]) * 16 + (idx4 & 15))
+                    : idx4;
+            if (col0 > exact_col_thr) continue;
+            for (int j = 0; j < 4; ++j) {
+              int cj = col0 + j;
+              if (cj < vis && cj <= exact_col_thr) {
+                uint32_t kj = fp32_to_ordered_u32_exact(row_logits[cj]);
+                if (kj == exact_thr) {
+                  int pos = atomicAdd(&s_out_cnt, 1);
+                  if (pos < k)
+                    out_row[pos] = (exact_thr > NEG_INF_KEY) ? cj : -1;
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -4512,8 +4638,15 @@ void qsa_hist_topk_large_exact(
     int selected, int skip_le_topk,
     c10::optional<torch::Tensor> tile_max = c10::nullopt,
     c10::optional<torch::Tensor> tmax_bin = c10::nullopt) {
-  TORCH_CHECK(logits.is_cuda() && visible_blocks.is_cuda() && out.is_cuda(),
-              "qsa_hist_topk_large_exact: tensors must be CUDA");
+  C550_CHECK_CUDA(logits);
+  C550_CHECK_CUDA(visible_blocks);
+  C550_CHECK_CUDA(out);
+  C550_CHECK_OPT_CUDA(tile_max);
+  C550_CHECK_OPT_CUDA(tmax_bin);
+  TORCH_CHECK(
+      logits.device() == visible_blocks.device() &&
+          logits.device() == out.device(),
+      "qsa_hist_topk_large_exact: all tensors must be on the same device");
   TORCH_CHECK(logits.scalar_type() == torch::kFloat32,
               "qsa_hist_topk_large_exact: logits must be float32");
   TORCH_CHECK(visible_blocks.scalar_type() == torch::kInt32 &&
@@ -4522,21 +4655,31 @@ void qsa_hist_topk_large_exact(
   TORCH_CHECK(logits.dim() == 2 && out.dim() == 2 && visible_blocks.dim() == 1,
               "qsa_hist_topk_large_exact: invalid tensor dims");
   TORCH_CHECK(logits.stride(1) == 1 && out.stride(1) == 1 &&
-                  visible_blocks.is_contiguous(),
-              "qsa_hist_topk_large_exact: inner stride must be 1");
+                  visible_blocks.is_contiguous() && logits.stride(0) >= 0 &&
+                  out.stride(0) >= 0,
+              "qsa_hist_topk_large_exact: invalid tensor strides");
+  TORCH_CHECK(logits.size(0) <= INT_MAX && logits.size(1) <= INT_MAX &&
+                  out.size(1) <= INT_MAX,
+              "qsa_hist_topk_large_exact: tensor dims exceed INT_MAX");
   const int rows = static_cast<int>(logits.size(0));
-  if (rows == 0) return;
   const int num_columns = static_cast<int>(logits.size(1));
   const int width = static_cast<int>(out.size(1));
   TORCH_CHECK(visible_blocks.size(0) == rows && out.size(0) == rows,
               "qsa_hist_topk_large_exact: row mismatch");
+  TORCH_CHECK(selected >= 0 && selected <= width,
+              "qsa_hist_topk_large_exact: selected must be in [0, width]");
+  TORCH_CHECK(skip_le_topk >= 0,
+              "qsa_hist_topk_large_exact: skip_le_topk must be non-negative");
+  if (rows == 0 || width == 0) return;
   const float* tm_ptr = nullptr;
   int64_t tm_stride = 0;
   int tm_cols = 0;
   if (tile_max.has_value() && tile_max->defined()) {
     const auto& tm = *tile_max;
-    TORCH_CHECK(tm.is_cuda() && tm.scalar_type() == torch::kFloat32 &&
-                    tm.dim() == 2 && tm.size(0) == rows && tm.stride(1) == 1,
+    TORCH_CHECK(tm.device() == logits.device() &&
+                    tm.scalar_type() == torch::kFloat32 && tm.dim() == 2 &&
+                    tm.size(0) == rows && tm.stride(1) == 1 &&
+                    tm.stride(0) >= 0 && tm.size(1) <= INT_MAX,
                 "qsa_hist_topk_large_exact: invalid tile_max tensor");
     tm_ptr = tm.data_ptr<float>();
     tm_stride = tm.stride(0);
@@ -4546,34 +4689,44 @@ void qsa_hist_topk_large_exact(
   int64_t tb_stride = 0;
   if (tmax_bin.has_value() && tmax_bin->defined()) {
     const auto& tb = *tmax_bin;
-    TORCH_CHECK(tb.is_cuda() && tb.scalar_type() == torch::kUInt16 &&
-                    tb.dim() == 2 && tb.size(0) == rows && tb.stride(1) == 1 &&
-                    tb.size(1) >= ((num_columns + 15) >> 4),
-                "qsa_hist_topk_large_exact: invalid tmax_bin tensor");
+    TORCH_CHECK(
+        tb.device() == logits.device() && tb.scalar_type() == torch::kUInt16 &&
+            tb.dim() == 2 && tb.size(0) == rows && tb.stride(1) == 1 &&
+            tb.stride(0) >= 0 && tb.size(1) >= ((num_columns + 15) >> 4),
+        "qsa_hist_topk_large_exact: invalid tmax_bin tensor");
     tb_ptr = tb.data_ptr<uint16_t>();
     tb_stride = tb.stride(0);
   }
+  const c10::cuda::CUDAGuard device_guard(logits.device());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   if (tm_ptr == nullptr && num_columns <= 131072 && selected <= 512) {
     qsa_lds_tmax16_topk_exact_kernel<512, 4><<<rows, 512, 0, stream>>>(
         logits.data_ptr<float>(), visible_blocks.data_ptr<int32_t>(),
         out.data_ptr<int32_t>(), tb_ptr, logits.stride(0), out.stride(0),
         tb_stride, num_columns, selected, width, skip_le_topk);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
   qsa_hist_topk_large_exact_kernel<<<rows, 256, 0, stream>>>(
       logits.data_ptr<float>(), visible_blocks.data_ptr<int32_t>(),
       out.data_ptr<int32_t>(), tm_ptr, logits.stride(0), out.stride(0),
       tm_stride, num_columns, tm_cols, selected, width, skip_le_topk);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void qsa_indexer_dequant_fp8_paged_to_fp16(
     torch::Tensor k_cache, torch::Tensor page_table, torch::Tensor k_out,
     torch::Tensor valid_out,
     c10::optional<torch::Tensor> first_invalid_col = c10::nullopt) {
-  TORCH_CHECK(k_cache.is_cuda() && page_table.is_cuda() && k_out.is_cuda() &&
-                  valid_out.is_cuda(),
-              "qsa_indexer_dequant_fp8_paged_to_fp16: tensors must be CUDA");
+  C550_CHECK_CUDA(k_cache);
+  C550_CHECK_CUDA(page_table);
+  C550_CHECK_CUDA(k_out);
+  C550_CHECK_CUDA(valid_out);
+  C550_CHECK_OPT_CUDA(first_invalid_col);
+  TORCH_CHECK(k_cache.device() == page_table.device() &&
+                  k_cache.device() == k_out.device() &&
+                  k_cache.device() == valid_out.device(),
+              "qsa_indexer_dequant_fp8_paged_to_fp16: device mismatch");
   TORCH_CHECK(k_cache.scalar_type() == torch::kUInt8 &&
                   page_table.scalar_type() == torch::kInt32 &&
                   k_out.scalar_type() == torch::kFloat16 &&
@@ -4584,8 +4737,15 @@ void qsa_indexer_dequant_fp8_paged_to_fp16(
                   valid_out.dim() == 2,
               "qsa_indexer_dequant_fp8_paged_to_fp16: invalid dims");
   TORCH_CHECK(k_cache.stride(-1) == 1 && page_table.stride(-1) == 1 &&
-                  k_out.is_contiguous() && valid_out.is_contiguous(),
+                  k_cache.stride(0) >= 0 && k_cache.stride(1) >= 0 &&
+                  page_table.stride(0) >= 0 && k_out.is_contiguous() &&
+                  valid_out.is_contiguous(),
               "qsa_indexer_dequant_fp8_paged_to_fp16: invalid strides");
+  TORCH_CHECK(page_table.size(0) <= 65535 && k_out.size(1) <= (INT_MAX - 16) &&
+                  k_cache.size(0) <= INT_MAX && k_cache.size(1) > 0 &&
+                  k_cache.size(1) <= INT_MAX && page_table.size(1) <= INT_MAX &&
+                  k_cache.size(3) <= INT_MAX,
+              "qsa_indexer_dequant_fp8_paged_to_fp16: dims out of bounds");
   const int num_reqs = static_cast<int>(page_table.size(0));
   const int logits_width = static_cast<int>(k_out.size(1));
   const int head_dim = static_cast<int>(k_cache.size(3));
@@ -4601,11 +4761,12 @@ void qsa_indexer_dequant_fp8_paged_to_fp16(
   if (first_invalid_col.has_value() && first_invalid_col->defined()) {
     const auto& fi = *first_invalid_col;
     TORCH_CHECK(
-        fi.is_cuda() && fi.scalar_type() == torch::kInt32 && fi.dim() == 1 &&
-            fi.is_contiguous() && fi.size(0) == num_reqs,
+        fi.device() == k_cache.device() && fi.scalar_type() == torch::kInt32 &&
+            fi.dim() == 1 && fi.is_contiguous() && fi.size(0) == num_reqs,
         "qsa_indexer_dequant_fp8_paged_to_fp16: invalid first_invalid_col");
     first_invalid_ptr = fi.data_ptr<int32_t>();
   }
+  const c10::cuda::CUDAGuard device_guard(k_cache.device());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   dim3 grid((logits_width + 15) / 16, num_reqs);
   qsa_indexer_dequant_fp8_paged_to_fp16_kernel<<<grid, 256, 0, stream>>>(
@@ -4615,6 +4776,7 @@ void qsa_indexer_dequant_fp8_paged_to_fp16(
       k_cache.stride(1), page_table.stride(0),
       static_cast<int>(k_cache.size(0)), static_cast<int>(k_cache.size(1)),
       static_cast<int>(page_table.size(1)), logits_width, head_dim);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // Wave 25: 128-bit stg_b128 qsa_expand_indices_c550 (1.84-2.97x vs scalar,
