@@ -10,6 +10,16 @@ not an official MetaX release and not a fork of the vLLM core repository.
 
 [Performance Dashboard](https://ccf-ai-infra.github.io/kernvane/) | [Publication guide](docs/performance/README.md)
 
+## Getting Started
+
+New to Kernvane? Follow our [step-by-step guide](docs/getting-started/README.md)
+(in Chinese) to deploy Qwen4-35B-A3B on a single MetaX C550,
+from environment setup to your first inference request.
+
+For advanced configurations and performance results, see the
+[Qwen4 single-GPU baseline (#72)](https://github.com/ccf-ai-infra/kernvane/issues/72).
+The baseline uses specific model weights and additional optimizations.
+
 ## Contents
 
 - `engine/` — vLLM `v0.33.0` source, pinned at `4ba787e`
