@@ -16,14 +16,17 @@ import numpy as np
 import torch
 from vllm.triton_utils import tl, triton
 
-_HYBRID_PINNED_SLOTS = 8
+from vllm_metax import envs as metax_envs
+
+_HYBRID_PINNED_SLOTS = 64
+_HYBRID_DQ_SCRATCH_MAX_KV = 8192
+_HYBRID_DQ_SCRATCH: dict[torch.device, tuple[int, torch.Tensor, torch.Tensor]] = {}
 _HYBRID_PINNED_RING: list[torch.Tensor | None] = [None] * _HYBRID_PINNED_SLOTS
 _HYBRID_PINNED_EVENTS: list[torch.cuda.Event | None] = [None] * _HYBRID_PINNED_SLOTS
 _HYBRID_PINNED_IDX = 0
 
 
 def _get_pinned_i32_buf(n: int, device: torch.device) -> tuple[torch.Tensor, int]:
-    """Acquire a pinned staging slice, synchronizing its prior async H2D if still active."""
     global _HYBRID_PINNED_IDX
     slot = _HYBRID_PINNED_IDX
     _HYBRID_PINNED_IDX = (slot + 1) % _HYBRID_PINNED_SLOTS
@@ -627,7 +630,7 @@ def _build_group_tensors(
         kv_req_ids = torch.full((s0,), r0, dtype=torch.int32, device=device)
         kv_local_pos = torch.arange(s0, dtype=torch.int32, device=device)
         meta_i32 = n_kv_off + n_dense * 4 + total_sp
-        flat_cpu, pin_slot = _get_pinned_i32_buf(meta_i32, device)
+        flat_cpu, slot = _get_pinned_i32_buf(meta_i32, device)
         flat_np = flat_cpu.numpy()
         o_off = 0
         o_dqs = n_kv_off
@@ -647,12 +650,11 @@ def _build_group_tensors(
                 n_s = q1 - sq0
                 flat_np[cur_sp : cur_sp + n_s] = np.arange(sq0, q1, dtype=np.int32)
                 cur_sp += n_s
-        flat_gpu = (
-            flat_cpu.clone()
-            if device.type == "cpu"
-            else flat_cpu.to(device=device, non_blocking=True)
-        )
-        _record_pinned_slot_event(pin_slot, device)
+        if device.type == "cuda":
+            flat_gpu = flat_cpu.to(device=device, non_blocking=True)
+            _record_pinned_slot_event(slot, device)
+        else:
+            flat_gpu = flat_cpu.clone()
         kv_offsets_t = flat_gpu[o_off : o_off + n_kv_off]
         dq_starts_t = flat_gpu[o_dqs : o_dqs + n_dense] if n_dense > 0 else None
         dq_lens_t = flat_gpu[o_dql : o_dql + n_dense] if n_dense > 0 else None
@@ -661,7 +663,7 @@ def _build_group_tensors(
         sparse_row_map = flat_gpu[o_sp : o_sp + total_sp] if total_sp > 0 else None
     else:
         total_i32 = total_kv * 2 + n_kv_off + n_dense * 4 + total_sp
-        flat_cpu, pin_slot = _get_pinned_i32_buf(total_i32, device)
+        flat_cpu, slot = _get_pinned_i32_buf(total_i32, device)
         flat_np = flat_cpu.numpy()
 
         o_req = 0
@@ -693,12 +695,11 @@ def _build_group_tensors(
                 flat_np[cur_sp : cur_sp + n_s] = np.arange(sq0, q1, dtype=np.int32)
                 cur_sp += n_s
 
-        flat_gpu = (
-            flat_cpu.clone()
-            if device.type == "cpu"
-            else flat_cpu.to(device=device, non_blocking=True)
-        )
-        _record_pinned_slot_event(pin_slot, device)
+        if device.type == "cuda":
+            flat_gpu = flat_cpu.to(device=device, non_blocking=True)
+            _record_pinned_slot_event(slot, device)
+        else:
+            flat_gpu = flat_cpu.clone()
         kv_req_ids = flat_gpu[o_req : o_req + total_kv]
         kv_local_pos = flat_gpu[o_pos : o_pos + total_kv]
         kv_offsets_t = flat_gpu[o_off : o_off + n_kv_off]
@@ -890,21 +891,173 @@ def try_qsa_hybrid_nvfp4_prefill(
     if attn_metadata.block_table.shape[0] < plan["num_reqs"]:
         return False
 
-    # Allocate reusable FP16 pre-dequant buffer BEFORE mutating `out` so any
+    # Decide per-group whether pure HM-NVFP4 (3.56x smaller HBM & VRAM, bd=0 vs FP16 2row) applies.
+    hm_ext = None
+    hm_min_kv = metax_envs.VLLM_METAX_QSA_SPARSE_HM_NVFP4_MIN_KV
+    hm_runtime_en = metax_envs.VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550
+    if (
+        hm_runtime_en
+        and metax_envs.VLLM_METAX_QSA_SPARSE_2ROW_C550
+        and num_splits == 1
+        and k_cache.dim() == 4
+        and k_cache.shape[2] == 2
+        and k_cache.shape[3] == 144
+        and k_cache.stride(3) == 1
+        and (k_cache.stride(2) & 15) == 0
+        and (k_cache.data_ptr() & 15) == 0
+        and (v_cache.data_ptr() & 15) == 0
+        and logical_indices.stride(1) == 1
+        and logical_indices.dtype == torch.int32
+        and logical_indices.shape[1] >= selection_width + 1
+        and token_to_req.dtype == torch.int32
+        and token_to_req.is_contiguous()
+        and q.stride(2) == 1
+        and (q.stride(0) & 3) == 0
+        and (q.stride(1) & 3) == 0
+        and (q.data_ptr() & 7) == 0
+        and out.stride(2) == 1
+        and (out.stride(0) & 3) == 0
+        and (out.stride(1) & 3) == 0
+        and (out.data_ptr() & 7) == 0
+        and not torch.compiler.is_compiling()
+    ):
+        from vllm_metax.ops.c550_qwen4_ops import get_qsa_sparse_mma_c550_ops
+
+        _cand_ext = get_qsa_sparse_mma_c550_ops()
+        if (
+            _cand_ext is not None
+            and hasattr(_cand_ext, "qsa_repack_nvfp4_paged_to_hm")
+            and hasattr(_cand_ext, "qsa_sparse_hm_nvfp4_mma_2row")
+        ):
+            hm_ext = _cand_ext
+
+    hm_blk4_ok = (
+        metax_envs.VLLM_METAX_QSA_SPARSE_HM_BLK4_C550
+        and hm_ext is not None
+        and selection_width <= 2080
+        and hasattr(hm_ext, "qsa_repack_nvfp4_paged_to_hm_blk4")
+        and hasattr(hm_ext, "qsa_sparse_hm_nvfp4_mma_2row_blk4")
+    )
+
+    grp_use_hm = []
+    max_fp16_kv = 0
+    max_hm_kv = 0
+    max_hm_blks = 0
+    max_hm_slots = 0
+    for grp in plan["groups"]:
+        g_kv = grp["total_kv"]
+        sp_m = grp["sparse_row_map"]
+        use_hm = (
+            hm_ext is not None
+            and g_kv >= hm_min_kv
+            and grp["num_dense_reqs"] == 0
+            and sp_m is not None
+            and sp_m.numel() >= 256
+            and sp_m.is_contiguous()
+            and grp["kv_offsets"].is_contiguous()
+            and grp["kv_req_ids"].is_contiguous()
+            and grp["kv_local_pos"].is_contiguous()
+        )
+        grp_use_hm.append(use_hm)
+        if use_hm:
+            if g_kv > max_hm_kv:
+                max_hm_kv = g_kv
+            _n_reqs = max(1, int(grp["kv_offsets"].numel()) - 1)
+            _g_blks = (g_kv // 4) + _n_reqs
+            _g_slots = (int(sp_m.numel()) + 1) // 2 + _n_reqs
+            if _g_blks > max_hm_blks:
+                max_hm_blks = _g_blks
+            if _g_slots > max_hm_slots:
+                max_hm_slots = _g_slots
+        elif g_kv > max_fp16_kv:
+            max_fp16_kv = g_kv
+
+    # Allocate reusable FP16 / compact HM-NVFP4 scratch BEFORE mutating `out` so any
     # unexpected VRAM pressure cleanly falls back to paged Triton with zero OOM.
-    max_group_kv = plan["max_group_kv"]
-    k_dq_buf: torch.Tensor | None = None
-    v_dq_buf: torch.Tensor | None = None
+    k_dq_buf = None
+    v_dq_buf = None
+    hm_k_fp4_buf = None
+    hm_v_fp4_buf = None
+    hm_k_sc_buf = None
+    hm_v_sc_buf = None
+    hm_kv_blk_buf = None
+    hm_u_blk_buf = None
+    hm_u_msk_buf = None
+    hm_u_cnt_buf = None
+    hm_slot_a_buf = None
+    hm_slot_b_buf = None
+    hm_extra_cnt_buf = None
     try:
-        k_dq_buf = torch.empty(
-            (2, max_group_kv, 256), dtype=torch.float16, device=q.device
-        )
-        v_dq_buf = torch.empty(
-            (2, max_group_kv, 256), dtype=torch.float16, device=q.device
-        )
+        if max_fp16_kv > 0:
+            if max_fp16_kv <= _HYBRID_DQ_SCRATCH_MAX_KV:
+                entry = _HYBRID_DQ_SCRATCH.get(q.device)
+                if entry is None or entry[0] < max_fp16_kv:
+                    cap = min(_HYBRID_DQ_SCRATCH_MAX_KV, max(max_fp16_kv, 1024))
+                    kb = torch.empty(
+                        (2, cap, 256), dtype=torch.float16, device=q.device
+                    )
+                    vb = torch.empty(
+                        (2, cap, 256), dtype=torch.float16, device=q.device
+                    )
+                    _HYBRID_DQ_SCRATCH[q.device] = (cap, kb, vb)
+                else:
+                    _, kb, vb = entry
+                _dq_elems = 2 * max_fp16_kv * 256
+                k_dq_buf = kb.reshape(-1)[:_dq_elems].view(2, max_fp16_kv, 256)
+                v_dq_buf = vb.reshape(-1)[:_dq_elems].view(2, max_fp16_kv, 256)
+            else:
+                k_dq_buf = torch.empty(
+                    (2, max_fp16_kv, 256), dtype=torch.float16, device=q.device
+                )
+                v_dq_buf = torch.empty(
+                    (2, max_fp16_kv, 256), dtype=torch.float16, device=q.device
+                )
+        if max_hm_kv > 0:
+            if hm_blk4_ok:
+                try:
+                    hm_kv_blk_buf = torch.empty(
+                        (2, max_hm_blks, 80, 4), dtype=torch.int32, device=q.device
+                    )
+                    hm_u_blk_buf = torch.empty(
+                        (max_hm_slots, 1040), dtype=torch.int32, device=q.device
+                    )
+                    hm_u_msk_buf = torch.empty(
+                        (max_hm_slots, 1040), dtype=torch.uint8, device=q.device
+                    )
+                    hm_u_cnt_buf = torch.empty(
+                        (max_hm_slots,), dtype=torch.int32, device=q.device
+                    )
+                    hm_slot_a_buf = torch.empty(
+                        (max_hm_slots,), dtype=torch.int32, device=q.device
+                    )
+                    hm_slot_b_buf = torch.empty(
+                        (max_hm_slots,), dtype=torch.int32, device=q.device
+                    )
+                    hm_extra_cnt_buf = torch.empty(
+                        (1,), dtype=torch.int32, device=q.device
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    hm_kv_blk_buf = None
+                    hm_u_blk_buf = None
+                    hm_u_msk_buf = None
+                    hm_u_cnt_buf = None
+                    hm_slot_a_buf = None
+                    hm_slot_b_buf = None
+                    hm_extra_cnt_buf = None
+            if hm_kv_blk_buf is None:
+                hm_k_fp4_buf = torch.empty(
+                    (2, 4, max_hm_kv, 32), dtype=torch.uint8, device=q.device
+                )
+                hm_v_fp4_buf = torch.empty(
+                    (2, 4, max_hm_kv, 32), dtype=torch.uint8, device=q.device
+                )
+                hm_k_sc_buf = torch.empty(
+                    (2, max_hm_kv, 16), dtype=torch.uint8, device=q.device
+                )
+                hm_v_sc_buf = torch.empty(
+                    (2, max_hm_kv, 16), dtype=torch.uint8, device=q.device
+                )
     except torch.cuda.OutOfMemoryError:
-        k_dq_buf = None
-        v_dq_buf = None
         torch.cuda.empty_cache()
         return False
 
@@ -980,10 +1133,111 @@ def try_qsa_hybrid_nvfp4_prefill(
     )
     dense_rev_all = os.environ.get("VLLM_METAX_QSA_DENSE_REV_ALL", "1") != "0"
 
-    for grp in plan["groups"]:
+    for grp, use_hm in zip(plan["groups"], grp_use_hm):
         g_kv = grp["total_kv"]
         if g_kv <= 0:
             continue
+        if (
+            use_hm
+            and hm_ext is not None
+            and sparse_mma_common_ok
+            and hm_kv_blk_buf is not None
+            and hm_u_blk_buf is not None
+            and hm_u_msk_buf is not None
+            and hm_u_cnt_buf is not None
+            and hm_slot_a_buf is not None
+            and hm_slot_b_buf is not None
+            and hm_extra_cnt_buf is not None
+        ):
+            _kv_offs = grp["kv_offsets"]
+            _n_reqs_g = max(1, int(_kv_offs.numel()) - 1)
+            _g_blks = (g_kv // 4) + _n_reqs_g
+            _g_slots = (int(grp["sparse_row_map"].numel()) + 1) // 2 + _n_reqs_g
+            _blk_lens = (_kv_offs[1:] - _kv_offs[:-1] + 3) >> 2
+            _kv_blk_offs = torch.empty_like(_kv_offs)
+            _kv_blk_offs[0] = 0
+            if _blk_lens.numel() > 0:
+                torch.cumsum(_blk_lens, dim=0, dtype=torch.int32, out=_kv_blk_offs[1:])
+            _kv_blk_view = hm_kv_blk_buf.reshape(-1)[: 2 * _g_blks * 80 * 4].view(
+                2, _g_blks, 80, 4
+            )
+            hm_ext.qsa_repack_nvfp4_paged_to_hm_blk4(
+                k_cache,
+                v_cache,
+                attn_metadata.block_table,
+                grp["kv_req_ids"],
+                grp["kv_local_pos"],
+                _kv_offs,
+                _kv_blk_offs,
+                _kv_blk_view,
+                int(page_size),
+            )
+            hm_ext.qsa_sparse_hm_nvfp4_mma_2row_blk4(
+                q,
+                _kv_blk_view,
+                logical_indices,
+                _kv_offs,
+                _kv_blk_offs,
+                token_to_req,
+                grp["sparse_row_map"],
+                gate_3d,
+                out,
+                hm_u_blk_buf[:_g_slots],
+                hm_u_msk_buf[:_g_slots],
+                hm_u_cnt_buf[:_g_slots],
+                hm_slot_a_buf[:_g_slots],
+                hm_slot_b_buf[:_g_slots],
+                hm_extra_cnt_buf,
+                k_softmax_scale,
+                k_output_scale,
+                selection_width,
+            )
+            continue
+        if (
+            use_hm
+            and hm_ext is not None
+            and sparse_mma_common_ok
+            and hm_k_fp4_buf is not None
+            and hm_v_fp4_buf is not None
+            and hm_k_sc_buf is not None
+            and hm_v_sc_buf is not None
+        ):
+            _fp4_n = 2 * 4 * g_kv * 32
+            _sc_n = 2 * g_kv * 16
+            k_fp4 = hm_k_fp4_buf.reshape(-1)[:_fp4_n].view(2, 4, g_kv, 32)
+            v_fp4 = hm_v_fp4_buf.reshape(-1)[:_fp4_n].view(2, 4, g_kv, 32)
+            k_sc = hm_k_sc_buf.reshape(-1)[:_sc_n].view(2, g_kv, 16)
+            v_sc = hm_v_sc_buf.reshape(-1)[:_sc_n].view(2, g_kv, 16)
+            hm_ext.qsa_repack_nvfp4_paged_to_hm(
+                k_cache,
+                v_cache,
+                attn_metadata.block_table,
+                grp["kv_req_ids"],
+                grp["kv_local_pos"],
+                k_fp4,
+                v_fp4,
+                k_sc,
+                v_sc,
+                int(page_size),
+            )
+            hm_ext.qsa_sparse_hm_nvfp4_mma_2row(
+                q,
+                k_fp4,
+                v_fp4,
+                k_sc,
+                v_sc,
+                logical_indices,
+                grp["kv_offsets"],
+                token_to_req,
+                grp["sparse_row_map"],
+                gate_3d,
+                out,
+                k_softmax_scale,
+                k_output_scale,
+                selection_width,
+            )
+            continue
+        assert k_dq_buf is not None and v_dq_buf is not None
         k_dq = k_dq_buf[:, :g_kv, :].transpose(0, 1)
         v_dq = v_dq_buf[:, :g_kv, :].transpose(0, 1)
 
@@ -1089,21 +1343,50 @@ def try_qsa_hybrid_nvfp4_prefill(
 
                 _p_ext = get_qsa_sparse_mma_c550_ops()
                 if _p_ext is not None:
-                    _p_ext.qsa_sparse_linear_mma_w1(
-                        q,
-                        k_dq,
-                        v_dq,
-                        logical_indices,
-                        grp["kv_offsets"],
-                        token_to_req,
-                        sp_map,
-                        gate_3d,
-                        out,
-                        k_softmax_scale,
-                        k_output_scale,
-                        selection_width,
-                        num_tiles,
-                    )
+                    if (
+                        metax_envs.VLLM_METAX_QSA_SPARSE_2ROW_C550
+                        and n_sp >= 256
+                        and logical_indices.shape[1] >= selection_width + 1
+                        and k_dq.stride(0) == 256
+                        and k_dq.stride(2) == 1
+                        and (k_dq.stride(1) & 7) == 0
+                        and v_dq.stride(0) == 256
+                        and v_dq.stride(2) == 1
+                        and (v_dq.stride(1) & 7) == 0
+                        and (k_dq.data_ptr() & 15) == 0
+                        and (v_dq.data_ptr() & 15) == 0
+                        and hasattr(_p_ext, "qsa_sparse_linear_mma_2row")
+                    ):
+                        _p_ext.qsa_sparse_linear_mma_2row(
+                            q,
+                            k_dq,
+                            v_dq,
+                            logical_indices,
+                            grp["kv_offsets"],
+                            token_to_req,
+                            sp_map,
+                            gate_3d,
+                            out,
+                            k_softmax_scale,
+                            k_output_scale,
+                            selection_width,
+                        )
+                    else:
+                        _p_ext.qsa_sparse_linear_mma_w1(
+                            q,
+                            k_dq,
+                            v_dq,
+                            logical_indices,
+                            grp["kv_offsets"],
+                            token_to_req,
+                            sp_map,
+                            gate_3d,
+                            out,
+                            k_softmax_scale,
+                            k_output_scale,
+                            selection_width,
+                            num_tiles,
+                        )
                     _ran_sparse_mma = True
             if not _ran_sparse_mma:
                 n_warps_sp = 2 if n_sp <= 2500 else 1

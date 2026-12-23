@@ -214,6 +214,23 @@ def get_qsa_topk_large_c550_ops() -> Any | None:
     return _load_c550_extension("c550_qsa_prefill_ops", "c550_qsa_prefill_ops.cu")
 
 
+def is_c550_qsa_indexer_mctlass_enabled() -> bool:
+    return is_c550_qsa_prefill_ops_enabled() and _flag_enabled(
+        "KERNVANE_C550_QSA_INDEXER_MCTLASS",
+        "VLLM_METAX_QSA_INDEXER_MCTLASS_C550",
+        default="1",
+    )
+
+
+def get_qsa_indexer_mctlass_c550_ops() -> Any | None:
+    if not is_c550_qsa_indexer_mctlass_enabled():
+        return None
+    ext = _load_c550_extension("c550_qsa_prefill_ops", "c550_qsa_prefill_ops.cu")
+    if ext is not None and hasattr(ext, "qsa_mqa_contig_fp16_mctlass_c550"):
+        return ext
+    return None
+
+
 def get_qsa_indexer_dequant_c550_ops() -> Any | None:
     if not is_c550_qsa_indexer_contig_fp16_enabled():
         return None
