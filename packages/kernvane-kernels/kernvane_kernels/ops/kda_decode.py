@@ -33,8 +33,31 @@ _COMMON_INC = _CSRC_ROOT / "common"
 _PREBUILT = Path(__file__).resolve().parent / "_kda_decode.so"
 
 
+def _supports_state_abi(lib: ctypes.CDLL) -> bool:
+    return all(
+        hasattr(lib, name)
+        for name in (
+            "launch_fast_conv_kda_splitv_v3",
+            "launch_fast_kda_megakernel_3in1_v3",
+            "launch_fast_onorm_and_cs_update_v2",
+        )
+    )
+
+
+def _check_launch(stage: str, rc: int) -> bool:
+    # A failed second launch may already have modified recurrent state.
+    # Replaying the unfused path would then advance it twice.
+    if rc:
+        raise RuntimeError(f"KDA {stage} launch failed (MACA rc={rc})")
+    return True
+
+
 def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
-    lib.launch_fast_conv_kda_splitv_v2.argtypes = [
+    # The extra state dtype argument changed the native ABI. Never bind a
+    # prebuilt v2 entry point as v3, even when source hashes are unavailable.
+    if not _supports_state_abi(lib):
+        return lib
+    lib.launch_fast_conv_kda_splitv_v3.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -68,7 +91,7 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int,  # state_is_bf16
         ctypes.c_void_p,
     ]
-    lib.launch_fast_conv_kda_splitv_v2.restype = ctypes.c_int
+    lib.launch_fast_conv_kda_splitv_v3.restype = ctypes.c_int
 
     lib.launch_fast_onorm_and_cs_update_v2.argtypes = [
         ctypes.c_void_p,
@@ -95,7 +118,7 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.launch_fast_onorm_and_cs_update_v2.restype = ctypes.c_int
 
-    lib.launch_fast_kda_megakernel_3in1_v2.argtypes = [
+    lib.launch_fast_kda_megakernel_3in1_v3.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -132,7 +155,7 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int,  # state_is_bf16
         ctypes.c_void_p,
     ]
-    lib.launch_fast_kda_megakernel_3in1_v2.restype = ctypes.c_int
+    lib.launch_fast_kda_megakernel_3in1_v3.restype = ctypes.c_int
     return lib
 
 
@@ -301,8 +324,8 @@ def try_kda_decode_fused(
     ):
         return False
     lib = LIBRARY.load()
-    if lib is None:
-        return debug_reject(OP_NAME, "library_unavailable")
+    if lib is None or not _supports_state_abi(lib):
+        return debug_reject(OP_NAME, "library_unavailable_or_stale")
 
     arch = get_arch_info(qkv_raw.device)
     mode = force_mode or select_kda_decode_mode(
@@ -321,7 +344,7 @@ def try_kda_decode_fused(
     acc_ptr = num_accepted.data_ptr() if num_accepted is not None else 0
 
     if mode == "mk3in1":
-        rc = lib.launch_fast_kda_megakernel_3in1_v2(
+        rc = lib.launch_fast_kda_megakernel_3in1_v3(
             qkv_raw.data_ptr(),
             conv_state.data_ptr(),
             conv_weight.data_ptr(),
@@ -358,11 +381,11 @@ def try_kda_decode_fused(
             state_is_bf16,
             stream,
         )
-        return rc == 0
+        return _check_launch("mk3in1", rc)
 
     # Split-V 2-kernel path (plain decode T=1, or BF16 state small-batch MTP T=1..8)
     o_mid = o_mid_scratch if o_mid_scratch is not None else torch.empty_like(o_out)
-    rc1 = lib.launch_fast_conv_kda_splitv_v2(
+    rc1 = lib.launch_fast_conv_kda_splitv_v3(
         qkv_raw.data_ptr(),
         conv_state.data_ptr(),
         conv_weight.data_ptr(),
@@ -396,8 +419,7 @@ def try_kda_decode_fused(
         state_is_bf16,
         stream,
     )
-    if rc1 != 0:
-        return False
+    _check_launch("splitv", rc1)
     num_rows = o_mid.numel() // HEAD_DIM
     rc2 = lib.launch_fast_onorm_and_cs_update_v2(
         o_mid.data_ptr(),
@@ -422,4 +444,4 @@ def try_kda_decode_fused(
         1 if is_spec else 0,
         stream,
     )
-    return rc2 == 0
+    return _check_launch("norm/update", rc2)

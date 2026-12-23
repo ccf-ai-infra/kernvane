@@ -24,6 +24,7 @@
 #include <mcr/mc_runtime.h>
 #include <mcr/mc_runtime_api.h>
 #include <maca_bfloat16.h>
+#include "launch_guard.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -59,11 +60,11 @@ __device__ __forceinline__ void store_f4_as_bf16(__maca_bfloat16* p, float4 v) {
 }
 
 template <bool BF16_STATE>
-__device__ __forceinline__ float4 load_h_state_4(
-    const void* __restrict__ h_state, int64_t elem_off) {
+__device__ __forceinline__ float4
+load_h_state_4(const void* __restrict__ h_state, int64_t elem_off) {
   if constexpr (BF16_STATE) {
-    return load_bf16_as_f4(
-        reinterpret_cast<const __maca_bfloat16*>(h_state) + elem_off);
+    return load_bf16_as_f4(reinterpret_cast<const __maca_bfloat16*>(h_state) +
+                           elem_off);
   } else {
     return *reinterpret_cast<const float4*>(
         reinterpret_cast<const float*>(h_state) + elem_off);
@@ -71,8 +72,8 @@ __device__ __forceinline__ float4 load_h_state_4(
 }
 
 template <bool BF16_STATE, bool NT_STORE>
-__device__ __forceinline__ void store_h_state_4(
-    void* __restrict__ h_state, int64_t elem_off, float4 v) {
+__device__ __forceinline__ void store_h_state_4(void* __restrict__ h_state,
+                                                int64_t elem_off, float4 v) {
   if constexpr (BF16_STATE) {
     uint2 raw;
     __maca_bfloat16* b = reinterpret_cast<__maca_bfloat16*>(&raw);
@@ -789,7 +790,7 @@ __global__ void fast_kda_megakernel_3in1_v2_kernel(
 
 extern "C" {
 
-int launch_fast_conv_kda_splitv_v2(
+int launch_fast_conv_kda_splitv_v3(
     const void* qkv_raw, const void* conv_state, const void* conv_w,
     const void* g1_ptr, const void* beta_ptr, void* o_mid, void* h_state,
     const void* cu_seqlens, const void* ssm_state_indices,
@@ -803,7 +804,8 @@ int launch_fast_conv_kda_splitv_v2(
                  // HW2xR4(16blk), 4: HW4xR4(8blk), 5: HW8xR4(4blk)
     int nt_store, int state_is_bf16, mcStream_t stream) {
   if (N <= 0 || H <= 0) return -1;
-  (void)mcGetLastError();
+  if (const int err = kernvane_kernels::check_maca_prelaunch(stream))
+    return err;
   const bool sd = (stride_cs_dim == 1);
 
 #define LAUNCH_SV(HW, RVAL, SPEC, NT, SD, BF16)                          \
@@ -874,7 +876,7 @@ int launch_fast_conv_kda_splitv_v2(
 #undef DISPATCH_SV_CFG
 #undef DISPATCH_SV_NT_SD
 #undef LAUNCH_SV
-  return (mcGetLastError() == mcSuccess) ? 0 : -3;
+  return static_cast<int>(mcGetLastError());
 }
 
 int launch_fast_onorm_and_cs_update_v2(
@@ -885,7 +887,8 @@ int launch_fast_onorm_and_cs_update_v2(
     int64_t stride_cs_seq, int64_t stride_cs_dim, int64_t stride_cs_tok,
     int64_t stride_conv_idx, int is_spec, mcStream_t stream) {
   if (N <= 0 || dim <= 0 || (dim & 3) != 0) return -1;
-  (void)mcGetLastError();
+  if (const int err = kernvane_kernels::check_maca_prelaunch(stream))
+    return err;
   const int dim4 = dim >> 2;
   const int onorm_blocks = static_cast<int>((num_rows + 7) >> 3);
   const int cs_blocks = N * ((dim4 + 255) >> 8);
@@ -919,10 +922,10 @@ int launch_fast_onorm_and_cs_update_v2(
       LAUNCH_OCS(false, false);
   }
 #undef LAUNCH_OCS
-  return (mcGetLastError() == mcSuccess) ? 0 : -3;
+  return static_cast<int>(mcGetLastError());
 }
 
-int launch_fast_kda_megakernel_3in1_v2(
+int launch_fast_kda_megakernel_3in1_v3(
     const void* qkv_raw, void* conv_state, const void* conv_w,
     const void* g1_ptr, const void* g2_ptr, const void* beta_ptr,
     const void* o_norm_w, void* o_out, void* h_state, const void* cu_seqlens,
@@ -936,7 +939,8 @@ int launch_fast_kda_megakernel_3in1_v2(
     int cfg_id,  // 0: HW16xR8(512t), 1: HW32xR4(1024t)
     int nt_store, int state_is_bf16, mcStream_t stream) {
   if (N <= 0 || H <= 0) return -1;
-  (void)mcGetLastError();
+  if (const int err = kernvane_kernels::check_maca_prelaunch(stream))
+    return err;
   const int grid = N * H;
   const bool sd = (stride_cs_dim == 1);
 
@@ -976,19 +980,19 @@ int launch_fast_kda_megakernel_3in1_v2(
     }                                             \
   } while (0)
 
-#define DISPATCH_MK2_ALL(BF16)       \
-  do {                               \
-    if (is_spec) {                   \
-      if (cfg_id == 0)               \
-        DISPATCH_MK2(16, true, BF16);\
-      else                           \
-        DISPATCH_MK2(32, true, BF16);\
-    } else {                         \
-      if (cfg_id == 0)               \
-        DISPATCH_MK2(16, false, BF16);\
-      else                           \
-        DISPATCH_MK2(32, false, BF16);\
-    }                                \
+#define DISPATCH_MK2_ALL(BF16)         \
+  do {                                 \
+    if (is_spec) {                     \
+      if (cfg_id == 0)                 \
+        DISPATCH_MK2(16, true, BF16);  \
+      else                             \
+        DISPATCH_MK2(32, true, BF16);  \
+    } else {                           \
+      if (cfg_id == 0)                 \
+        DISPATCH_MK2(16, false, BF16); \
+      else                             \
+        DISPATCH_MK2(32, false, BF16); \
+    }                                  \
   } while (0)
 
   if (state_is_bf16)
@@ -999,7 +1003,7 @@ int launch_fast_kda_megakernel_3in1_v2(
 #undef DISPATCH_MK2_ALL
 #undef DISPATCH_MK2
 #undef LAUNCH_MK2
-  return (mcGetLastError() == mcSuccess) ? 0 : -3;
+  return static_cast<int>(mcGetLastError());
 }
 
 }  // extern "C"

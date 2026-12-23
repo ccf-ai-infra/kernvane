@@ -705,16 +705,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     else:
                         t_seq = 1
                         valid_shape = num_actual_tokens == n_seqs
-                    if (
-                        valid_shape
-                        and kk.select_kda_decode_mode(
-                            n_seqs,
-                            self.local_num_heads,
-                            t_seq,
-                            state_dtype=recurrent_state.dtype,
-                        )
-                        is not None
-                    ):
+                    # The package owns dtype/shape selection. Its stable try API
+                    # rejects BF16 on older packages without touching state.
+                    if valid_shape and hasattr(kk, "try_kda_decode_fused"):
                         if pure_spec:
                             assert spec_state_indices_tensor is not None
                             assert spec_query_start_loc is not None
