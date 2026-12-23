@@ -24,6 +24,7 @@
 > [Issue #72](https://github.com/ccf-ai-infra/kernvane/issues/72) 报告的单卡 Qwen4 数据（489K 冷 Prefill 28.99 s、32 并发峰值 1,134.2 tokens/s 等）是项目参考基线，不是本教程环境的实测成绩。本教程的目标是让系统能回答第一个问题；想了解项目原理可看 [对 Kernvane 的介绍](./README.md#about) 和 [技术原理解释](./explanation-kernvane.md)。
 
 <a id="phase-0"></a>
+
 ## Phase 0 · 准备 C550 容器并连接（已有容器可跳过）
 
 **如果你已经有可用的 C550 容器和连接方式（Web 终端、SSH、VS Code Remote 等），直接跳过本节，从 Phase 1 开始。**
@@ -52,6 +53,7 @@
 4. 遇到 `Permission denied` 时核对实例、完整用户名和密码；出现主机密钥变更或 `bad signature` 警告时，先和平台确认主机身份。详细操作请参阅[模力方舟容器准备与连接指南](./moark-container-setup.md)。
 
 <a id="phase-1"></a>
+
 ## Phase 1 · 检查设备、源码和权重需求
 
 ### 1.1 确认容器里的 GPU 与基础环境
@@ -150,6 +152,7 @@ free -h
 本次 `/dev/shm` 为 16 GiB，CPU 内存 256 GiB。
 
 <a id="phase-2"></a>
+
 ## Phase 2 · 创建 PyTorch 环境并验证 GPU
 
 ### 2.1 创建独立虚拟环境并安装沐曦版 PyTorch
@@ -226,6 +229,7 @@ export TORCH_CUDA_ARCH_LIST=8.0
 `LD_LIBRARY_PATH` 让 Python 和构建产物找到沐曦运行时库（例如 `libmpi.so.40`）；`CUDA_HOME`、`cmake_maca` 路径和 `TORCH_CUDA_ARCH_LIST` 是 Phase 3/4 构建所需的环境；非交互脚本不会自动执行 `~/.bashrc`，所以脚本中也要显式导出。
 
 <a id="phase-3"></a>
+
 ## Phase 3 · 让 CMake 找到沐曦版 PyTorch 和工具链
 
 ### 3.1 为什么需要兼容层
@@ -376,6 +380,7 @@ which cmake_maca
 ```
 
 <a id="phase-4"></a>
+
 ## Phase 4 · 构建 Kernvane、安装依赖与准备权重
 
 ### 4.1 构建三个 wheel
@@ -731,12 +736,13 @@ tokenizer_mode: qwen4
 quant: compressed-tensors
 ```
 
-> 这个 `model_type` 改写只是当前版本（transformers 5.20.2 + Kernvane `0f80501`）的兼容做法。以后 Kernvane 或 transformers 原生支持 `qwen4_moe` 后，应优先使用官方配置方式。
+说明：这个 `model_type` 改写只是当前版本（transformers 5.20.2 + Kernvane `0f80501`）的兼容做法。以后 Kernvane 或 transformers 原生支持 `qwen4_moe` 后，应优先使用官方配置方式。
 
 > [!WARNING]
 > 后面的启动命令使用 `--trust-remote-code`。transformers/vLLM 会执行模型目录中的自定义 Python 代码（tokenizer/processor 等）；只对来源可信、并且已经核对文件列表和索引哈希的模型目录开启，不要把模型路径指向来源不明的目录。
 
 <a id="phase-5"></a>
+
 ## Phase 5 · 启动单卡 Qwen4 服务
 
 先启动资源占用较小、最容易验证的配置：长度 4480、单并发、不启用 CPU KV Offload 和 MTP。第一条请求验证通过后，再按 [How-to Guide 的完整基线章节](./how-to-qwen4-c550.md#full-baseline) 决定是否开启完整配置。
@@ -842,6 +848,7 @@ http=200
 `/v1/models` 返回的 `id` 就是后面请求中要填的 `model` 名称。
 
 <a id="phase-6"></a>
+
 ## Phase 6 · 发送第一条推理请求并验证回答
 
 以下操作在 Phase 5 的简化配置上完成并已验证成功。
@@ -936,6 +943,7 @@ print(response.choices[0].message.content)
 > 使用云端 GPU 时，请在同一个容器内运行上面的 Python 示例。如果希望从本地电脑访问服务，可以使用 SSH 端口转发。
 
 <a id="faq"></a>
+
 ## 常见问题
 
 完成上面的首次请求后，如果遇到问题，可以按下表定位：
@@ -949,6 +957,7 @@ print(response.choices[0].message.content)
 | 为什么需要专用 C550 kernel、CPU KV Offload 难在哪里 | [Kernvane 的主要创新与突破难点](./explanation-kernvane.md#innovation) |
 
 <a id="acceptance"></a>
+
 ## 验收清单
 
 | 检查项 | 验收标准 | 本次状态 |

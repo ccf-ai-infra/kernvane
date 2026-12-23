@@ -13,6 +13,7 @@ Kernvane 是基于 vLLM、面向沐曦 GPU 优化的大模型推理项目。通�
 **[开始部署 →](./tutorial-qwen4-c550.md)**　·　[配置与排错](./how-to-qwen4-c550.md)　·　[技术原理](./explanation-kernvane.md)
 
 <a id="about"></a>
+
 ## 认识 Kernvane
 
 Kernvane 将 vLLM 推理引擎、MetaX 后端与 GPU 算子集成在统一的版本体系中：
@@ -99,8 +100,7 @@ Tutorial 中使用 `curl` 请求 `/v1/chat/completions`，本次实际得到的�
 > [!IMPORTANT]
 > 本教程使用 INT8 权重。公开的完整 BF16 权重约 113.6 GB（仅 MoE experts 就约 64.4 GB），无法直接放进单卡 64 GiB 显存，不能沿用本配置。
 
-> [!WARNING]
-> 请勿直接覆盖镜像中已有的 MACA SDK 和 PyTorch 环境。本教程使用独立 venv 和仓库外的兼容配置；修改依赖或 SDK 前先确认可以回滚。
+**环境隔离提醒**：请勿直接覆盖镜像中已有的 MACA SDK 和 PyTorch 环境。本教程使用独立 venv 和仓库外的兼容配置；修改依赖或 SDK 前先确认可以回滚。
 
 ## 开始部署
 

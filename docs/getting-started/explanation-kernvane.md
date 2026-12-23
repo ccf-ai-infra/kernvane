@@ -14,6 +14,7 @@
 | [资料依据与边界](#boundary) | 本文哪些内容来自项目文档，哪些是本次环境实测？ |
 
 <a id="why"></a>
+
 ## Kernvane 是什么、为什么存在
 
 在大模型推理中，请求分为两个阶段：
@@ -35,6 +36,7 @@ Kernvane 的目标是在沐曦（MetaX）GPU（尤其是 C550）上把这两个�
 - 让 Qwen4 这类新架构能在单卡 64 GiB 显存下运行，并在长上下文和并发场景下保持可用性能。
 
 <a id="architecture"></a>
+
 ## 整体架构与版本组织
 
 ### 三个包，同一个提交
@@ -66,13 +68,14 @@ Kernvane 的目标是在沐曦（MetaX）GPU（尤其是 C550）上把这两个�
 - `packages/kernvane-kernels/`：按 DeepGEMM/FlashInfer 风格组织的独立算子库，具有自己的运行时、JIT/预编译加载器、安全契约和 shape 路由策略，尽量不依赖 vLLM，方便 SGLang、独立 PyTorch 脚本和其他下游复用。
 
 <a id="innovation"></a>
+
 ## 主要创新与突破技术难点
 
 下面这些内容主要依据仓库 `docs/developing/` 中的项目文档和 [Issue #72](https://github.com/ccf-ai-infra/kernvane/issues/72)。它们是项目/团队记录的设计与优化结果；本次教程环境只实测了部署到第一条请求的链路，没有重新验证全部性能数字。
 
 ### 1. 面向 C550 的 native kernel 组合与严格 fallback
 
-沐曦 C550（`xcore1000` / `xcore1500`、wave64、约 104 APs、64 GiB HBM）上，很多通用算子并不能自动跑到硬件 roofline。Kernvane 的思路不是盲目重写所有算子，而是按“硬件 roofline + 实测收益 + 安全边界”筛选出一组真正值得的 native kernel，并为每个算子设置严格的 shape/类型 guard；不满足条件时回退到供应商库（如 `mcblas`、`mctlassEx`）或 Triton 路径。
+沐曦 C550（`xcore1000`、wave64、约 104 APs、64 GiB HBM）上，很多通用算子并不能自动跑到硬件 roofline。Kernvane 的思路不是盲目重写所有算子，而是按“硬件 roofline + 实测收益 + 安全边界”筛选出一组真正值得的 native kernel，并为每个算子设置严格的 shape/类型 guard；不满足条件时回退到供应商库（如 `mcblas`、`mctlassEx`）或 Triton 路径。
 
 项目文档中记录的典型优化包括：
 
@@ -147,6 +150,7 @@ Kernvane 强调区分：
 `docs/developing/production_serving_benchmark.md` 和 `serve_profiles.md` 定义了对比流程、指标口径和多种 profile；这也是为什么不能把不同模型、卡数、输入长度、精度甚至缓存状态下的数字直接横向比较。
 
 <a id="difficulty"></a>
+
 ## 为什么这些工作在 C550 上很难
 
 | 层面 | 难点 |
@@ -159,6 +163,7 @@ Kernvane 强调区分：
 | 可复现性 | 项目迭代快，模型权重命名/配置格式、transformers 支持、环境变量、Kernvane 提交都可能造成“同一份命令在不同时间跑出不同结果” |
 
 <a id="terms"></a>
+
 ## 关键术语速查
 
 | 术语 | 含义 |
@@ -176,14 +181,15 @@ Kernvane 强调区分：
 | Native CPU KV Offload | 把部分 KV cache 放到主机内存并通过锁页 DMA 与 GPU 交换 |
 
 <a id="boundary"></a>
+
 ## 资料依据与边界
 
 - 项目设计、算子收益、负向证明、profile 和测量方法主要来自仓库文档：
-  - [Kernvane 栈说明](../developing/kernvane_stack.md)
-  - [C550 优化指南](../developing/metax_c550_optimization_guide.md)
-  - [Kernvane kernels RFC](../developing/kernvane_kernels_rfc.md)
-  - [C550 kernel 安全指南](../developing/metax_c550_kernel_safety.md)
-  - [生产服务基准方法](../developing/production_serving_benchmark.md)
-  - [Serve profiles](../developing/serve_profiles.md)
+    - [Kernvane 栈说明](../developing/kernvane_stack.md)
+    - [C550 优化指南](../developing/metax_c550_optimization_guide.md)
+    - [Kernvane kernels RFC](../developing/kernvane_kernels_rfc.md)
+    - [C550 kernel 安全指南](../developing/metax_c550_kernel_safety.md)
+    - [生产服务基准方法](../developing/production_serving_benchmark.md)
+    - [Serve profiles](../developing/serve_profiles.md)
 - Qwen4 单卡基线数据引用自 [Issue #72](https://github.com/ccf-ai-infra/kernvane/issues/72)，其运行环境（MACA `3.10.3.x` / Torch `2.13.0+metax3.10.3.3`、内部 `Qwen4-35B-A3B-Apsara-INT8-MTP1207-exp` 权重、48 档 CUDAGraph）与本次教程环境（MACA `3.9.0.31` / Torch `2.13.0+metax3.10.1.3`、ModelScope `Apsara-Stack/Qwen4-35B-A3B-INT8` 权重）不同。
 - 本次教程在目标容器上实际验证的是：构建、依赖安装、权重下载与 config 适配、简化配置服务启动与第一条请求成功；完整 `#72` 配置只验证到启动和 `/health` 200，没有在本文环境复测性能数字。

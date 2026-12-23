@@ -21,6 +21,7 @@
 - 当前终端能执行 `mx-smi`，并且知道当前服务的端口（本页以 `18000` 为例）。
 
 <a id="full-baseline"></a>
+
 ## 如何启用 Issue #72 的完整单卡基线配置
 
 ### 目标
@@ -185,6 +186,7 @@ curl -sS -m 10 http://127.0.0.1:18000/v1/models
 **与 Issue #72 的已知差异：** 本次没有指定 #72 的 48 档 CUDAGraph sizes，默认使用更多 graph capture 档位，因此本次 KV 容量为 `7.66 GiB / 913,329 tokens`，与 #72 报告的 `7.32 GiB / 1,135,594 tokens` 有差异；另外本次 SDK/Torch 版本和权重目录也与 #72 不同。不要直接把两组容量或性能数字当作等价对比。
 
 <a id="config-adapt"></a>
+
 ## 如何适配当前 Kernvane 无法直接识别的模型配置
 
 ### 现象
@@ -242,6 +244,7 @@ PY
 > 该适配依赖当前 transformers 版本（5.20.2）和 Kernvane 的 Qwen4Exp 路径。升级 Kernvane 或 transformers 后可能不再需要，优先使用官方原生支持。
 
 <a id="troubleshooting"></a>
+
 ## 如何排查常见启动错误
 
 ### 通用排查顺序
@@ -274,6 +277,7 @@ PY
 | 请求超时/模型名错误 | 请求里的 `model` 不等于 `/v1/models` 的 `id`，或服务未就绪 | 先用 `/health` 和 `/v1/models` 确认服务和模型名；再检查客户端超时设置 |
 
 <a id="lifecycle"></a>
+
 ## 如何停止、重启、清理和升级服务
 
 ### 停止当前服务
