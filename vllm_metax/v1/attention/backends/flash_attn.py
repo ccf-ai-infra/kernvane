@@ -55,6 +55,7 @@ from vllm_metax.v1.attention.ops.gqa_kv_mx_k8v4 import (
     forward_mx_gqa_k8v4,
     is_mx_gqa_k8v4_enabled,
     mx_gqa_k8v4_slot_bytes,
+    validate_mx_gqa_semantics,
 )
 from vllm_metax.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
@@ -308,6 +309,8 @@ class FlashAttentionMetadata:
     split_prefill_block_table: torch.Tensor | None
     # [split_prefill_num_reqs + 1], cumulative full KV lengths.
     split_prefill_cu_seqlens_k: torch.Tensor | None
+    mx_prefill_offsets: tuple[list[int], list[int]] | None = None
+    mx_uniform_decode: bool = False
     # \------------------------- Metax Modification -------------------------/
 
     # For GQA DCP
@@ -965,7 +968,31 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 "break FULL CUDA graph replay; allocate the buffer as int32."
             )
 
+        mx_prefill_offsets = None
+        mx_uniform_decode = False
+        if is_mx_gqa_k8v4_enabled():
+            # Only prefill rows have exact CPU KV lengths under async MTP.
+            # Never route a variable decode by dividing total tokens by requests.
+            q_cpu = common_attn_metadata.query_start_loc_cpu
+            if split_decode_num_reqs:
+                dec = q_cpu[: split_decode_num_reqs + 1].tolist()
+                width, rem = divmod(split_decode_num_tokens, split_decode_num_reqs)
+                mx_uniform_decode = rem == 0 and all(
+                    dec[i + 1] - dec[i] == width for i in range(split_decode_num_reqs)
+                )
+            kv_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+            if split_prefill_num_reqs and kv_cpu is not None:
+                from itertools import accumulate
+
+                q_off = q_cpu[split_decode_num_reqs : num_reqs + 1].tolist()
+                k_lens = kv_cpu[split_decode_num_reqs:num_reqs].tolist()
+                mx_prefill_offsets = (
+                    [v - q_off[0] for v in q_off],
+                    list(accumulate(k_lens, initial=0)),
+                )
         attn_metadata = FlashAttentionMetadata(
+            mx_prefill_offsets=mx_prefill_offsets,
+            mx_uniform_decode=mx_uniform_decode,
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
             query_start_loc=query_start_loc,
@@ -1144,7 +1171,21 @@ class FlashAttentionImpl(AttentionImpl):
             and kv_cache_dtype in ("auto", "bfloat16")
             and attn_type == AttentionType.DECODER
         )
+        # A BF16 fallback cannot reinterpret an already packed allocation.
+        # Reject unsupported semantics at construction, before KV planning.
+        if self._use_mx_gqa_k8v4:
+            validate_mx_gqa_semantics(logits_soft_cap, alibi_slopes, sinks)
         vllm_config = get_current_vllm_config_or_none()
+        if (
+            self._use_mx_gqa_k8v4
+            and vllm_config is not None
+            and (
+                vllm_config.model_config.dtype != torch.bfloat16
+                or vllm_config.parallel_config.decode_context_parallel_size != 1
+                or vllm_config.parallel_config.prefill_context_parallel_size != 1
+            )
+        ):
+            raise ValueError("MX-GQA-K8V4 requires BF16 and no context parallelism")
         uses_kv_cache = attn_type not in (
             AttentionType.ENCODER,
             AttentionType.ENCODER_ONLY,
