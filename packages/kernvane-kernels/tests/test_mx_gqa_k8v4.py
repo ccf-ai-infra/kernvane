@@ -12,6 +12,7 @@ import torch
 from kernvane_kernels.ops.mx_gqa_k8v4 import (
     mx_gqa_k8v4_dequant_kv,
     mx_gqa_k8v4_paged_decode,
+    mx_gqa_k8v4_paged_qpack,
     mx_gqa_k8v4_slot_bytes,
     mx_gqa_k8v4_write,
 )
@@ -332,3 +333,159 @@ def test_v_only_bf16_shield_accuracy_and_cudagraph(head_dim: int):
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(out_g, out)
+
+
+@pytest.mark.parametrize("head_dim,num_heads,num_kv_heads", [
+    (128, 8, 8),    # G=1, Q_PACK=16
+    (128, 16, 8),   # G=2, Q_PACK=8
+    (128, 32, 8),   # G=4, Q_PACK=4
+    (128, 32, 4),   # G=8, Q_PACK=2
+    (256, 16, 8),   # D=256, G=2, Q_PACK=8
+    (256, 16, 4),   # D=256, G=4, Q_PACK=4
+])
+@pytest.mark.parametrize("q_len,num_splits", [(2, 1), (5, 4), (9, 16)])
+def test_paged_qpack_corner_cases(
+    head_dim: int, num_heads: int, num_kv_heads: int, q_len: int, num_splits: int
+):
+    """Verify QPack across pref=0, odd Q_LEN, scrambled block_table, Split-K=16, NaN-poisoned out."""
+    torch.manual_seed(2026)
+    device = torch.device("cuda")
+    block_size = 16
+    # Mix of pref=0 (cold), tiny prefix, non-multiple of 16, and long prefix
+    prefix_list = [0, 7, 31, 259]
+    B = len(prefix_list)
+    seq_lens = [p + q_len for p in prefix_list]
+    total_k = sum(seq_lens)
+    num_blocks = 128
+    slot_bytes = mx_gqa_k8v4_slot_bytes(head_dim)
+    kv_cache = torch.zeros(
+        (num_blocks, block_size, num_kv_heads, slot_bytes),
+        dtype=torch.uint8,
+        device=device,
+    )
+
+    k = torch.randn((total_k, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    v = torch.randn((total_k, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+    q = torch.randn((B * q_len, num_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.5
+
+    perm = torch.randperm(num_blocks, device=device, dtype=torch.int32)
+    max_blks = 32
+    block_table = torch.zeros((B, max_blks), dtype=torch.int32, device=device)
+    slots = []
+    cu = [0]
+    blk_cursor = 0
+    for r, L in enumerate(seq_lens):
+        n_b = (L + block_size - 1) // block_size
+        for bi in range(n_b):
+            phys = int(perm[blk_cursor].item())
+            blk_cursor += 1
+            block_table[r, bi] = phys
+            for off in range(min(block_size, L - bi * block_size)):
+                slots.append(phys * block_size + off)
+        cu.append(cu[-1] + L)
+
+    mx_gqa_k8v4_write(k, v, kv_cache, torch.tensor(slots, dtype=torch.int64, device=device))
+    cu_k = torch.tensor(cu, dtype=torch.int32, device=device)
+    k_dq, v_dq = mx_gqa_k8v4_dequant_kv(kv_cache, block_table, cu_k, total_k, head_dim)
+
+    scale = 1.0 / math.sqrt(head_dim)
+    prefix_t = torch.tensor(prefix_list, dtype=torch.int32, device=device)
+    # Poison output with NaN to prove every single active element is overwritten cleanly
+    out = torch.full((B * q_len, num_heads, head_dim), float("nan"), dtype=torch.bfloat16, device=device)
+    mx_gqa_k8v4_paged_qpack(
+        q, kv_cache, block_table, prefix_t, q_len, scale, out=out, num_splits=num_splits
+    )
+    assert torch.isfinite(out).all(), "QPack produced non-finite values!"
+
+    for r in range(B):
+        s0, s1 = cu[r], cu[r + 1]
+        kr, vr = k_dq[s0:s1], v_dq[s0:s1]
+        for qi in range(q_len):
+            clen = prefix_list[r] + qi + 1
+            ref_i = _ref_gqa_attn(
+                q[r * q_len + qi : r * q_len + qi + 1], kr[:clen], vr[:clen], [0, clen], scale
+            )
+            diff = (out[r * q_len + qi : r * q_len + qi + 1].float() - ref_i.float()).abs().max().item()
+            assert diff < 2.0e-2, f"QPack diff={diff} (D={head_dim}, G={num_heads//num_kv_heads}, r={r}, qi={qi}, splits={num_splits})"
+
+
+def test_dequant_kv_sliding_window_trim():
+    """Verify req_win_start trimmed dequant matches full-dequant tail bit-for-bit across mixed lengths."""
+    torch.manual_seed(314)
+    device = torch.device("cuda")
+    head_dim, num_kv_heads, block_size = 128, 4, 16
+    slot_bytes = mx_gqa_k8v4_slot_bytes(head_dim)
+    seq_lens = [31, 64, 195]  # spans < W, == W, > W for W=64
+    win_len = 64
+    q_lens = [1, 8, 13]
+    total_k = sum(seq_lens)
+    num_blocks = 32
+    kv_cache = torch.zeros((num_blocks, block_size, num_kv_heads, slot_bytes), dtype=torch.uint8, device=device)
+
+    k = torch.randn((total_k, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v = torch.randn((total_k, num_kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    perm = torch.randperm(num_blocks, device=device, dtype=torch.int32)
+    block_table = torch.zeros((len(seq_lens), 16), dtype=torch.int32, device=device)
+    slots, cu = [], [0]
+    blk_cursor = 0
+    for r, L in enumerate(seq_lens):
+        for bi in range((L + block_size - 1) // block_size):
+            phys = int(perm[blk_cursor].item())
+            blk_cursor += 1
+            block_table[r, bi] = phys
+            for off in range(min(block_size, L - bi * block_size)):
+                slots.append(phys * block_size + off)
+        cu.append(cu[-1] + L)
+
+    mx_gqa_k8v4_write(k, v, kv_cache, torch.tensor(slots, dtype=torch.int64, device=device))
+    cu_full = torch.tensor(cu, dtype=torch.int32, device=device)
+    k_full, v_full = mx_gqa_k8v4_dequant_kv(kv_cache, block_table, cu_full, total_k, head_dim)
+
+    win_starts = []
+    cu_win = [0]
+    for L, ql in zip(seq_lens, q_lens):
+        keep = min(L, win_len + ql - 1)
+        win_starts.append(L - keep)
+        cu_win.append(cu_win[-1] + keep)
+    k_sw, v_sw = mx_gqa_k8v4_dequant_kv(
+        kv_cache,
+        block_table,
+        torch.tensor(cu_win, dtype=torch.int32, device=device),
+        cu_win[-1],
+        head_dim,
+        req_win_start=torch.tensor(win_starts, dtype=torch.int32, device=device),
+    )
+
+    for r in range(len(seq_lens)):
+        ws = win_starts[r]
+        s0_f, s1_f = cu[r] + ws, cu[r + 1]
+        s0_w, s1_w = cu_win[r], cu_win[r + 1]
+        assert torch.equal(k_sw[s0_w:s1_w], k_full[s0_f:s1_f])
+        assert torch.equal(v_sw[s0_w:s1_w], v_full[s0_f:s1_f])
+
+
+def test_write_strided_and_negative_slot_skip():
+    """Verify vectorized write handles fused QKV slices (strided) and slot_mapping == -1."""
+    torch.manual_seed(55)
+    device = torch.device("cuda")
+    T, H_q, H_kv, D, block_size = 35, 16, 4, 128, 16
+    slot_bytes = mx_gqa_k8v4_slot_bytes(D)
+    kv_cache = torch.zeros((8, block_size, H_kv, slot_bytes), dtype=torch.uint8, device=device)
+    qkv = torch.randn((T, H_q + 2 * H_kv, D), dtype=torch.bfloat16, device=device)
+    k = qkv[:, H_q : H_q + H_kv, :]
+    v = qkv[:, H_q + H_kv :, :]
+    slots = torch.arange(T, dtype=torch.int64, device=device)
+    slots[3] = -1
+    slots[19] = -1
+    mx_gqa_k8v4_write(k, v, kv_cache, slots)
+    # Skipped slots must remain zeroed
+    assert torch.all(kv_cache[0, 3] == 0)
+    assert torch.all(kv_cache[1, 3] == 0)
+    # Valid slot 18 must roundtrip accurately
+    bt = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=device)
+    k_dq, v_dq = mx_gqa_k8v4_dequant_kv(
+        kv_cache, bt, torch.tensor([0, 19], dtype=torch.int32, device=device), 19, D
+    )
+    k_ref, v_ref = _ref_quant_dequant_k8v4(k[:19].contiguous(), v[:19].contiguous())
+    assert torch.equal(k_dq[18], k_ref[18])
+    assert torch.equal(v_dq[18], v_ref[18])

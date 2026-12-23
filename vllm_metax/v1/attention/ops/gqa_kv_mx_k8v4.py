@@ -35,6 +35,40 @@ _CONTINUATION_DECODE_MAX_Q = 64  # Hard cap when using adaptive continuation rou
 _C550_NUM_CUS = 104.0
 
 
+def _detect_uniform_qpack(
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    has_shield: bool,
+) -> tuple[int, list[int]] | None:
+    """Return (uniform_q_len, prefix_lens_list) if slice qualifies for M=16 QPack."""
+    if has_shield or head_dim not in (128, 256):
+        return None
+    if num_kv_heads <= 0 or num_heads % num_kv_heads != 0:
+        return None
+    g_ratio = num_heads // num_kv_heads
+    if g_ratio not in (1, 2, 4, 8):
+        return None
+    cu_q = cu_seqlens_q.cpu().tolist()
+    cu_k = cu_seqlens_k.cpu().tolist()
+    num_reqs = len(cu_q) - 1
+    if num_reqs <= 0:
+        return None
+    q0 = cu_q[1] - cu_q[0]
+    if q0 < 2:
+        return None
+    pref: list[int] = []
+    for r in range(num_reqs):
+        ql = cu_q[r + 1] - cu_q[r]
+        kl = cu_k[r + 1] - cu_k[r]
+        if ql != q0 or kl < ql:
+            return None
+        pref.append(kl - ql)
+    return q0, pref
+
+
 def _should_use_fused_continuation(
     cu_seqlens_q: torch.Tensor,
     cu_seqlens_k: torch.Tensor,
@@ -45,6 +79,8 @@ def _should_use_fused_continuation(
     max_query_len: int,
     win_len: int,
     device: torch.device,
+    *,
+    has_shield: bool = False,
 ) -> bool:
     """First-principles physics router choosing Fused K8V4 vs Dequant+FA2.
 
@@ -56,8 +92,12 @@ def _should_use_fused_continuation(
         attention (where Fused natively skips out-of-window blocks).
       - Active concurrency B_eff = total_k / max(k_i) models straggler CU
         occupancy when vendor FA2 disables Split-K for B >= 2, q >= 16.
-      - Temp-HBM OOM guard: if materializing contiguous BF16 K+V exceeds
-        available free+reclaimable HBM, stay on zero-temp Fused K8V4.
+      - Temp-HBM OOM guard: if materializing contiguous BF16 K+V (trimmed to
+        the active sliding window when win_len > 0) exceeds available
+        free+reclaimable HBM, stay on zero-temp Fused K8V4.
+      - QPack bonus: when uniform q >= 2 packs into M=16 empty MMA rows
+        (G in {1, 2, 4, 8}, no V-Shield), fused QPack beats 1.36 TB/s Deq+FA2
+        up to q=16 (G<=2), q=12 (G=4), q=8 (G=8).
     """
     override = os.environ.get(_CONT_MAX_Q_ENV, "").strip()
     if override:
@@ -65,17 +105,6 @@ def _should_use_fused_continuation(
             return max_query_len <= int(override)
         except ValueError:
             pass
-
-    # Temp-HBM safety guard: Deq+FA2 allocates total_k * H_kv * D * 4 bytes.
-    need_deq_bytes = total_k * num_kv_heads * head_dim * 4
-    if need_deq_bytes >= (512 << 20):
-        free_b, _ = torch.cuda.mem_get_info(device)
-        reclaim_b = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-        if free_b + reclaim_b < need_deq_bytes + (256 << 20):
-            return True
-
-    if max_query_len > _CONTINUATION_DECODE_MAX_Q and win_len <= 0:
-        return False
 
     cu_q = cu_seqlens_q.cpu().tolist()
     cu_k = cu_seqlens_k.cpu().tolist()
@@ -85,16 +114,47 @@ def _should_use_fused_continuation(
 
     max_k = 1
     weighted_q_num = 0.0
+    total_deq_k = 0
+    uniform_q = cu_q[1] - cu_q[0]
+    is_uniform_q = uniform_q >= 2
     for r in range(num_reqs):
         ql = cu_q[r + 1] - cu_q[r]
         kl = cu_k[r + 1] - cu_k[r]
+        if ql != uniform_q or kl < ql:
+            is_uniform_q = False
         if kl > max_k:
             max_k = kl
         eff_k = min(kl, win_len) if win_len > 0 else kl
+        deq_k = min(kl, win_len + ql - 1) if win_len > 0 else kl
+        total_deq_k += deq_k
         weighted_q_num += float(ql) * float(eff_k)
-    q_eff = weighted_q_num / float(total_k)
+
+    # Temp-HBM safety guard (accounts for sliding-window trimmed dequant size)
+    need_deq_bytes = total_deq_k * num_kv_heads * head_dim * 4
+    if need_deq_bytes >= (512 << 20):
+        free_b, _ = torch.cuda.mem_get_info(device)
+        reclaim_b = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        if free_b + reclaim_b < need_deq_bytes + (256 << 20):
+            return True
 
     g_ratio = max(1, num_heads // max(1, num_kv_heads))
+    if (
+        is_uniform_q
+        and not has_shield
+        and head_dim in (128, 256)
+        and g_ratio in (1, 2, 4, 8)
+    ):
+        qpack_cap = {1: 16, 2: 16, 4: 12, 8: 8}[g_ratio]
+        if head_dim == 256:
+            qpack_cap = min(qpack_cap, 12)
+        if uniform_q <= qpack_cap and total_deq_k >= 256:
+            return True
+
+    if max_query_len > _CONTINUATION_DECODE_MAX_Q and win_len <= 0:
+        return False
+
+    q_eff = weighted_q_num / float(max(1, total_deq_k if win_len > 0 else total_k))
+
     # Steady-state saturated threshold calibrated for 1.1-1.36 TB/s vectorized uint4 dequant_kv
     base = 6.0 if head_dim == 256 else (4.5 if g_ratio >= 8 else (2.0 if g_ratio == 1 else 2.5))
 
@@ -357,6 +417,81 @@ def _decode_mx_gqa_k8v4(
     )
 
 
+def _qpack_mx_gqa_k8v4(
+    q: torch.Tensor,
+    kv_u8: torch.Tensor,
+    block_table: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    q_len: int,
+    scale: float,
+    out: torch.Tensor,
+    sliding_window: int = -1,
+) -> None:
+    from kernvane_kernels.ops.mx_gqa_k8v4 import (
+        choose_gqa_qpack_num_splits,
+        mx_gqa_k8v4_paged_qpack,
+    )
+
+    total_q, num_heads, head_dim = q.shape
+    num_kv_heads = kv_u8.shape[2]
+    num_reqs = total_q // q_len
+    num_splits = choose_gqa_qpack_num_splits(num_reqs, q_len, num_heads, num_kv_heads)
+    po = plse = None
+    if num_splits > 1:
+        po, plse = _get_splitk_scratch(q.device, total_q, num_heads, num_splits, head_dim)
+    mx_gqa_k8v4_paged_qpack(
+        q=q,
+        kv_cache=kv_u8,
+        block_table=block_table,
+        prefix_lens=prefix_lens,
+        q_len=q_len,
+        softmax_scale=scale,
+        out=out,
+        sliding_window=sliding_window,
+        num_splits=num_splits,
+        partial_o=po,
+        partial_lse=plse,
+    )
+
+
+def _build_sw_trimmed_dequant_meta(
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    win_len: int,
+) -> tuple[torch.Tensor, torch.Tensor, int, int] | None:
+    """Compute sliding-window trimmed (cu_k_win, req_win_start, total_win_k, max_win_k).
+
+    Returns None if trimming saves nothing (every request fits inside win_len + ql - 1).
+    """
+    cu_q = cu_seqlens_q.cpu().tolist()
+    cu_k = cu_seqlens_k.cpu().tolist()
+    num_reqs = len(cu_q) - 1
+    win_starts: list[int] = []
+    cu_win: list[int] = [0]
+    max_win_k = 0
+    saved_any = False
+    for r in range(num_reqs):
+        ql = cu_q[r + 1] - cu_q[r]
+        kl = cu_k[r + 1] - cu_k[r]
+        keep = min(kl, win_len + ql - 1)
+        ws = kl - keep
+        if ws > 0:
+            saved_any = True
+        win_starts.append(ws)
+        cu_win.append(cu_win[-1] + keep)
+        if keep > max_win_k:
+            max_win_k = keep
+    if not saved_any:
+        return None
+    dev = cu_seqlens_k.device
+    return (
+        torch.tensor(cu_win, dtype=torch.int32, device=dev),
+        torch.tensor(win_starts, dtype=torch.int32, device=dev),
+        cu_win[-1],
+        max_win_k,
+    )
+
+
 def _build_continuation_q_meta(
     cu_seqlens_q: torch.Tensor,
     cu_seqlens_k: torch.Tensor,
@@ -501,19 +636,49 @@ def forward_mx_gqa_k8v4(
             cu_k = torch.nn.functional.pad(seq_l, (1, 0), value=0).cumsum(
                 dim=0, dtype=torch.int32
             )
-            q_req_ids, q_ctx_lens = _build_continuation_q_meta(cu_q, cu_k, n_dec_toks)
-            _decode_mx_gqa_k8v4(
-                q=query[:n_dec_toks],
-                kv_u8=kv_u8,
-                block_table=attn_metadata.split_decode_block_table,
-                seq_lens=seq_l,
-                scale=scale,
-                out=output[:n_dec_toks],
-                sliding_window=win_len,
-                q_req_ids=q_req_ids,
-                q_ctx_lens=q_ctx_lens,
-                shield=shield,
-            )
+            num_heads = query.shape[1]
+            num_kv_heads = kv_u8.shape[2]
+            g_ratio = num_heads // num_kv_heads if num_kv_heads > 0 else 0
+            # Uniform MTP speculative decode (q_len >= 2) -> M=16 QPack (CUDAGraph-safe!)
+            if (
+                attn_metadata.split_decode_bucket_req_bounds is None
+                and causal is True
+                and logits_soft_cap == 0
+                and alibi_slopes is None
+                and sinks is None
+                and shield is None
+                and head_dim in (128, 256)
+                and g_ratio in (1, 2, 4, 8)
+                and n_dec_toks > n_dec_reqs
+                and (n_dec_toks % n_dec_reqs) == 0
+            ):
+                q_len_dec = n_dec_toks // n_dec_reqs
+                # Padded dummy slots have seq_l == 0 -> negative prefix_lens -> cleanly zeroed in QPack
+                prefix_lens = seq_l - q_len_dec
+                _qpack_mx_gqa_k8v4(
+                    q=query[:n_dec_toks],
+                    kv_u8=kv_u8,
+                    block_table=attn_metadata.split_decode_block_table,
+                    prefix_lens=prefix_lens,
+                    q_len=q_len_dec,
+                    scale=scale,
+                    out=output[:n_dec_toks],
+                    sliding_window=win_len,
+                )
+            else:
+                q_req_ids, q_ctx_lens = _build_continuation_q_meta(cu_q, cu_k, n_dec_toks)
+                _decode_mx_gqa_k8v4(
+                    q=query[:n_dec_toks],
+                    kv_u8=kv_u8,
+                    block_table=attn_metadata.split_decode_block_table,
+                    seq_lens=seq_l,
+                    scale=scale,
+                    out=output[:n_dec_toks],
+                    sliding_window=win_len,
+                    q_req_ids=q_req_ids,
+                    q_ctx_lens=q_ctx_lens,
+                    shield=shield,
+                )
 
     # 2. Prefill slice (cold prefill -> direct BF16 FA2; small continuation -> fused K8V4;
     #    large chunked continuation -> dequant K8V4 + BF16 FA2)
@@ -568,28 +733,57 @@ def forward_mx_gqa_k8v4(
                 max_query_len=attn_metadata.max_query_len,
                 win_len=win_len,
                 device=query.device,
+                has_shield=(shield is not None),
             )
         ):
-            q_req_ids, q_ctx_lens = _build_continuation_q_meta(cu_q, cu_k, n_pref_toks)
-            _decode_mx_gqa_k8v4(
-                q=q_p,
-                kv_u8=kv_u8,
-                block_table=attn_metadata.split_prefill_block_table,
-                seq_lens=attn_metadata.seq_lens[n_dec_reqs:],
-                scale=scale,
-                out=out_p,
-                sliding_window=win_len,
-                q_req_ids=q_req_ids,
-                q_ctx_lens=q_ctx_lens,
-                shield=shield,
+            qpack_info = _detect_uniform_qpack(
+                cu_q, cu_k, query.shape[1], kv_u8.shape[2], head_dim,
+                has_shield=(shield is not None),
             )
+            if qpack_info is not None:
+                q_len_p, pref_list = qpack_info
+                pref_t = torch.tensor(pref_list, dtype=torch.int32, device=query.device)
+                _qpack_mx_gqa_k8v4(
+                    q=q_p,
+                    kv_u8=kv_u8,
+                    block_table=attn_metadata.split_prefill_block_table,
+                    prefix_lens=pref_t,
+                    q_len=q_len_p,
+                    scale=scale,
+                    out=out_p,
+                    sliding_window=win_len,
+                )
+            else:
+                q_req_ids, q_ctx_lens = _build_continuation_q_meta(cu_q, cu_k, n_pref_toks)
+                _decode_mx_gqa_k8v4(
+                    q=q_p,
+                    kv_u8=kv_u8,
+                    block_table=attn_metadata.split_prefill_block_table,
+                    seq_lens=attn_metadata.seq_lens[n_dec_reqs:],
+                    scale=scale,
+                    out=out_p,
+                    sliding_window=win_len,
+                    q_req_ids=q_req_ids,
+                    q_ctx_lens=q_ctx_lens,
+                    shield=shield,
+                )
         else:
+            cu_k_use = cu_k
+            total_k_use = total_k
+            max_k_use = attn_metadata.split_prefill_max_seq_len
+            req_win_start = None
+            if win_len > 0 and causal is True and alibi_slopes is None:
+                sw_meta = _build_sw_trimmed_dequant_meta(cu_q, cu_k, win_len)
+                if sw_meta is not None:
+                    cu_k_use, req_win_start, total_k_use, max_k_use = sw_meta
+
             k_dq, v_dq = mx_gqa_k8v4_dequant_kv(
                 kv_u8,
                 attn_metadata.split_prefill_block_table,
-                cu_k,
-                total_k,
+                cu_k_use,
+                total_k_use,
                 head_dim,
+                req_win_start=req_win_start,
                 blk_to_vshield=shield.blk_to_vshield if shield is not None else None,
                 vshield_pool=shield.vshield_pool if shield is not None else None,
             )
@@ -599,9 +793,9 @@ def forward_mx_gqa_k8v4(
                     k=k_dq,
                     v=v_dq,
                     cu_seqlens_q=cu_q,
-                    cu_seqlens_k=cu_k,
+                    cu_seqlens_k=cu_k_use,
                     max_seqlen_q=attn_metadata.max_query_len,
-                    max_seqlen_k=attn_metadata.split_prefill_max_seq_len,
+                    max_seqlen_k=max_k_use,
                     softmax_scale=scale,
                     causal=causal,
                     alibi_slopes=alibi_slopes,

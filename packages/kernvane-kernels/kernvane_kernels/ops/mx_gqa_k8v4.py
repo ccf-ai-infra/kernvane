@@ -56,6 +56,7 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # kv_cache_ptr
         ctypes.c_void_p,  # block_table_ptr
         ctypes.c_void_p,  # cu_seqlens_k_ptr
+        ctypes.c_void_p,  # req_win_start_ptr (optional)
         ctypes.c_void_p,  # blk_to_vshield_ptr
         ctypes.c_void_p,  # vshield_pool_ptr
         ctypes.c_void_p,  # k_out_ptr
@@ -104,6 +105,35 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # stream_ptr
     ]
     lib.launch_mx_gqa_k8v4_paged_decode.restype = ctypes.c_int
+
+    lib.launch_mx_gqa_k8v4_paged_qpack.argtypes = [
+        ctypes.c_void_p,  # q_ptr
+        ctypes.c_void_p,  # kv_cache_ptr
+        ctypes.c_void_p,  # block_table_ptr
+        ctypes.c_void_p,  # prefix_lens_ptr
+        ctypes.c_void_p,  # partial_o_ptr
+        ctypes.c_void_p,  # partial_lse_ptr
+        ctypes.c_void_p,  # out_ptr
+        ctypes.c_float,   # softmax_scale
+        ctypes.c_int,     # B
+        ctypes.c_int,     # Q_LEN
+        ctypes.c_int,     # num_heads
+        ctypes.c_int,     # num_kv_heads
+        ctypes.c_int,     # head_dim
+        ctypes.c_int,     # num_splits
+        ctypes.c_int,     # sliding_window
+        ctypes.c_int,     # block_table_stride
+        ctypes.c_int,     # block_size
+        ctypes.c_int64,   # q_stride_q
+        ctypes.c_int64,   # q_stride_h
+        ctypes.c_int64,   # out_stride_q
+        ctypes.c_int64,   # out_stride_h
+        ctypes.c_int64,   # cache_stride_block
+        ctypes.c_int64,   # cache_stride_slot
+        ctypes.c_int64,   # cache_stride_head
+        ctypes.c_void_p,  # stream_ptr
+    ]
+    lib.launch_mx_gqa_k8v4_paged_qpack.restype = ctypes.c_int
     return lib
 
 
@@ -216,6 +246,7 @@ def mx_gqa_k8v4_dequant_kv(
     k_out: torch.Tensor | None = None,
     v_out: torch.Tensor | None = None,
     *,
+    req_win_start: torch.Tensor | None = None,
     blk_to_vshield: torch.Tensor | None = None,
     vshield_pool: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -244,6 +275,14 @@ def mx_gqa_k8v4_dequant_kv(
     if not cu_seqlens_k.is_contiguous():
         cu_seqlens_k = cu_seqlens_k.contiguous()
 
+    win_start_ptr = 0
+    if req_win_start is not None:
+        if req_win_start.dtype != torch.int32:
+            req_win_start = req_win_start.to(torch.int32)
+        if not req_win_start.is_contiguous():
+            req_win_start = req_win_start.contiguous()
+        win_start_ptr = req_win_start.data_ptr()
+
     vs_map_ptr = 0
     vs_pool_ptr = 0
     if blk_to_vshield is not None and vshield_pool is not None:
@@ -256,6 +295,7 @@ def mx_gqa_k8v4_dequant_kv(
         kv_cache.data_ptr(),
         block_table.data_ptr(),
         cu_seqlens_k.data_ptr(),
+        win_start_ptr,
         vs_map_ptr,
         vs_pool_ptr,
         k_out.data_ptr(),
@@ -394,5 +434,113 @@ def mx_gqa_k8v4_paged_decode(
     if rc != 0:
         raise RuntimeError(
             f"launch_mx_gqa_k8v4_paged_decode failed with error code {rc}"
+        )
+    return out
+
+
+def choose_gqa_qpack_num_splits(
+    num_reqs: int, q_len: int, num_heads: int, num_kv_heads: int
+) -> int:
+    """Choose Split-K count for QPack aligned to C550 104-CU wave capacity."""
+    g = num_heads // num_kv_heads
+    q_pack = 16 // g
+    n_qgrp = (q_len + q_pack - 1) // q_pack
+    base_ctas = max(1, num_reqs * n_qgrp * num_kv_heads)
+    if base_ctas >= 160:
+        return 1
+    if base_ctas >= 104:
+        return 2
+    return max(1, min(32, 208 // base_ctas))
+
+
+def mx_gqa_k8v4_paged_qpack(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    q_len: int,
+    softmax_scale: float,
+    out: torch.Tensor | None = None,
+    *,
+    sliding_window: int = -1,
+    num_splits: int | None = None,
+    partial_o: torch.Tensor | None = None,
+    partial_lse: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """M=16 empty-row multi-Q packed Hybrid MMA attention for uniform q_len >= 2."""
+    assert q.ndim == 3 and q.dtype == torch.bfloat16 and q.stride(-1) == 1
+    total_q, num_heads, head_dim = q.shape
+    _, block_size, num_kv_heads, sb, ss, sh = _parse_kv_cache_4d(kv_cache, head_dim)
+    assert num_heads % num_kv_heads == 0
+    g = num_heads // num_kv_heads
+    assert g in (1, 2, 4, 8), f"QPack supports G in (1, 2, 4, 8), got {g}"
+    assert q_len >= 1 and total_q % q_len == 0
+    num_reqs = total_q // q_len
+
+    if out is None:
+        out = torch.empty((total_q, num_heads, head_dim), dtype=torch.bfloat16, device=q.device)
+    if total_q == 0 or num_reqs == 0:
+        return out
+
+    if block_table.dtype != torch.int32:
+        block_table = block_table.to(torch.int32)
+    if prefix_lens.dtype != torch.int32:
+        prefix_lens = prefix_lens.to(torch.int32)
+    if not prefix_lens.is_contiguous():
+        prefix_lens = prefix_lens.contiguous()
+
+    if num_splits is None:
+        num_splits = choose_gqa_qpack_num_splits(num_reqs, q_len, num_heads, num_kv_heads)
+
+    po_ptr = 0
+    plse_ptr = 0
+    if num_splits > 1:
+        if partial_o is None:
+            partial_o = torch.empty(
+                (total_q, num_heads, num_splits, head_dim),
+                dtype=torch.float32,
+                device=q.device,
+            )
+        if partial_lse is None:
+            partial_lse = torch.empty(
+                (total_q, num_heads, num_splits),
+                dtype=torch.float32,
+                device=q.device,
+            )
+        po_ptr = partial_o.data_ptr()
+        plse_ptr = partial_lse.data_ptr()
+
+    lib = LIBRARY.load()
+    stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
+    rc = lib.launch_mx_gqa_k8v4_paged_qpack(
+        q.data_ptr(),
+        kv_cache.data_ptr(),
+        block_table.data_ptr(),
+        prefix_lens.data_ptr(),
+        po_ptr,
+        plse_ptr,
+        out.data_ptr(),
+        float(softmax_scale),
+        int(num_reqs),
+        int(q_len),
+        int(num_heads),
+        int(num_kv_heads),
+        int(head_dim),
+        int(num_splits),
+        int(sliding_window),
+        block_table.stride(0),
+        block_size,
+        q.stride(0),
+        q.stride(1),
+        out.stride(0),
+        out.stride(1),
+        sb,
+        ss,
+        sh,
+        stream_ptr,
+    )
+    if rc != 0:
+        raise RuntimeError(
+            f"launch_mx_gqa_k8v4_paged_qpack failed with error code {rc}"
         )
     return out
