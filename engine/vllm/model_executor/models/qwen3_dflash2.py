@@ -87,7 +87,18 @@ def dflash2_grouped_conv_impl(
 ) -> torch.Tensor:
     """DFlash2 grouped convolution adapted from LightSeek TokenSpeed PR #1399."""
     num_rows, num_channels = x.shape
-    output = torch.empty_like(x)
+    # The Triton kernel indexes channels/groups along the innermost dimension
+    # with unit stride; materialize row-major views if a caller passes a
+    # transposed / non-contiguous tensor (vllm#76398).
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    if delta.stride(-1) != 1:
+        delta = delta.contiguous()
+    if base.stride(-1) != 1:
+        base = base.contiguous()
+    output = torch.empty(
+        (num_rows, num_channels), dtype=x.dtype, device=x.device
+    )
     if num_rows == 0:
         return output
 
