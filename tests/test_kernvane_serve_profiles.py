@@ -177,3 +177,141 @@ def test_cli_dry_run_agent_and_mooncake():
     assert cmd[cmd.index("--gpu-memory-utilization") + 1] == "0.88"
     assert "--kv-transfer-config" in cmd
     assert payload["mooncake_store"]["global_segment_size"] == "32GB"
+
+
+def test_cli_dry_run_kv_policy_gqa_and_hybrid_models(tmp_path: Path):
+    # Standard GQA model (Qwen3-8B style) -> no measured scores: preserve reference precision
+    gqa_dir = tmp_path / "qwen3_gqa"
+    gqa_dir.mkdir()
+    (gqa_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "num_hidden_layers": 36,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc_gqa = subprocess.run(
+        [
+            sys.executable,
+            str(KERNVANE_TOOL),
+            "serve",
+            "--model",
+            str(gqa_dir),
+            "--port",
+            "8101",
+            "--kv-policy",
+            "lossless",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload_gqa = json.loads(proc_gqa.stdout)
+    assert payload_gqa["kv_policy"]["plugin"] == "GQA-BF16"
+    assert payload_gqa["env_overrides"]["KERNVANE_MX_GQA_K8V4"] == "0"
+    assert payload_gqa["env_overrides"]["KERNVANE_MX_GQA_SHIELD"] == "0"
+
+    # Hybrid GQA + GDN model (D=256) -> unverified linear-state reduction is disabled
+    hyb_dir = tmp_path / "qwen38_hybrid"
+    hyb_dir.mkdir()
+    (hyb_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_next",
+                "num_hidden_layers": 64,
+                "full_attention_interval": 4,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc_hyb = subprocess.run(
+        [
+            sys.executable,
+            str(KERNVANE_TOOL),
+            "serve",
+            "--model",
+            str(hyb_dir),
+            "--port",
+            "8102",
+            "--kv-policy",
+            "lossless",
+            "--dry-run",
+            "--",
+            "-tp",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload_hyb = json.loads(proc_hyb.stdout)
+    assert payload_hyb["kv_policy"]["plugin"] == "GQA-BF16"
+    assert payload_hyb["kv_policy"]["linear_state_dtype"] == "float32"
+    assert "--mamba-ssm-cache-dtype" in payload_hyb["vllm_cmd"]
+    assert payload_hyb["kv_policy"]["l1_source"] == "reference"
+
+
+def test_kv_policy_respects_user_env_and_flag_overrides(tmp_path: Path, monkeypatch):
+    kv = _load_kernvane_tool()
+    gqa_dir = tmp_path / "qwen3_gqa"
+    gqa_dir.mkdir()
+    (gqa_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "num_hidden_layers": 36,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    st = kv._import_state_tuner()
+    hw = st.HardwareCaps("xcore1000", 64, 104, 64.0, 1500.0, ("int8", "bf16", "fp16"))
+    monkeypatch.setattr(st.HardwareCaps, "detect", lambda: hw)
+    st.save_state_policy(
+        st.recommend_state_config(
+            st.ModelSignature.from_model_dir(gqa_dir),
+            hw,
+            st.WorkloadEnvelope(),
+            l1_overrides={"MX-GQA-K8V4-SHIELD": 0.998},
+        )
+    )
+    fresh = kv.apply_kv_policy("auto", str(gqa_dir), [], {}, {})[3]
+    assert fresh["plugin"] == "MX-GQA-K8V4-SHIELD"
+    changed = kv.apply_kv_policy("auto", str(gqa_dir), ["-tp", "4"], {}, {})[3]
+    assert changed["plugin"] == "GQA-BF16"
+    assert changed["max_kv_tokens"] != fresh["max_kv_tokens"]
+    flags, env, added, summary = kv.apply_kv_policy(
+        "lossless",
+        str(gqa_dir),
+        ["--block-size", "64"],
+        {"KERNVANE_MX_GQA_SHIELD": "0"},
+        {},
+        user_extra=["--block-size", "64"],
+        user_env={"KERNVANE_MX_GQA_SHIELD": "0"},
+    )
+    assert summary is not None and summary["plugin"] is None
+    assert summary["status"] == "OVERRIDDEN"
+    assert summary["proposed_plugin"] == "MX-GQA-K8V4-SHIELD"
+    assert summary["block_size"] == "64"
+    assert "max_kv_tokens" not in summary
+    assert env["KERNVANE_MX_GQA_SHIELD"] == "0"
+    assert "KERNVANE_MX_GQA_K8V4" not in env
+    assert added == {}
+    assert kv._get_cli_flag_value(flags, "--block-size") == "64"
+    assert flags.count("--block-size") == 1
