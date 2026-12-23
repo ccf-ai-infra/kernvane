@@ -757,3 +757,304 @@ def test_context_kv_uses_quantized_projection_fallback(monkeypatch):
     torch.testing.assert_close(actual_k, expected_k)
     torch.testing.assert_close(actual_v, expected_v)
     assert [projection.calls for projection in projections] == [1, 1]
+
+
+# ---------------------------------------------------------------------------
+# vllm#74216: fused candidate-selector edge scoring + sequential walk
+# ---------------------------------------------------------------------------
+
+
+def _make_draft_logits_cache(batch, steps, vocab, device):
+    """Local base allocates a plain [reqs, steps, vocab] -inf tensor."""
+    return torch.full(
+        (batch, steps, vocab), float("-inf"), dtype=torch.float32, device=device
+    )
+
+
+def _score_edges_clamped(
+    predecessors, successors, candidate_ids, unary, hidden, anchors, top_k
+):
+    """Reference edge scores; the fused kernel clamps anchors into the vocab."""
+    vocab = predecessors.shape[0]
+    return _score_edges(
+        predecessors,
+        successors,
+        candidate_ids.clamp(0, vocab - 1),
+        unary,
+        hidden,
+        anchors.clamp(0, vocab - 1),
+        top_k,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "batch,steps,top_k,rank",
+    [
+        (4, 4, 3, 5),
+        (48, 7, 16, 128),
+        (64, 15, 16, 128),
+        (16, 5, 16, 512),
+    ],
+)
+@pytest.mark.parametrize("probabilistic", [False, True])
+@pytest.mark.parametrize("use_fp64", [False, True])
+def test_fused_score_walk_matches_two_stage(
+    batch, steps, top_k, rank, probabilistic, use_fp64
+):
+    """Fused walk matches the FP32 edge reference and the two-stage walk."""
+    from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler
+
+    torch.manual_seed(7)
+    vocab = 257
+    device = torch.device("cuda")
+    predecessors = torch.randn(vocab, rank, device=device, dtype=torch.bfloat16) * 0.25
+    successors = torch.randn(vocab, rank, device=device, dtype=torch.bfloat16) * 0.25
+    if probabilistic:
+        # Unique IDs along top_k so the logits-cache scatter has no collisions.
+        base = torch.arange(top_k, device=device, dtype=torch.int64)
+        shifts = torch.randint(
+            0, vocab - top_k, (batch, steps, 1), device=device, dtype=torch.int64
+        )
+        candidate_ids = shifts + base
+    else:
+        candidate_ids = torch.randint(
+            0, vocab, (batch, steps, top_k), device=device, dtype=torch.int64
+        )
+    unary = torch.randn(batch, steps, top_k, device=device, dtype=torch.bfloat16) * 2.0
+    hidden = torch.randn(batch, steps, rank, device=device, dtype=torch.bfloat16) * 0.25
+    anchors = torch.randint(2 * vocab, (batch * 8,), device=device, dtype=torch.int64)[
+        ::8
+    ]
+    sample_pos = torch.randint(
+        10, 500, (batch * steps,), device=device, dtype=torch.int64
+    )
+    idx_mapping = (
+        torch.arange(batch, device=device, dtype=torch.int64)
+        .repeat_interleave(steps)
+        .contiguous()
+    )
+    # Last row is inert CUDA-graph padding.
+    idx_mapping[(batch - 1) * steps :] = -1
+    temperature = torch.full((batch,), 0.7 if probabilistic else 0.0, device=device)
+    seeds = torch.arange(100, 100 + batch, device=device, dtype=torch.int64)
+
+    ref_sampler = CandidateSampler(batch, steps, top_k, device)
+    fused_sampler = CandidateSampler(batch, steps, top_k, device)
+    ref_tokens = torch.full((batch, steps), -99, device=device, dtype=torch.int64)
+    fused_tokens = torch.full((batch, steps), -99, device=device, dtype=torch.int64)
+
+    ref_cache = None
+    fused_cache = None
+    if probabilistic:
+        ref_cache = _make_draft_logits_cache(batch, steps, vocab, device)
+        fused_cache = _make_draft_logits_cache(batch, steps, vocab, device)
+
+    # fp64 reference: avoids TF32 matmul in the einsum so the comparison
+    # isolates the fused kernel's fp32 accumulation of BF16 inputs.
+    ref_scores = _score_edges_clamped(
+        predecessors.double(),
+        successors.double(),
+        candidate_ids,
+        unary.double(),
+        hidden.double(),
+        anchors,
+        top_k,
+    )
+    ref_sampler.sample(
+        candidate_ids,
+        ref_scores,
+        batch,
+        sample_pos,
+        idx_mapping,
+        temperature,
+        seeds,
+        ref_tokens,
+        ref_cache,
+        use_fp64,
+    )
+    fused_sampler.sample_fused(
+        predecessors,
+        successors,
+        candidate_ids,
+        unary,
+        hidden,
+        anchors,
+        batch,
+        sample_pos,
+        idx_mapping,
+        temperature,
+        seeds,
+        fused_tokens,
+        fused_cache,
+        use_fp64,
+    )
+
+    assert torch.equal(fused_tokens[: batch - 1], ref_tokens[: batch - 1])
+    assert (fused_tokens[batch - 1] == -99).all()
+    torch.testing.assert_close(
+        fused_sampler.scores[: batch - 1],
+        ref_sampler.scores[: batch - 1],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    if probabilistic:
+        assert ref_cache is not None and fused_cache is not None
+        torch.testing.assert_close(
+            fused_cache[: batch - 1],
+            ref_cache[: batch - 1],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        assert torch.isneginf(fused_cache[batch - 1]).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+def test_fused_score_walk_cudagraph_replay():
+    """Fused walk replays cleanly inside a CUDA graph with mutated inputs."""
+    from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler
+
+    torch.manual_seed(11)
+    batch, steps, top_k, rank, vocab = 64, 15, 16, 128, 512
+    device = torch.device("cuda")
+    predecessors = torch.randn(vocab, rank, device=device, dtype=torch.bfloat16) * 0.2
+    successors = torch.randn(vocab, rank, device=device, dtype=torch.bfloat16) * 0.2
+    base = torch.arange(top_k, device=device, dtype=torch.int64)
+    candidate_ids = (
+        torch.randint(0, vocab - top_k, (batch, steps, 1), device=device) + base
+    )
+    unary = torch.randn(batch, steps, top_k, device=device, dtype=torch.bfloat16) * 2.0
+    hidden = torch.randn(batch, steps, rank, device=device, dtype=torch.bfloat16) * 0.2
+    anchor_buf = torch.randint(
+        0, vocab, (batch * 16,), device=device, dtype=torch.int64
+    )
+    anchors = anchor_buf[::16]
+    sample_pos = torch.randint(
+        10, 500, (batch * steps,), device=device, dtype=torch.int64
+    )
+    idx_mapping = (
+        torch.arange(batch, device=device, dtype=torch.int64)
+        .repeat_interleave(steps)
+        .contiguous()
+    )
+    idx_mapping[(batch - 4) * steps :] = -1
+    temperature = torch.full((batch,), 0.6, device=device)
+    seeds = torch.arange(1, 1 + batch, device=device, dtype=torch.int64)
+
+    fused_sampler = CandidateSampler(batch, steps, top_k, device)
+    fused_tokens = torch.full((batch, steps), -1, device=device, dtype=torch.int64)
+    fused_cache = _make_draft_logits_cache(batch, steps, vocab, device)
+
+    def run_fused():
+        fused_sampler.sample_fused(
+            predecessors,
+            successors,
+            candidate_ids,
+            unary,
+            hidden,
+            anchors,
+            batch,
+            sample_pos,
+            idx_mapping,
+            temperature,
+            seeds,
+            fused_tokens,
+            fused_cache,
+            False,
+        )
+
+    run_fused()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_fused()
+
+    ref_sampler = CandidateSampler(batch, steps, top_k, device)
+    ref_tokens = torch.full((batch, steps), -1, device=device, dtype=torch.int64)
+    ref_cache = _make_draft_logits_cache(batch, steps, vocab, device)
+
+    for step_seed in (101, 202):
+        torch.manual_seed(step_seed)
+        candidate_ids.copy_(
+            torch.randint(0, vocab - top_k, (batch, steps, 1), device=device) + base
+        )
+        unary.copy_(
+            torch.randn(batch, steps, top_k, device=device, dtype=torch.bfloat16) * 2.0
+        )
+        hidden.copy_(
+            torch.randn(batch, steps, rank, device=device, dtype=torch.bfloat16) * 0.2
+        )
+        anchor_buf[::16] = torch.randint(0, vocab, (batch,), device=device)
+
+        graph.replay()
+
+        ref_scores = _score_edges_clamped(
+            predecessors.double(),
+            successors.double(),
+            candidate_ids,
+            unary.double(),
+            hidden.double(),
+            anchors,
+            top_k,
+        )
+        ref_sampler.sample(
+            candidate_ids,
+            ref_scores,
+            batch,
+            sample_pos,
+            idx_mapping,
+            temperature,
+            seeds,
+            ref_tokens,
+            ref_cache,
+            False,
+        )
+        assert torch.equal(fused_tokens[: batch - 4], ref_tokens[: batch - 4])
+        torch.testing.assert_close(
+            fused_sampler.scores[: batch - 4],
+            ref_sampler.scores[: batch - 4],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        torch.testing.assert_close(
+            fused_cache[: batch - 4],
+            ref_cache[: batch - 4],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
+
+def test_dflash2_fused_selector_dispatch_guard(monkeypatch):
+    """Fused path is gated by device, batch threshold, and exact class."""
+    _stub_base(monkeypatch, None)
+    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator.draft_watermarker = None
+    fake_selector = SimpleNamespace(
+        predecessor_codebook=torch.empty(4, 4),
+        successor_codebook=torch.empty(4, 4),
+        hidden_projection=lambda x: x,
+    )
+    speculator.model = SimpleNamespace(
+        model=SimpleNamespace(candidate_selector=fake_selector)
+    )
+    assert speculator._get_fused_selector(256) is None
+
+    speculator.draft_tokens = SimpleNamespace(device=torch.device("cuda"))
+    assert speculator._get_fused_selector(speculator._fused_walk_min_reqs - 1) is None
+    assert (
+        speculator._get_fused_selector(speculator._fused_walk_min_reqs)
+        is fake_selector
+    )
+
+    speculator.draft_logits = object()
+    speculator.draft_watermarker = object()
+    assert speculator._get_fused_selector(256) is None
+
+    class CustomSubclass(DFlash2Speculator):
+        pass
+
+    sub = CustomSubclass(None, torch.device("cpu"))
+    sub.draft_watermarker = None
+    sub.draft_tokens = SimpleNamespace(device=torch.device("cuda"))
+    sub.model = speculator.model
+    assert sub._get_fused_selector(256) is None
