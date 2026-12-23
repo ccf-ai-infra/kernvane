@@ -708,7 +708,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     if (
                         valid_shape
                         and kk.select_kda_decode_mode(
-                            n_seqs, self.local_num_heads, t_seq
+                            n_seqs,
+                            self.local_num_heads,
+                            t_seq,
+                            state_dtype=recurrent_state.dtype,
                         )
                         is not None
                     ):

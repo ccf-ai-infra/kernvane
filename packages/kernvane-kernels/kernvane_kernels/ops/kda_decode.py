@@ -65,6 +65,7 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
+        ctypes.c_int,  # state_is_bf16
         ctypes.c_void_p,
     ]
     lib.launch_fast_conv_kda_splitv_v2.restype = ctypes.c_int
@@ -128,6 +129,7 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
+        ctypes.c_int,  # state_is_bf16
         ctypes.c_void_p,
     ]
     lib.launch_fast_kda_megakernel_3in1_v2.restype = ctypes.c_int
@@ -144,7 +146,12 @@ LIBRARY = KernelLibrary(
 
 
 def select_kda_decode_mode(
-    num_seqs: int, num_heads: int, t_seq: int, *, arch: str = "xcore1000"
+    num_seqs: int,
+    num_heads: int,
+    t_seq: int,
+    *,
+    arch: str = "xcore1000",
+    state_dtype: torch.dtype | None = None,
 ) -> str | None:
     """Host-metadata-only CUDAGraph-safe routing policy with JSON overrides."""
     if num_seqs <= 0 or num_heads <= 0 or t_seq <= 0 or t_seq > MAX_T_SEQ:
@@ -160,7 +167,7 @@ def select_kda_decode_mode(
     min_ctas = int(
         get_op_policy_param(OP_NAME, arch, "min_mk3in1_ctas", MIN_MK3IN1_CTAS)
     )
-    if num_seqs * num_heads >= min_ctas:
+    if num_seqs * num_heads >= min_ctas or state_dtype == torch.bfloat16:
         return "mk3in1"
     if t_seq == 1:
         return "splitv"
@@ -198,7 +205,7 @@ def can_use_kda_decode_fused(
     if not arch.is_xcore1000:
         return debug_reject(OP_NAME, "requires_xcore1000")
     mode = force_mode or select_kda_decode_mode(
-        num_seqs, num_heads, t_seq, arch=arch.family
+        num_seqs, num_heads, t_seq, arch=arch.family, state_dtype=h_state.dtype
     )
     if mode is None:
         return debug_reject(OP_NAME, "outside_win_envelope")
@@ -222,7 +229,7 @@ def can_use_kda_decode_fused(
         or o_norm_w.dtype != torch.bfloat16
         or not o_norm_w.is_contiguous()
         or o_norm_w.numel() != HEAD_DIM
-        or h_state.dtype != torch.float32
+        or h_state.dtype not in (torch.float32, torch.bfloat16)
         or h_state.shape[-2:] != (HEAD_DIM, HEAD_DIM)
         or state_indices.dtype != torch.int32
         or conv_indices.dtype != torch.int32
@@ -299,8 +306,9 @@ def try_kda_decode_fused(
 
     arch = get_arch_info(qkv_raw.device)
     mode = force_mode or select_kda_decode_mode(
-        num_seqs, num_heads, t_seq, arch=arch.family
+        num_seqs, num_heads, t_seq, arch=arch.family, state_dtype=h_state.dtype
     )
+    state_is_bf16 = 1 if h_state.dtype == torch.bfloat16 else 0
     stream = torch.cuda.current_stream(qkv_raw.device).cuda_stream
     s_seq, s_tok = (
         (int(state_indices.stride(0)), 0)
@@ -347,11 +355,12 @@ def try_kda_decode_fused(
             1 if is_spec else 0,
             1,  # cfg_id=1: HW32xR4 (1024t)
             1,  # nt_store=1
+            state_is_bf16,
             stream,
         )
         return rc == 0
 
-    # Split-V 2-kernel path (plain decode T=1, small N*H)
+    # Split-V 2-kernel path (plain decode T=1, or BF16 state small-batch MTP T=1..8)
     o_mid = o_mid_scratch if o_mid_scratch is not None else torch.empty_like(o_out)
     rc1 = lib.launch_fast_conv_kda_splitv_v2(
         qkv_raw.data_ptr(),
@@ -384,6 +393,7 @@ def try_kda_decode_fused(
         1 if is_spec else 0,
         0,  # cfg_id=0: SV0_4x1
         1,  # nt_store=1
+        state_is_bf16,
         stream,
     )
     if rc1 != 0:
