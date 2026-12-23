@@ -38,6 +38,38 @@ struct MxMlaInt4Layout {
 };
 
 // ---------------------------------------------------------------------------
+// 1b. Canonical MX-GQA-K8V4 Layout ABI (General GQA D=128 / D=256, G=32)
+//     Single-slot packed layout per (block, slot, kv_head), 16-byte aligned:
+//     - HEAD_DIM == 128 -> 208 B/head/tok (2.46x HBM capacity vs 512 B BF16):
+//         Bytes [0..128)   : 128 signed INT8 Key values (4 groups of 32)
+//         Bytes [128..192) : 128 packed symmetric INT4 Value nibbles (4 groups
+//         of 32) Bytes [192..200) : 4 BF16 Key per-group scales (amax / 127.0)
+//         Bytes [200..208) : 4 BF16 Value per-group scales (amax / 7.0)
+//     - HEAD_DIM == 256 -> 416 B/head/tok (2.46x HBM capacity vs 1024 B BF16):
+//         Bytes [0..256)   : 256 signed INT8 Key values (8 groups of 32)
+//         Bytes [256..384) : 256 packed symmetric INT4 Value nibbles (8 groups
+//         of 32) Bytes [384..400) : 8 BF16 Key per-group scales Bytes
+//         [400..416) : 8 BF16 Value per-group scales
+// ---------------------------------------------------------------------------
+template <int HEAD_DIM>
+struct MxGqaK8V4Layout {
+  static_assert(HEAD_DIM == 128 || HEAD_DIM == 256,
+                "MX-GQA-K8V4 supports HEAD_DIM 128 or 256");
+  static constexpr int kHeadDim = HEAD_DIM;
+  static constexpr int kGroupSize = 32;
+  static constexpr int kNumGroups = kHeadDim / kGroupSize;
+  static constexpr int kKeyBytes = kHeadDim;
+  static constexpr int kValBytes = kHeadDim / 2;
+  static constexpr int kKeyScaleBytes = kNumGroups * 2;
+  static constexpr int kValScaleBytes = kNumGroups * 2;
+  static constexpr int kKeyOffset = 0;
+  static constexpr int kValOffset = kKeyBytes;
+  static constexpr int kKeyScaleOffset = kValOffset + kValBytes;
+  static constexpr int kValScaleOffset = kKeyScaleOffset + kKeyScaleBytes;
+  static constexpr int kSlotBytes = kValScaleOffset + kValScaleBytes;
+};
+
+// ---------------------------------------------------------------------------
 // 2. Host + Device BF16 bit conversion helpers (zero memcpy / strict-aliasing
 // safe)
 // ---------------------------------------------------------------------------
