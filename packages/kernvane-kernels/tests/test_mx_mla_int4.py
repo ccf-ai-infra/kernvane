@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Unit tests and 1-GPU Pure-CUDAGraph benchmark for MX-MLA-INT4 (288B / 320B) kernels."""
 
 from __future__ import annotations
@@ -77,7 +78,9 @@ def _ref_quant_dequant_int4(kv_c: torch.Tensor, group_size: int) -> torch.Tensor
     amax = xb.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
     scale = (amax / 7.0).to(torch.bfloat16).float().clamp_min(1e-6)
     v = xb / scale
-    r = torch.where(v >= 0.0, torch.floor(v + 0.5), torch.ceil(v - 0.5)).clamp(-7.0, 7.0)
+    r = torch.where(v >= 0.0, torch.floor(v + 0.5), torch.ceil(v - 0.5)).clamp(
+        -7.0, 7.0
+    )
     return (r * scale).to(torch.bfloat16).reshape(T, D)
 
 
@@ -119,7 +122,9 @@ def test_mx_mla_int4_write_and_gather_exact(group_size: int):
     num_slots = 512
     kv_c = torch.randn((T, 512), dtype=torch.bfloat16, device="cuda")
     slots = torch.randperm(num_slots, device="cuda")[:T].to(torch.int64)
-    kv_cache = torch.zeros((num_slots, mx_mla_row_bytes(group_size)), dtype=torch.uint8, device="cuda")
+    kv_cache = torch.zeros(
+        (num_slots, mx_mla_row_bytes(group_size)), dtype=torch.uint8, device="cuda"
+    )
 
     mx_mla_int4_write(kv_c, kv_cache, slots, group_size=group_size)
     rec = mx_mla_int4_gather_upconvert(kv_cache, slots, group_size=group_size)
@@ -131,7 +136,9 @@ def test_mx_mla_int4_write_and_gather_exact(group_size: int):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 @pytest.mark.parametrize("group_size", [32, 16])
-@pytest.mark.parametrize("num_q,num_heads,topk", [(1, 8, 64), (4, 8, 512), (2, 16, 2048)])
+@pytest.mark.parametrize(
+    "num_q,num_heads,topk", [(1, 8, 64), (4, 8, 512), (2, 16, 2048)]
+)
 def test_mx_mla_int4_sparse_decode_accuracy(
     group_size: int, num_q: int, num_heads: int, topk: int
 ):
@@ -146,12 +153,16 @@ def test_mx_mla_int4_sparse_decode_accuracy(
     num_slots = 4096
     kv_c = torch.randn((num_slots, 512), dtype=torch.bfloat16, device="cuda") * 0.5
     all_slots = torch.arange(num_slots, dtype=torch.int64, device="cuda")
-    kv_cache = torch.zeros((num_slots, mx_mla_row_bytes(group_size)), dtype=torch.uint8, device="cuda")
+    kv_cache = torch.zeros(
+        (num_slots, mx_mla_row_bytes(group_size)), dtype=torch.uint8, device="cuda"
+    )
     mx_mla_int4_write(kv_c, kv_cache, all_slots, group_size=group_size)
     kv_deq = mx_mla_int4_gather_upconvert(kv_cache, all_slots, group_size=group_size)
 
     q = torch.randn((num_q, num_heads, 512), dtype=torch.bfloat16, device="cuda") * 0.5
-    indices = torch.randint(0, num_slots, (num_q, topk), dtype=torch.int32, device="cuda")
+    indices = torch.randint(
+        0, num_slots, (num_q, topk), dtype=torch.int32, device="cuda"
+    )
     # Mask tail 25% of slots to -1 to test partial/empty split handling
     indices[:, int(topk * 0.75) :] = -1
     softmax_scale = 1.0 / math.sqrt(512.0)
@@ -161,9 +172,13 @@ def test_mx_mla_int4_sparse_decode_accuracy(
     )
     ref_out, ref_lse = _ref_sparse_attention(q, kv_deq, indices, softmax_scale)
 
-    cos = torch.nn.functional.cosine_similarity(
-        out.float().reshape(-1, 512), ref_out.float().reshape(-1, 512), dim=-1
-    ).min().item()
+    cos = (
+        torch.nn.functional.cosine_similarity(
+            out.float().reshape(-1, 512), ref_out.float().reshape(-1, 512), dim=-1
+        )
+        .min()
+        .item()
+    )
     max_err = (out.float() - ref_out.float()).abs().max().item()
     lse_err = (lse - ref_lse).abs().max().item()
     assert cos > 0.9995, f"cos={cos:.6f}, max_err={max_err:.5f}"
@@ -187,11 +202,15 @@ def test_mx_mla_int4_strided_blocks_and_cudagraph(num_splits: int):
     kv_strided = raw[:, :blk, :]
     assert not kv_strided.is_contiguous()
 
-    kv_c = torch.randn((num_blocks * blk, 512), dtype=torch.bfloat16, device="cuda") * 0.5
+    kv_c = (
+        torch.randn((num_blocks * blk, 512), dtype=torch.bfloat16, device="cuda") * 0.5
+    )
     slots = torch.arange(num_blocks * blk, dtype=torch.int64, device="cuda")
     mx_mla_int4_write(kv_c, kv_strided, slots, group_size=32)
     deq = mx_mla_int4_gather_upconvert(kv_strided, slots, group_size=32)
-    assert (deq.float() - _ref_quant_dequant_int4(kv_c, 32).float()).abs().max().item() == 0.0
+    assert (
+        deq.float() - _ref_quant_dequant_int4(kv_c, 32).float()
+    ).abs().max().item() == 0.0
 
     # Padded 576-dim Q (NoPE + 64 zero tail), sparse 20 valid tokens + -1 + OOB guard
     q = torch.randn((2, 1, 8, 576), dtype=torch.bfloat16, device="cuda") * 0.5
@@ -214,7 +233,12 @@ def test_mx_mla_int4_strided_blocks_and_cudagraph(num_splits: int):
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         out_cg, lse_cg = mx_mla_int4_sparse_decode(
-            q_buf, kv_pages, idx_buf, softmax_scale=scale, group_size=32, num_splits=num_splits
+            q_buf,
+            kv_pages,
+            idx_buf,
+            softmax_scale=scale,
+            group_size=32,
+            num_splits=num_splits,
         )
     g.replay()
     torch.cuda.synchronize()
@@ -227,6 +251,59 @@ def test_mx_mla_int4_strided_blocks_and_cudagraph(num_splits: int):
     g.replay()
     torch.cuda.synchronize()
     out_ref2, _ = mx_mla_int4_sparse_decode(
-        q_new, kv_pages, idx_buf, softmax_scale=scale, group_size=32, num_splits=num_splits
+        q_new,
+        kv_pages,
+        idx_buf,
+        softmax_scale=scale,
+        group_size=32,
+        num_splits=num_splits,
     )
     assert torch.equal(out_cg, out_ref2)
+
+
+@pytest.mark.parametrize("width", [288, 320])
+def test_view_bounds_do_not_follow_storage(width):
+    from kernvane_kernels.ops.mx_mla_int4 import _kv_cache_block_layout
+
+    storage = torch.full((20, width), 0x55, dtype=torch.uint8)
+    for view in (storage[:8], storage[3:11], storage[3:11].view(2, 4, width)):
+        assert _kv_cache_block_layout(view, width)[1] == 8
+    with pytest.raises(ValueError):
+        _kv_cache_block_layout(storage[:1].expand(8, -1), width)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("group_size", [16, 32])
+@pytest.mark.parametrize("padding", [0, 3])
+def test_mla_subview_canary(group_size, padding):
+    from kernvane_kernels.ops.mx_mla_int4 import (
+        mx_mla_int4_write,
+        mx_mla_int4_sparse_decode,
+        mx_mla_row_bytes,
+    )
+
+    # Nonzero offset, non-adjacent physical pages and a sub-64-row final page.
+    raw = torch.full(
+        (40, 8 + padding, mx_mla_row_bytes(group_size)),
+        0x55,
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    view = raw[2:36, :8]
+    positions = [8, 11 * 8 + 1, 22 * 8 + 2, 33 * 8 + 7]
+    outside = view.shape[0] * 8
+    ids = torch.tensor(positions + [-1, outside], device="cuda")
+    x = torch.randn((6, 512), device="cuda", dtype=torch.bfloat16)
+    mx_mla_int4_write(x, view, ids, group_size)
+    untouched = torch.ones(raw.shape[:2], device="cuda", dtype=torch.bool)
+    for i in positions:
+        untouched[2 + i // 8, i % 8] = False
+    assert torch.all(raw[untouched] == 0x55)
+    q = torch.randn((1, 8, 512), device="cuda", dtype=torch.bfloat16)
+    idx = torch.full((1, 32), -1, device="cuda", dtype=torch.int32)
+    idx[0, :6] = ids
+    clean = idx.clone()
+    clean[0, 5] = -1
+    expected = mx_mla_int4_sparse_decode(q, view.contiguous(), clean, 0.04, group_size)
+    actual = mx_mla_int4_sparse_decode(q, view, idx, 0.04, group_size)
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
