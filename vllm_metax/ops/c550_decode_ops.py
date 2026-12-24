@@ -595,7 +595,7 @@ def can_use_sparse_mla_int8_decode(
         and valid_head_dim
         and kv_cache.size(-1) == 656
         and topk_indices.size(0) == q.size(0)
-        and topk_indices.size(1) == q.size(1)
+        and topk_indices.size(1) in (1, q.size(1))
         and 1 <= q.size(0) * q.size(1) <= MAX_SPARSE_MLA_INT8_TOKENS
     )
 
@@ -608,6 +608,7 @@ def try_sparse_mla_int8_decode(
     num_splits_override: int = 0,
     *,
     has_rope: bool = True,
+    shared_indices: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Run native H=8/16 INT8 656B KV Sparse MLA kernel if eligible, else None."""
     if not is_c550_mla_int8_decode_enabled():
@@ -632,9 +633,23 @@ def try_sparse_mla_int8_decode(
                 int(num_splits_override),
                 use_nope_fast,
                 True,
+                bool(shared_indices),
             )
         except TypeError:
             pass
+        if topk_indices.size(1) == q.size(1):
+            try:
+                return fn(
+                    q.contiguous(),
+                    kv_cache.contiguous(),
+                    topk_indices.contiguous(),
+                    float(softmax_scale),
+                    int(num_splits_override),
+                    use_nope_fast,
+                    True,
+                )
+            except TypeError:
+                pass
     if use_nope_fast:
         try:
             return fn(

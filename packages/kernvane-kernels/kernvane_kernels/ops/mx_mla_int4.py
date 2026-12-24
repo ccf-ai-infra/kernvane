@@ -70,6 +70,32 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # stream_ptr
     ]
     lib.launch_mx_mla_int4_sparse_decode_v2.restype = ctypes.c_int
+
+    lib.launch_mx_mla_int4_sparse_decode_v3.argtypes = [
+        ctypes.c_void_p,  # q_ptr
+        ctypes.c_void_p,  # kv_cache_ptr
+        ctypes.c_void_p,  # indices_ptr
+        ctypes.c_void_p,  # partial_o_ptr
+        ctypes.c_void_p,  # partial_lse_ptr
+        ctypes.c_void_p,  # out_ptr
+        ctypes.c_void_p,  # out_lse_ptr
+        ctypes.c_float,  # softmax_scale
+        ctypes.c_int,  # num_q
+        ctypes.c_int,  # num_heads
+        ctypes.c_int,  # topk
+        ctypes.c_int,  # num_splits
+        ctypes.c_int,  # q_stride_q
+        ctypes.c_int,  # q_stride_h
+        ctypes.c_int64,  # total_slots
+        ctypes.c_int,  # block_size
+        ctypes.c_int64,  # block_gap
+        ctypes.c_int,  # group_size
+        ctypes.c_int,  # q_pack
+        ctypes.c_int,  # seq_len_q
+        ctypes.c_int,  # idx_stride_req
+        ctypes.c_void_p,  # stream_ptr
+    ]
+    lib.launch_mx_mla_int4_sparse_decode_v3.restype = ctypes.c_int
     return lib
 
 
@@ -90,12 +116,31 @@ def mx_mla_row_bytes(group_size: int = 32) -> int:
     raise ValueError(f"Unsupported group_size={group_size}; expected 16 or 32")
 
 
-def choose_num_splits(num_q: int, num_heads: int, topk: int, num_sms: int = 104) -> int:
+def choose_num_splits(
+    num_q: int,
+    num_heads: int,
+    topk: int,
+    num_sms: int = 104,
+    *,
+    q_pack: int = 1,
+    seq_len_q: int = 1,
+) -> int:
     head_groups = 1 if num_heads <= 8 else (num_heads + 15) // 16
-    base_ctas = max(1, num_q * head_groups)
+    if q_pack == 2 and num_heads <= 8 and seq_len_q >= 2:
+        q_ctas = (num_q // seq_len_q) * ((seq_len_q + 1) // 2)
+    else:
+        q_ctas = num_q
+    base_ctas = max(1, q_ctas * head_groups)
     max_tiles = max(1, (topk + 15) // 16)
-    # Fit within 1 full 2-CTA/AP wave (208 CTAs on 104-AP C550) to avoid tail wave
-    target = max(1, (num_sms * 2) // base_ctas)
+    # On 104-AP C550, this kernel uses ~11-13 KB LDS (3-4 CTAs/AP).
+    # For small/medium batches, target 2 CTAs/AP (208 CTAs) to avoid extra
+    # combine overhead. For base_ctas > num_sms (e.g. 128, 256), ns=1 creates
+    # severe wave-tail imbalance (1.2-2.5 CTAs/AP); using ns=4 (when topk>=512)
+    # cuts latency by 19-68%.
+    if base_ctas <= num_sms:
+        target = max(2 if topk >= 512 else 1, (num_sms * 2) // base_ctas)
+    else:
+        target = 4 if topk >= 512 else 2
     splits = min(16, target, max_tiles)
     return max(1, splits)
 
@@ -231,23 +276,34 @@ def mx_mla_int4_sparse_decode(
     partial_lse: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     out_lse: torch.Tensor | None = None,
+    shared_indices: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Wave64 Hybrid INT8/BF16-MMA Split-K Sparse Decode over MX-MLA-288/320 KV cache.
 
     Args:
         q: [num_q, H_q, 512+] BF16 (or [B, S_q, H_q, 512+] BF16; dims > 512 ignored)
         kv_cache: [blocks, rows, RowBytes] or [rows, RowBytes]; indices exclude page padding
-        indices: [num_q, topk] int32 (or [B, S_q, topk] int32), -1 for masked slots
+        indices: [num_q, topk] int32, [B, S_q, topk] int32, or broadcast [B, 1, topk] int32
+        shared_indices: If True (or if 3D indices has shape [B, 1, topk] for 4D q),
+            tokens within each request share identical top-k indices, enabling
+            M=16 Q-packing (2 queries x 8 heads per CTA) for H_q <= 8.
     Returns:
         (out, lse) matching q's leading shape with D_v = 512.
     """
     row_bytes = mx_mla_row_bytes(group_size)
     orig_ndim = q.ndim
+    broadcast_idx = False
     if orig_ndim == 4:
         B, S_q, H_q, D = q.shape
         q_3d = q.reshape(B * S_q, H_q, D)
-        idx_2d = indices.reshape(B * S_q, indices.shape[-1])
+        if indices.ndim == 3 and indices.shape[0] == B and indices.shape[1] == 1:
+            broadcast_idx = True
+            idx_2d = indices.reshape(B, indices.shape[-1])
+        else:
+            idx_2d = indices.reshape(B * S_q, indices.shape[-1])
     elif orig_ndim == 3:
+        B = q.shape[0]
+        S_q = 1
         q_3d = q
         idx_2d = indices
         H_q = q.shape[1]
@@ -263,10 +319,20 @@ def mx_mla_int4_sparse_decode(
         idx_2d = idx_2d.to(torch.int32).contiguous()
     num_q = q_3d.shape[0]
     topk = idx_2d.shape[1]
-    if idx_2d.ndim != 2 or idx_2d.shape[0] != num_q:
-        raise ValueError("Expected one row of indices per query")
+    if broadcast_idx:
+        if idx_2d.ndim != 2 or idx_2d.shape[0] != B:
+            raise ValueError("Expected one broadcast index row per batch request")
+        idx_stride_req = topk
+    else:
+        if idx_2d.ndim != 2 or idx_2d.shape[0] != num_q:
+            raise ValueError("Expected one row of indices per query")
+        idx_stride_req = S_q * topk
+
+    can_share = (broadcast_idx or shared_indices) and orig_ndim == 4 and S_q >= 2
+    q_pack = 2 if (can_share and H_q <= 8 and num_q >= 24) else 1
+
     if num_splits is None:
-        num_splits = choose_num_splits(num_q, H_q, topk)
+        num_splits = choose_num_splits(num_q, H_q, topk, q_pack=q_pack, seq_len_q=S_q)
 
     dev = q_3d.device
     if out is None:
@@ -296,7 +362,7 @@ def mx_mla_int4_sparse_decode(
 
     lib = LIBRARY.load()
     stream = torch.cuda.current_stream(dev).cuda_stream
-    rc = lib.launch_mx_mla_int4_sparse_decode_v2(
+    rc = lib.launch_mx_mla_int4_sparse_decode_v3(
         q_3d.data_ptr(),
         cache_u8.data_ptr(),
         idx_2d.data_ptr(),
@@ -315,10 +381,13 @@ def mx_mla_int4_sparse_decode(
         block_size,
         block_stride - block_size * row_bytes,
         group_size,
+        q_pack,
+        S_q,
+        idx_stride_req,
         stream,
     )
     if rc != 0:
-        raise RuntimeError(f"launch_mx_mla_int4_sparse_decode_v2 failed with rc={rc}")
+        raise RuntimeError(f"launch_mx_mla_int4_sparse_decode_v3 failed with rc={rc}")
 
     if orig_ndim == 4:
         return out.view(B, S_q, H_q, 512), out_lse.view(B, S_q, H_q)

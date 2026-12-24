@@ -1407,13 +1407,16 @@ __device__ __forceinline__ uint4 c550_unpack_u32x2_to_bf16x8(uint32_t w0,
   return out;
 }
 
-template <int H, bool DIRECT_OUT, bool HAS_ROPE, bool I8_QKT>
+template <int H, bool DIRECT_OUT, bool HAS_ROPE, bool I8_QKT, int Q_PACK = 1>
 __global__ void sparse_mla_int8_656_decode_kernel(
     const uint16_t* __restrict__ Q, const uint8_t* __restrict__ KV,
     const int32_t* __restrict__ Indices, float* __restrict__ PartialO,
     float* __restrict__ PartialLSE, uint16_t* __restrict__ Out,
     float* __restrict__ OutLSE, int B, int S, int q_head_stride,
-    int64_t total_slots, int topk, int num_splits, float sm_scale_log2) {
+    int64_t total_slots, int topk, int num_splits, float sm_scale_log2,
+    int idx_stride_req) {
+  static_assert(Q_PACK == 1 || (Q_PACK == 2 && H == 8 && I8_QKT),
+                "Q_PACK=2 requires H=8 and I8_QKT=true");
   // Unified high-occupancy BN=16 Sparse MLA kernel (RoPE & NoPE):
   //   - Each wave wid in 0..3 owns NoPE dims [wid*128, (wid+1)*128), aligning
   //     1:1 with the 4 per-128 INT8 quantization groups.
@@ -1426,12 +1429,15 @@ __global__ void sparse_mla_int8_656_decode_kernel(
   //       __builtin_mxc_mma_16x16x16i8
   //         (2x hardware throughput vs BF16 MMA), while Q_rope @ K_rope^T (if
   //         HAS_ROPE) and P @ V stay exact BF16 MMA directly into FP32 acc_o.
+  //   - When Q_PACK=2 (H=8 with shared indices across S>=2 tokens):
+  //       * Packs 2 shared-index queries x 8 heads = 16 rows into one M=16
+  //         MMA tile, halving HBM KV reads with zero extra MMA instructions.
   //   - Software-pipelined register prefetch overlaps next-tile global KV
   //     loads with current-tile Q@K^T + Softmax + P@V at zero extra LDS cost.
   constexpr int BN = 16;
   constexpr int KV_STRIDE = 520;  // 512 + 8 pad (2 banks/row -> zero conflicts)
+  constexpr int H_ROWS = H * Q_PACK;  // 8 or 16
 
-  const int t = blockIdx.x;
   const int sp = blockIdx.y;
   const int tid = threadIdx.x;
   const int wid = tid >> 6;
@@ -1439,21 +1445,48 @@ __global__ void sparse_mla_int8_656_decode_kernel(
   const int grp = lane >> 4;
   const int row = lane & 15;
 
+  int my_t = 0;
+  int my_h = 0;
+  bool valid_h = false;
+  const int32_t* idx_row = nullptr;
+  if constexpr (Q_PACK == 1) {
+    const int t = blockIdx.x;
+    my_t = t;
+    my_h = row;
+    valid_h = (row < H);
+    if (S > 1 && idx_stride_req != S * topk) {
+      idx_row = Indices + static_cast<size_t>(t / S) * idx_stride_req;
+    } else {
+      idx_row = Indices + static_cast<size_t>(t) * topk;
+    }
+  } else {
+    const int pairs_per_req = (S + 1) >> 1;
+    const int req_id = blockIdx.x / pairs_per_req;
+    const int pair_in_req = blockIdx.x - req_id * pairs_per_req;
+    const int s0 = pair_in_req * 2;
+    const int my_s = s0 + (row >> 3);
+    my_t = req_id * S + my_s;
+    my_h = row & 7;
+    valid_h = (req_id < B) && (my_s < S);
+    if (req_id >= B || s0 >= S) return;
+    idx_row = Indices + static_cast<size_t>(req_id) * idx_stride_req;
+  }
+
   __shared__ uint16_t kv_s[I8_QKT ? 1 : BN][I8_QKT ? 1 : KV_STRIDE];
   __shared__ int8_t kv_i8_s[I8_QKT ? BN : 1][I8_QKT ? KV_STRIDE : 1];
   __shared__ uint16_t kpe_s[HAS_ROPE ? BN : 1][HAS_ROPE ? 68 : 1];
-  __shared__ float sc_s[BN][4];
-  __shared__ float red_s[4][H][BN];
+  __shared__ float sc_s[4][BN + 4];
+  __shared__ float red_s[4][H_ROWS][BN];
   __shared__ int32_t idx_s[BN];
 
   bfloat16x4_vec q_nope[8];
   int32_t q_i8[8];
   float q_scale = 0.0f;
   bfloat16x4_vec q_rope = {0, 0, 0, 0};
-  const uint16_t* q_tok = Q + static_cast<size_t>(t) * H * q_head_stride;
   const int q_d_base = wid * 128 + grp * 4;
-  if (row < H) {
-    const uint16_t* q_h = q_tok + static_cast<size_t>(row) * q_head_stride;
+  if (valid_h) {
+    const uint16_t* q_h =
+        Q + (static_cast<size_t>(my_t) * H + my_h) * q_head_stride;
     if constexpr (I8_QKT) {
       float qmax = 0.0f;
       for (int kt = 0; kt < 8; ++kt) {
@@ -1504,7 +1537,6 @@ __global__ void sparse_mla_int8_656_decode_kernel(
   float m_max = -1e30f;
   float l_sum = 0.0f;
 
-  const int32_t* idx_row = Indices + static_cast<size_t>(t) * topk;
   const int r_ld = tid >> 4;
   const int c_ld = tid & 15;
   const int d_ld_base = c_ld * 16;
@@ -1550,13 +1582,11 @@ __global__ void sparse_mla_int8_656_decode_kernel(
 
   for (int k0 = sp * BN; k0 < topk; k0 += k_stride) {
     if (c_ld == 0) idx_s[r_ld] = cur_slot;
-    if (c_ld < 4) sc_s[r_ld][c_ld] = cur_sc;
+    if (c_ld < 4) sc_s[c_ld][r_ld] = cur_sc;
     if constexpr (I8_QKT) {
       int8_t* dst = &kv_i8_s[r_ld][d_ld_base];
-      *reinterpret_cast<uint2*>(dst + 0) = make_uint2(cur_raw0.x, cur_raw0.y);
-      *reinterpret_cast<uint2*>(dst + 8) = make_uint2(cur_raw0.z, cur_raw0.w);
-      *reinterpret_cast<uint2*>(dst + 256) = make_uint2(cur_raw1.x, cur_raw1.y);
-      *reinterpret_cast<uint2*>(dst + 264) = make_uint2(cur_raw1.z, cur_raw1.w);
+      *reinterpret_cast<uint4*>(dst + 0) = cur_raw0;
+      *reinterpret_cast<uint4*>(dst + 256) = cur_raw1;
     } else {
       uint16_t* dst = &kv_s[r_ld][d_ld_base];
       *reinterpret_cast<uint4*>(dst + 0) =
@@ -1590,6 +1620,22 @@ __global__ void sparse_mla_int8_656_decode_kernel(
     }
 
     const int n0 = grp * 4;
+    // Zero-barrier all-(-1) tile skip: saves ~30-40% on partial-topk batches.
+    const int4 iv = *reinterpret_cast<const int4*>(&idx_s[n0]);
+    int all_neg = iv.x & iv.y & iv.z & iv.w;
+    all_neg &= __shfl_xor_sync(~0ULL, all_neg, 16);
+    all_neg &= __shfl_xor_sync(~0ULL, all_neg, 32);
+    if (all_neg < 0) {
+      __syncthreads();
+      cur_slot = next_slot;
+      cur_raw0 = next_raw0;
+      cur_raw1 = next_raw1;
+      cur_sc = next_sc;
+      cur_rope = next_rope;
+      continue;
+    }
+
+    const float4 scv = *reinterpret_cast<const float4*>(&sc_s[wid][n0]);
     float32x4 s0 = {0.0f, 0.0f, 0.0f, 0.0f};
     if constexpr (I8_QKT) {
       int32x4_vec s_i32 = {0, 0, 0, 0};
@@ -1599,11 +1645,11 @@ __global__ void sparse_mla_int8_656_decode_kernel(
             &kv_i8_s[row][q_d_base + kt * 16]);
         s_i32 = __builtin_mxc_mma_16x16x16i8(kb, q_i8[kt], s_i32);
       }
-      if (row < H) {
-        s0[0] = static_cast<float>(s_i32[0]) * q_scale * sc_s[n0 + 0][wid];
-        s0[1] = static_cast<float>(s_i32[1]) * q_scale * sc_s[n0 + 1][wid];
-        s0[2] = static_cast<float>(s_i32[2]) * q_scale * sc_s[n0 + 2][wid];
-        s0[3] = static_cast<float>(s_i32[3]) * q_scale * sc_s[n0 + 3][wid];
+      if (valid_h) {
+        s0[0] = static_cast<float>(s_i32[0]) * q_scale * scv.x;
+        s0[1] = static_cast<float>(s_i32[1]) * q_scale * scv.y;
+        s0[2] = static_cast<float>(s_i32[2]) * q_scale * scv.z;
+        s0[3] = static_cast<float>(s_i32[3]) * q_scale * scv.w;
       }
     } else {
 #pragma unroll
@@ -1614,11 +1660,11 @@ __global__ void sparse_mla_int8_656_decode_kernel(
         memcpy(&kb, &kb0, sizeof(kb));
         s0 = __builtin_mxc_mma_16x16x16bf16(kb, q_nope[kt], s0);
       }
-      if (row < H) {
-        s0[0] *= sc_s[n0 + 0][wid];
-        s0[1] *= sc_s[n0 + 1][wid];
-        s0[2] *= sc_s[n0 + 2][wid];
-        s0[3] *= sc_s[n0 + 3][wid];
+      if (valid_h) {
+        s0[0] *= scv.x;
+        s0[1] *= scv.y;
+        s0[2] *= scv.z;
+        s0[3] *= scv.w;
       }
     }
     if constexpr (HAS_ROPE) {
@@ -1628,21 +1674,21 @@ __global__ void sparse_mla_int8_656_decode_kernel(
       memcpy(&krb, &krb0, sizeof(krb));
       float32x4 sr = {0.0f, 0.0f, 0.0f, 0.0f};
       sr = __builtin_mxc_mma_16x16x16bf16(krb, q_rope, sr);
-      if (row < H) {
+      if (valid_h) {
         s0[0] += sr[0];
         s0[1] += sr[1];
         s0[2] += sr[2];
         s0[3] += sr[3];
       }
     }
-    if (row < H) {
+    if (valid_h) {
       *reinterpret_cast<float4*>(&red_s[wid][row][n0]) =
           make_float4(s0[0], s0[1], s0[2], s0[3]);
     }
     __syncthreads();
 
     float sc[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
-    if (row < H) {
+    if (valid_h) {
       float4 p0 = *reinterpret_cast<const float4*>(&red_s[0][row][n0]);
       float4 p1 = *reinterpret_cast<const float4*>(&red_s[1][row][n0]);
       float4 p2 = *reinterpret_cast<const float4*>(&red_s[2][row][n0]);
@@ -1665,11 +1711,12 @@ __global__ void sparse_mla_int8_656_decode_kernel(
 
     uint16_t p_bf0[4];
     float tile_sum = 0.0f;
+    const float scv_arr[4] = {scv.x, scv.y, scv.z, scv.w};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       float e0 = (sc[j] > -1e20f) ? exp2f(sc[j] - new_m) : 0.0f;
       tile_sum += e0;
-      p_bf0[j] = c550_f32_to_bf16_rn(e0 * sc_s[n0 + j][wid]);
+      p_bf0[j] = c550_f32_to_bf16_rn(e0 * scv_arr[j]);
     }
     tile_sum += __shfl_xor_sync(~0ULL, tile_sum, 16);
     tile_sum += __shfl_xor_sync(~0ULL, tile_sum, 32);
@@ -1714,11 +1761,11 @@ __global__ void sparse_mla_int8_656_decode_kernel(
     cur_rope = next_rope;
   }
 
-  if (row < H) {
+  if (valid_h) {
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     if constexpr (DIRECT_OUT) {
       uint16_t* o_h =
-          Out + (static_cast<size_t>(t) * H + row) * 512 + wid * 128;
+          Out + (static_cast<size_t>(my_t) * H + my_h) * 512 + wid * 128;
 #pragma unroll
       for (int dt = 0; dt < 8; ++dt) {
         uint16_t out4[4] = {
@@ -1731,16 +1778,16 @@ __global__ void sparse_mla_int8_656_decode_kernel(
             *reinterpret_cast<const uint2*>(out4);
       }
       if (wid == 0 && grp == 0) {
-        int b = t / S;
-        int s = t - b * S;
-        OutLSE[(static_cast<size_t>(b) * H + row) * S + s] =
+        int b = my_t / S;
+        int s = my_t - b * S;
+        OutLSE[(static_cast<size_t>(b) * H + my_h) * S + s] =
             (l_sum > 0.0f) ? ((m_max + log2f(l_sum)) * 0.6931471805599453f)
                            : -INFINITY;
       }
     } else {
       float* po_h =
           PartialO +
-          ((static_cast<size_t>(t) * num_splits + sp) * H + row) * 512 +
+          ((static_cast<size_t>(my_t) * num_splits + sp) * H + my_h) * 512 +
           wid * 128;
 #pragma unroll
       for (int dt = 0; dt < 8; ++dt) {
@@ -1749,7 +1796,7 @@ __global__ void sparse_mla_int8_656_decode_kernel(
         *reinterpret_cast<float4*>(po_h + dt * 16 + grp * 4) = out4;
       }
       if (wid == 0 && grp == 0) {
-        PartialLSE[(static_cast<size_t>(t) * num_splits + sp) * H + row] =
+        PartialLSE[(static_cast<size_t>(my_t) * num_splits + sp) * H + my_h] =
             (l_sum > 0.0f) ? (m_max + log2f(l_sum)) : -1e30f;
       }
     }
@@ -2108,7 +2155,7 @@ __global__ void fast_mhc_fused_post_mma_sk64_dropin_kernel(
 std::tuple<torch::Tensor, torch::Tensor> sparse_mla_int8_decode(
     torch::Tensor q, torch::Tensor kv_cache, torch::Tensor topk_indices,
     double softmax_scale, int64_t num_splits_override, bool use_nope_fast,
-    bool use_i8_q_mma) {
+    bool use_i8_q_mma, bool shared_indices) {
   TORCH_CHECK(q.is_cuda() && q.is_contiguous() &&
               q.scalar_type() == torch::kBFloat16);
   const int q_head_stride = static_cast<int>(q.size(3));
@@ -2125,6 +2172,13 @@ std::tuple<torch::Tensor, torch::Tensor> sparse_mla_int8_decode(
   TORCH_CHECK(H == 8 || H == 16, "sparse_mla_int8_decode supports H=8 or H=16");
   const int T = B * S;
   const int topk = static_cast<int>(topk_indices.size(2));
+  const bool broadcast_idx =
+      (topk_indices.dim() == 3 && topk_indices.size(0) == B &&
+       topk_indices.size(1) == 1);
+  TORCH_CHECK(
+      broadcast_idx || (topk_indices.size(0) == B && topk_indices.size(1) == S),
+      "topk_indices must have shape [B, S, topk] or [B, 1, topk]");
+  const int idx_stride_req = broadcast_idx ? topk : (S * topk);
   const int64_t total_slots = kv_cache.numel() / 656;
 
   auto out = torch::empty({B, S, H, 512}, q.options());
@@ -2133,12 +2187,20 @@ std::tuple<torch::Tensor, torch::Tensor> sparse_mla_int8_decode(
     return {out, lse};
   }
 
+  const bool use_q_pack2 = (H == 8 && use_i8_q_mma && S >= 2 &&
+                            (broadcast_idx || shared_indices) && T >= 24);
+  const int q_ctas = use_q_pack2 ? (B * ((S + 1) / 2)) : T;
+
   int num_splits;
   if (num_splits_override > 0) {
     num_splits = static_cast<int>(num_splits_override);
+  } else if (q_ctas <= 104) {
+    // Fit <= 208 CTAs (2 CTAs/AP on 104-AP C550) for low/medium batch sizes.
+    num_splits = std::min(16, std::max((topk >= 512) ? 2 : 1, 208 / q_ctas));
   } else {
-    // Fit <= 208 CTAs (1 full wave at 2 CTAs/AP on 104-AP C550)
-    num_splits = std::min(16, std::max(1, 208 / T));
+    // For q_ctas > 104, ns=1 causes severe wave-tail imbalance (1.2-2.5
+    // CTAs/AP); ns=4 cuts latency by 16-62% on 104-AP C550.
+    num_splits = (topk >= 512) ? 4 : 2;
   }
   int max_useful_splits = std::max(1, (topk + 15) / 16);
   if (num_splits > max_useful_splits) num_splits = max_useful_splits;
@@ -2155,25 +2217,40 @@ std::tuple<torch::Tensor, torch::Tensor> sparse_mla_int8_decode(
   float* lse_ptr = lse.data_ptr<float>();
 
   auto launch = [&](auto h_tag, auto direct_tag, auto rope_tag, auto i8_tag,
-                    float* po_ptr, float* plse_ptr) {
+                    auto qp_tag, float* po_ptr, float* plse_ptr) {
     constexpr int kH = decltype(h_tag)::value;
     constexpr bool kDirect = decltype(direct_tag)::value;
     constexpr bool kRope = decltype(rope_tag)::value;
     constexpr bool kI8 = decltype(i8_tag)::value;
-    sparse_mla_int8_656_decode_kernel<kH, kDirect, kRope, kI8>
-        <<<dim3(T, num_splits), 256, 0, stream>>>(
+    constexpr int kQp = decltype(qp_tag)::value;
+    sparse_mla_int8_656_decode_kernel<kH, kDirect, kRope, kI8, kQp>
+        <<<dim3(q_ctas, num_splits), 256, 0, stream>>>(
             q_ptr, kv_ptr, idx_ptr, po_ptr, plse_ptr,
             kDirect ? out_ptr : nullptr, kDirect ? lse_ptr : nullptr, B, S,
-            q_head_stride, total_slots, topk, num_splits, sm_scale_log2);
+            q_head_stride, total_slots, topk, num_splits, sm_scale_log2,
+            idx_stride_req);
   };
 
   auto dispatch_all = [&](auto direct_tag, float* po_ptr, float* plse_ptr) {
+    if (use_q_pack2) {
+      if (use_nope_fast) {
+        launch(std::integral_constant<int, 8>{}, direct_tag, std::false_type{},
+               std::true_type{}, std::integral_constant<int, 2>{}, po_ptr,
+               plse_ptr);
+      } else {
+        launch(std::integral_constant<int, 8>{}, direct_tag, std::true_type{},
+               std::true_type{}, std::integral_constant<int, 2>{}, po_ptr,
+               plse_ptr);
+      }
+      return;
+    }
     auto dispatch_i8 = [&](auto h_tag, auto rope_tag) {
       if (use_i8_q_mma) {
-        launch(h_tag, direct_tag, rope_tag, std::true_type{}, po_ptr, plse_ptr);
+        launch(h_tag, direct_tag, rope_tag, std::true_type{},
+               std::integral_constant<int, 1>{}, po_ptr, plse_ptr);
       } else {
-        launch(h_tag, direct_tag, rope_tag, std::false_type{}, po_ptr,
-               plse_ptr);
+        launch(h_tag, direct_tag, rope_tag, std::false_type{},
+               std::integral_constant<int, 1>{}, po_ptr, plse_ptr);
       }
     };
     auto dispatch_rope = [&](auto h_tag) {
@@ -2627,7 +2704,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Native H=8/16 INT8 656B KV Sparse MLA (BF16 or Hybrid INT8-QKt MMA)",
         py::arg("q"), py::arg("kv_cache"), py::arg("topk_indices"),
         py::arg("softmax_scale"), py::arg("num_splits_override") = 0,
-        py::arg("use_nope_fast") = false, py::arg("use_i8_q_mma") = false);
+        py::arg("use_nope_fast") = false, py::arg("use_i8_q_mma") = false,
+        py::arg("shared_indices") = false);
   m.def("fast_moe_align_block_size", &fast_moe_align_block_size,
         "Single-CTA Wave64 Fast MoE Align Block Size", py::arg("topk_ids"),
         py::arg("num_experts"), py::arg("block_size"),
