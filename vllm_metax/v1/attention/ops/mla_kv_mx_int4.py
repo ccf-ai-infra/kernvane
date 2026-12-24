@@ -121,13 +121,15 @@ def sparse_mx_mla_int4_decode(
     kv_cache: torch.Tensor,
     topk_indices: torch.Tensor,
     softmax_scale: float,
+    *,
+    shared_indices: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run native MetaX C550 MX-MLA-288/320 sparse decode/mixed-batch attention.
 
     Matches ``_fp8_flash_mla_kernel`` API:
       - ``q``: ``[B, S, H, 512+]`` BF16
       - ``kv_cache``: ``[..., 288|320]`` uint8/int8
-      - ``topk_indices``: ``[B, S, topk]`` int32
+      - ``topk_indices``: ``[B, S, topk]`` or broadcast ``[B, 1, topk]`` int32
     Returns:
       - ``out``: ``[B, S, H, 512]`` BF16
       - ``lse``: ``[B, H, S]`` FP32
@@ -140,5 +142,6 @@ def sparse_mx_mla_int4_decode(
         topk_indices,
         softmax_scale=softmax_scale,
         group_size=mx_mla_int4_group_size(),
+        shared_indices=shared_indices,
     )
     return out, lse_bsh.transpose(1, 2).contiguous()

@@ -307,3 +307,95 @@ def test_mla_subview_canary(group_size, padding):
     expected = mx_mla_int4_sparse_decode(q, view.contiguous(), clean, 0.04, group_size)
     actual = mx_mla_int4_sparse_decode(q, view, idx, 0.04, group_size)
     assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
+
+
+def test_choose_num_splits_no_high_batch_tail_cliff():
+    from kernvane_kernels.ops.mx_mla_int4 import choose_num_splits
+
+    assert choose_num_splits(1, 8, 2048) == 16
+    assert choose_num_splits(64, 8, 2048) >= 3
+    # High-concurrency batches (>104 CTAs on C550) must not drop to ns=1
+    assert choose_num_splits(128, 8, 2048) >= 4
+    assert choose_num_splits(256, 8, 2048) >= 4
+    # Q_PACK=2 halves query CTAs and still avoids tail cliff
+    assert choose_num_splits(128, 8, 2048, q_pack=2, seq_len_q=4) >= 3
+    assert choose_num_splits(256, 8, 2048, q_pack=2, seq_len_q=4) >= 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("group_size", [32, 16])
+@pytest.mark.parametrize("B,S_q", [(8, 4), (8, 3)])
+@pytest.mark.parametrize("broadcast", [True, False])
+@pytest.mark.parametrize("num_splits", [1, 4])
+def test_mx_mla_int4_shared_indices_qpack2_and_cudagraph(
+    group_size: int, B: int, S_q: int, broadcast: bool, num_splits: int
+):
+    """Verify Q_PACK=2 (2 x 8 = 16 MMA rows) for even/odd S_q, broadcast & CUDAGraph."""
+    from kernvane_kernels.ops.mx_mla_int4 import (
+        mx_mla_int4_sparse_decode,
+        mx_mla_int4_write,
+        mx_mla_row_bytes,
+    )
+
+    torch.manual_seed(321)
+    num_slots = 4096
+    kv_c = torch.randn((num_slots, 512), dtype=torch.bfloat16, device="cuda") * 0.5
+    all_slots = torch.arange(num_slots, dtype=torch.int64, device="cuda")
+    kv_cache = torch.zeros(
+        (num_slots, mx_mla_row_bytes(group_size)), dtype=torch.uint8, device="cuda"
+    )
+    mx_mla_int4_write(kv_c, kv_cache, all_slots, group_size=group_size)
+
+    topk = 512
+    q = torch.randn((B, S_q, 8, 512), dtype=torch.bfloat16, device="cuda") * 0.5
+    req_idx = torch.randint(
+        0, num_slots, (B, 1, topk), dtype=torch.int32, device="cuda"
+    )
+    req_idx[:, :, int(topk * 0.75) :] = -1
+    exp_idx = req_idx.expand(B, S_q, topk).contiguous()
+    scale = 1.0 / math.sqrt(512.0)
+
+    # Reference: single-query Q_PACK=1 (shared_indices=False)
+    ref_out, ref_lse = mx_mla_int4_sparse_decode(
+        q,
+        kv_cache,
+        exp_idx,
+        softmax_scale=scale,
+        group_size=group_size,
+        num_splits=num_splits,
+        shared_indices=False,
+    )
+
+    idx_in = req_idx if broadcast else exp_idx
+    out, lse = mx_mla_int4_sparse_decode(
+        q,
+        kv_cache,
+        idx_in,
+        softmax_scale=scale,
+        group_size=group_size,
+        num_splits=num_splits,
+        shared_indices=not broadcast,
+    )
+    assert torch.equal(out, ref_out), (
+        f"max_diff={(out.float() - ref_out.float()).abs().max()}"
+    )
+    assert torch.allclose(lse, ref_lse, atol=1e-5, rtol=1e-5)
+
+    # Verify CUDAGraph capture & replay on Q_PACK=2 path
+    if group_size == 32 and broadcast and num_splits == 4:
+        q_buf = q.clone()
+        idx_buf = idx_in.clone()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out_cg, lse_cg = mx_mla_int4_sparse_decode(
+                q_buf,
+                kv_cache,
+                idx_buf,
+                softmax_scale=scale,
+                group_size=group_size,
+                num_splits=num_splits,
+            )
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_cg, ref_out)
+        assert torch.allclose(lse_cg, ref_lse, atol=1e-5, rtol=1e-5)
