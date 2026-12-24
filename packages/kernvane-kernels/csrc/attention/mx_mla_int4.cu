@@ -253,10 +253,9 @@ __global__ void mx_mla_int4_sparse_decode_splitk_kernel(
     my_q = q_idx;
     h_global = h_base + row;
     valid_h = (row < H_TILE) && (h_global < num_heads);
-    const int idx_row_id =
-        (seq_len_q > 1 && idx_stride_req != topk * seq_len_q)
-            ? (q_idx / seq_len_q)
-            : q_idx;
+    const int idx_row_id = (seq_len_q > 1 && idx_stride_req != topk * seq_len_q)
+                               ? (q_idx / seq_len_q)
+                               : q_idx;
     const int64_t idx_off =
         (seq_len_q > 1 && idx_stride_req != topk * seq_len_q)
             ? (static_cast<int64_t>(idx_row_id) * idx_stride_req)
@@ -773,10 +772,9 @@ int launch_mx_mla_int4_sparse_decode_v3(
   const int h_tile = use_h8 ? 8 : 16;
   const int head_groups = (num_heads + h_tile - 1) / h_tile;
   const int eff_seq_q = (seq_len_q >= 1) ? seq_len_q : 1;
-  const int grid_x =
-      (eff_q_pack == 2)
-          ? ((num_q / eff_seq_q) * ((eff_seq_q + 1) >> 1))
-          : num_q;
+  const int grid_x = (eff_q_pack == 2)
+                         ? ((num_q / eff_seq_q) * ((eff_seq_q + 1) >> 1))
+                         : num_q;
   const dim3 grid_split(grid_x, num_splits, head_groups);
   const dim3 block_split(256);
   const bool has_gap = (block_gap != 0);
@@ -785,35 +783,35 @@ int launch_mx_mla_int4_sparse_decode_v3(
           ? __builtin_ctz(static_cast<unsigned int>(block_size))
           : -1;
 
-#define KK_LAUNCH_SPLITK(G, H, D, GAP, QP)                                     \
-  kernvane_kernels::mx_mla_int4_sparse_decode_splitk_kernel<G, H, D, GAP, QP>  \
-      <<<grid_split, block_split, 0, stream>>>(                                \
-          reinterpret_cast<const __maca_bfloat16*>(q_ptr),                     \
-          reinterpret_cast<const uint8_t*>(kv_cache_ptr),                      \
-          reinterpret_cast<const int32_t*>(indices_ptr),                       \
-          reinterpret_cast<float*>(partial_o_ptr),                             \
-          reinterpret_cast<float*>(partial_lse_ptr),                           \
-          reinterpret_cast<__maca_bfloat16*>(out_ptr),                         \
-          reinterpret_cast<float*>(out_lse_ptr), softmax_scale, num_q,         \
-          num_heads, topk, num_splits, q_stride_q, q_stride_h, total_slots,    \
+#define KK_LAUNCH_SPLITK(G, H, D, GAP, QP)                                    \
+  kernvane_kernels::mx_mla_int4_sparse_decode_splitk_kernel<G, H, D, GAP, QP> \
+      <<<grid_split, block_split, 0, stream>>>(                               \
+          reinterpret_cast<const __maca_bfloat16*>(q_ptr),                    \
+          reinterpret_cast<const uint8_t*>(kv_cache_ptr),                     \
+          reinterpret_cast<const int32_t*>(indices_ptr),                      \
+          reinterpret_cast<float*>(partial_o_ptr),                            \
+          reinterpret_cast<float*>(partial_lse_ptr),                          \
+          reinterpret_cast<__maca_bfloat16*>(out_ptr),                        \
+          reinterpret_cast<float*>(out_lse_ptr), softmax_scale, num_q,        \
+          num_heads, topk, num_splits, q_stride_q, q_stride_h, total_slots,   \
           block_size, block_shift, block_gap, eff_seq_q, idx_stride_req)
 
-#define KK_LAUNCH_GAP(G, H, D, QP)       \
-  do {                                   \
-    if (has_gap) {                       \
-      KK_LAUNCH_SPLITK(G, H, D, true, QP); \
-    } else {                             \
+#define KK_LAUNCH_GAP(G, H, D, QP)          \
+  do {                                      \
+    if (has_gap) {                          \
+      KK_LAUNCH_SPLITK(G, H, D, true, QP);  \
+    } else {                                \
       KK_LAUNCH_SPLITK(G, H, D, false, QP); \
-    }                                    \
+    }                                       \
   } while (0)
 
-#define KK_LAUNCH_DIR(G, H, QP)    \
-  do {                             \
-    if (num_splits == 1) {         \
+#define KK_LAUNCH_DIR(G, H, QP)       \
+  do {                                \
+    if (num_splits == 1) {            \
       KK_LAUNCH_GAP(G, H, true, QP);  \
-    } else {                       \
+    } else {                          \
       KK_LAUNCH_GAP(G, H, false, QP); \
-    }                              \
+    }                                 \
   } while (0)
 
   if (group_size == 32) {

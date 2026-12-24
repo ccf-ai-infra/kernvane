@@ -163,7 +163,7 @@ inline
 
 #if KK_GPU_BUILD
 __device__ __forceinline__ uint2 unpack_int4x8_to_i8x8_u2(uint32_t packed8) {
-#if defined(__MACA_ARCH__)
+  #if defined(__MACA_ARCH__)
   // Fast 11-op byte_perm SWAR INT4x8 -> signed INT8x8 (bit-exact vs scalar
   // nibble spread; 2.36x fewer VALU instructions on MetaX xcore1000+).
   uint32_t ev = packed8 & 0x0F0F0F0Fu;
@@ -172,12 +172,12 @@ __device__ __forceinline__ uint2 unpack_int4x8_to_i8x8_u2(uint32_t packed8) {
   od |= (od & 0x08080808u) * 0x1Eu;
   return make_uint2(__builtin_mxc_byte_perm(od, ev, 0x05010400),
                     __builtin_mxc_byte_perm(od, ev, 0x07030602));
-#else
+  #else
   return make_uint2(static_cast<uint32_t>(unpack_int4x4_to_i8x4(
                         static_cast<uint16_t>(packed8 & 0xFFFFu))),
                     static_cast<uint32_t>(unpack_int4x4_to_i8x4(
                         static_cast<uint16_t>(packed8 >> 16))));
-#endif
+  #endif
 }
 
 __device__ __forceinline__ uint32_t i8x2_to_bf16x2_exact(int8_t a, int8_t b) {

@@ -2175,9 +2175,9 @@ std::tuple<torch::Tensor, torch::Tensor> sparse_mla_int8_decode(
   const bool broadcast_idx =
       (topk_indices.dim() == 3 && topk_indices.size(0) == B &&
        topk_indices.size(1) == 1);
-  TORCH_CHECK(broadcast_idx || (topk_indices.size(0) == B &&
-                                topk_indices.size(1) == S),
-              "topk_indices must have shape [B, S, topk] or [B, 1, topk]");
+  TORCH_CHECK(
+      broadcast_idx || (topk_indices.size(0) == B && topk_indices.size(1) == S),
+      "topk_indices must have shape [B, S, topk] or [B, 1, topk]");
   const int idx_stride_req = broadcast_idx ? topk : (S * topk);
   const int64_t total_slots = kv_cache.numel() / 656;
 
@@ -2187,9 +2187,8 @@ std::tuple<torch::Tensor, torch::Tensor> sparse_mla_int8_decode(
     return {out, lse};
   }
 
-  const bool use_q_pack2 =
-      (H == 8 && use_i8_q_mma && S >= 2 && (broadcast_idx || shared_indices) &&
-       T >= 24);
+  const bool use_q_pack2 = (H == 8 && use_i8_q_mma && S >= 2 &&
+                            (broadcast_idx || shared_indices) && T >= 24);
   const int q_ctas = use_q_pack2 ? (B * ((S + 1) / 2)) : T;
 
   int num_splits;
