@@ -41,3 +41,40 @@ logits = kk.int8_paged_mqa_logits(
 - `KERNVANE_KERNELS_DISABLE=int8_paged_mqa,wave64_radix_topk`: disable specific operators.
 - `KERNVANE_KERNELS_DEBUG=1`: log one-time rejection reasons per operator.
 - `KERNVANE_KERNELS_CONFIG=/path/to/policy.json`: optional per-shape autotune overrides.
+
+## KV policy calibration
+
+Serving defaults to `--kv-policy off`. Generate a report on the target device
+without starting an engine:
+
+```bash
+kernvane-kernels tune-state --model "$MODEL" --tp 4 --output plan.json
+```
+
+Use the report's `policy_key` and candidate `calibration_key` values to bind
+external L1 measurements to this configuration. The input to `--l1-results`
+is a JSON object with that `policy_key` and an `l1_scores` object mapping each
+tested key to its measured cosine similarity against the reference. For a
+hybrid model the key includes the linear-state dtype, for example
+`MX-MLA-320:bfloat16`. Never copy a KV-only score to a reduced-precision
+recurrent state. Recalibrate when the weights or evaluation data change;
+the key fingerprints configuration, not model weight files.
+
+```bash
+kernvane-kernels tune-state --model "$MODEL" --tp 4 \
+  --l1-results measurements.json --bench-l2 --install --output tuned.json
+python tools/kernvane.py serve --model "$MODEL" --port 8100 \
+  --kv-policy auto --kv-workload tuned.json --dry-run -- -tp 4
+```
+
+- `auto` uses the `lossless` tier. Both it and `strict` require supplied
+  calibration for reduced precision. Without it, keep a reference layout or
+  report `NO_MATCH`. The tier names describe similarity thresholds, not
+  guarantees of bitwise equivalence or task quality.
+- Only explicit `max-cap` permits unmeasured priors. Inspect `l1_source` and
+  `l2_source`: L2 is a synthetic operator benchmark where available, not
+  end-to-end throughput. Capacity, hit rate and wall time are estimates.
+- The cache is scoped to the model configuration, hardware, quality tier
+  and workload, including TP. `--kv-workload` selects a non-default envelope,
+  not launch flags. An incompatible manual override skips the whole proposal
+  and reports `OVERRIDDEN`; it never claims the proposal's capacity.

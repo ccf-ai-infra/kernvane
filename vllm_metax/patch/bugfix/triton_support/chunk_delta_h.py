@@ -19,9 +19,8 @@
 # ruff: noqa: E501
 
 import os
-import torch
 
-from vllm.triton_utils import tl, triton
+import torch
 from vllm.third_party.flash_linear_attention.ops.index import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -30,6 +29,9 @@ from vllm.third_party.flash_linear_attention.ops.op import exp, exp2
 from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
 )
+from vllm.triton_utils import tl, triton
+
+from vllm_metax import envs as metax_envs
 from vllm_metax.patch.utils import patch
 
 
@@ -106,6 +108,7 @@ def _store_state_tile_sr(
         "HAS_INITIAL_STATE_INDICES": lambda args: args.get("h0_indices") is not None,
         "HAS_FINAL_STATE_INDICES": lambda args: args.get("ht_indices") is not None,
         "HAS_SEQ_LENS": lambda args: args.get("seq_lens") is not None,
+        "HAS_CHECKPOINT": lambda args: args.get("ckpt_offsets") is not None,
     }
 )
 @triton.jit(do_not_specialize=["T", "layer_id"])
@@ -140,17 +143,22 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     has_initial_state_ptr=None,
     ht_indices=None,
     seq_lens=None,
+    ckpt_offsets=None,
+    ckpt_indices=None,
     stride_h0_slot: tl.int64 = 0,
     stride_ht_slot: tl.int64 = 0,
     stride_h0_idx: tl.int64 = 1,
     stride_ht_idx: tl.int64 = 1,
     stride_has_init: tl.int64 = 1,
     stride_seq_lens: tl.int64 = 1,
+    stride_ckpt_off: tl.int64 = 1,
+    stride_ckpt_idx: tl.int64 = 1,
     num_state_slots: tl.int64 = 0,
     layer_id: tl.int32 = 0,
     HAS_INITIAL_STATE_INDICES: tl.constexpr = False,
     HAS_FINAL_STATE_INDICES: tl.constexpr = False,
     HAS_SEQ_LENS: tl.constexpr = False,
+    HAS_CHECKPOINT: tl.constexpr = False,
     USE_SR: tl.constexpr = False,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
@@ -230,6 +238,19 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 m_h0_4 = m_v[:, None] & m_k4[None, :]
                 b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
+    if HAS_CHECKPOINT:
+        ckpt_off = tl.load(ckpt_offsets + i_n * stride_ckpt_off).to(tl.int64)
+        ckpt_slot = tl.load(ckpt_indices + i_n * stride_ckpt_idx).to(tl.int64)
+        ckpt_in_bounds = (ckpt_slot > 0) & (
+            (num_state_slots <= 0) | (ckpt_slot < num_state_slots)
+        )
+        has_req_ckpt = (ckpt_off > 0) & ckpt_in_bounds & (ckpt_off < T)
+        ckpt_chunk = tl.where(has_req_ckpt, (ckpt_off - 1) // BT, -1)
+    else:
+        ckpt_off = tl.full((), 0, tl.int64)
+        ckpt_slot = tl.full((), 0, tl.int64)
+        ckpt_chunk = tl.full((), -1, tl.int64)
+
     # main recurrence
     for i_t in tl.range(NT):
         o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
@@ -273,6 +294,104 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(
                 p_v, b_v.to(p_v.dtype.element_ty), mask=m_t[:, None] & m_v[None, :]
             )
+
+        if HAS_CHECKPOINT:  # noqa: SIM102
+            if i_t == ckpt_chunk:
+                ckpt_last_idx = ckpt_off - 1
+                m_ckpt = o_t < ckpt_off
+                if USE_G:
+                    b_g_ck = tl.load(g + bos * H + ckpt_last_idx * H + i_h)
+                    p_g_ck = g + bos * H + i_h + o_t * H
+                    b_g_v = tl.load(p_g_ck, mask=m_t, other=0.0)
+                    if USE_EXP2:
+                        b_v_ck = (
+                            b_v
+                            * tl.where(
+                                m_ckpt, exp2(tl.where(m_ckpt, b_g_ck - b_g_v, 0.0)), 0.0
+                            )[:, None]
+                        ).to(k.dtype.element_ty)
+                        b_g_ck_e = exp2(b_g_ck)
+                    else:
+                        b_v_ck = (
+                            b_v
+                            * tl.where(
+                                m_ckpt, exp(tl.where(m_ckpt, b_g_ck - b_g_v, 0.0)), 0.0
+                            )[:, None]
+                        ).to(k.dtype.element_ty)
+                        b_g_ck_e = exp(b_g_ck)
+                else:
+                    b_v_ck = tl.where(m_ckpt[:, None], b_v, 0.0).to(k.dtype.element_ty)
+                    b_g_ck_e = 1.0
+                ck_base = ht + ckpt_slot * stride_ht_slot + i_h.to(tl.int64) * V * K
+                if USE_SR:
+                    ck_pos = (
+                        (
+                            tl.load(seq_lens + i_n * stride_seq_lens)
+                            - T
+                            + ckpt_off.to(tl.int32)
+                        )
+                        if HAS_SEQ_LENS
+                        else ckpt_off.to(tl.int32)
+                    )
+                    ck_seed = _sr_mix_seed(ck_pos, layer_id)
+                    ck_helem = (i_h * V * K).to(tl.uint32)
+                else:
+                    ck_seed = tl.full((), 0, tl.uint32)
+                    ck_helem = tl.full((), 0, tl.uint32)
+
+                p_kc = k + o_k1[:, None] + o_t[None, :] * stride_k
+                b_kc = tl.load(p_kc, mask=m_k1[:, None] & m_ckpt[None, :], other=0.0)
+                b_h_tmp = b_h1 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
+                _store_state_tile_sr(
+                    ck_base + o_v[:, None] * K + o_k1[None, :],
+                    b_h_tmp,
+                    m_v[:, None] & m_k1[None, :],
+                    ck_seed,
+                    ck_helem + (o_v[:, None] * K + o_k1[None, :]).to(tl.uint32),
+                    USE_SR=USE_SR,
+                )
+                if K > 64:
+                    p_kc = k + o_k2[:, None] + o_t[None, :] * stride_k
+                    b_kc = tl.load(
+                        p_kc, mask=m_k2[:, None] & m_ckpt[None, :], other=0.0
+                    )
+                    b_h_tmp = b_h2 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
+                    _store_state_tile_sr(
+                        ck_base + o_v[:, None] * K + o_k2[None, :],
+                        b_h_tmp,
+                        m_v[:, None] & m_k2[None, :],
+                        ck_seed,
+                        ck_helem + (o_v[:, None] * K + o_k2[None, :]).to(tl.uint32),
+                        USE_SR=USE_SR,
+                    )
+                if K > 128:
+                    p_kc = k + o_k3[:, None] + o_t[None, :] * stride_k
+                    b_kc = tl.load(
+                        p_kc, mask=m_k3[:, None] & m_ckpt[None, :], other=0.0
+                    )
+                    b_h_tmp = b_h3 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
+                    _store_state_tile_sr(
+                        ck_base + o_v[:, None] * K + o_k3[None, :],
+                        b_h_tmp,
+                        m_v[:, None] & m_k3[None, :],
+                        ck_seed,
+                        ck_helem + (o_v[:, None] * K + o_k3[None, :]).to(tl.uint32),
+                        USE_SR=USE_SR,
+                    )
+                if K > 192:
+                    p_kc = k + o_k4[:, None] + o_t[None, :] * stride_k
+                    b_kc = tl.load(
+                        p_kc, mask=m_k4[:, None] & m_ckpt[None, :], other=0.0
+                    )
+                    b_h_tmp = b_h4 * b_g_ck_e + tl.trans(tl.dot(b_kc, b_v_ck))
+                    _store_state_tile_sr(
+                        ck_base + o_v[:, None] * K + o_k4[None, :],
+                        b_h_tmp,
+                        m_v[:, None] & m_k4[None, :],
+                        ck_seed,
+                        ck_helem + (o_v[:, None] * K + o_k4[None, :]).to(tl.uint32),
+                        USE_SR=USE_SR,
+                    )
 
         last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
         if USE_G:
@@ -403,6 +522,9 @@ def set_prefill_direct_state_ctx(
     has_initial_state: torch.Tensor | None,
     seq_lens: torch.Tensor | None,
     layer_id: int,
+    ckpt_offsets: torch.Tensor | None = None,
+    ckpt_indices: torch.Tensor | None = None,
+    vseg_plan: dict[str, object] | None = None,
 ) -> None:
     if ssm_state is None:
         _PREFILL_DIRECT_STATE_CTX.clear()
@@ -412,6 +534,9 @@ def set_prefill_direct_state_ctx(
     _PREFILL_DIRECT_STATE_CTX["has_initial_state"] = has_initial_state
     _PREFILL_DIRECT_STATE_CTX["seq_lens"] = seq_lens
     _PREFILL_DIRECT_STATE_CTX["layer_id"] = int(layer_id)
+    _PREFILL_DIRECT_STATE_CTX["ckpt_offsets"] = ckpt_offsets
+    _PREFILL_DIRECT_STATE_CTX["ckpt_indices"] = ckpt_indices
+    _PREFILL_DIRECT_STATE_CTX["vseg_plan"] = vseg_plan
 
 
 def pop_prefill_direct_state_ctx() -> dict[str, object] | None:
@@ -463,6 +588,59 @@ def chunk_gated_delta_rule_fwd_h(
     ctx = pop_prefill_direct_state_ctx()
     use_sr_env = os.environ.get("VLLM_METAX_GDN_FP16_SR", "1") != "0"
 
+    vseg_plan = ctx.get("vseg_plan") if ctx is not None else None
+    if (
+        isinstance(vseg_plan, dict)
+        and ctx is not None
+        and output_final_state
+        and gk is None
+        and ctx["ssm_state"] is not None
+        and ctx["state_indices"] is not None
+        and ctx["has_initial_state"] is not None
+        and isinstance(ctx["state_indices"], torch.Tensor)
+    ):
+        from vllm_metax.ops.c550_gdn_prefill_vseg import run_chunk_delta_h_vseg
+
+        vseg_ssm_state: torch.Tensor = ctx["ssm_state"]  # type: ignore[assignment]
+        vseg_state_indices: torch.Tensor = ctx["state_indices"]  # type: ignore[assignment]
+        vseg_has_init: torch.Tensor = ctx["has_initial_state"]  # type: ignore[assignment]
+        vseg_layer_id: int = ctx["layer_id"]  # type: ignore[assignment]
+        vseg_ckpt_raw = ctx.get("ckpt_indices")
+        n_req = int(vseg_state_indices.numel())
+        vseg_ckpt_t = (
+            vseg_ckpt_raw
+            if (
+                isinstance(vseg_ckpt_raw, torch.Tensor)
+                and vseg_ckpt_raw.numel() == n_req
+            )
+            else None
+        )
+        run_chunk_delta_h_vseg(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            h=h,
+            v_new=v_new,
+            ssm_state=vseg_ssm_state,
+            state_indices=vseg_state_indices,
+            has_init=vseg_has_init,
+            ckpt_idx_t=vseg_ckpt_t,
+            vseg_plan=vseg_plan,
+            layer_id=vseg_layer_id,
+            B=B,
+            H=H,
+            Hg=Hg,
+            K=K,
+            V=V,
+            BT=BT,
+            save_new_value=save_new_value,
+            use_exp2=use_exp2,
+            use_sr=use_sr_env
+            and vseg_ssm_state.dtype in (torch.float16, torch.bfloat16),
+        )
+        return h, v_new, None
+
     if (
         ctx is not None
         and output_final_state
@@ -472,22 +650,69 @@ def chunk_gated_delta_rule_fwd_h(
         and isinstance(ctx["state_indices"], torch.Tensor)
         and ctx["state_indices"].numel() == N
     ):
+        from vllm_metax.ops.c550_gdn_prefill_vseg import try_chunk_delta_h_direct_c550
+
         ssm_state: torch.Tensor = ctx["ssm_state"]  # type: ignore[assignment]
         state_indices: torch.Tensor = ctx["state_indices"]  # type: ignore[assignment]
         has_init: torch.Tensor = ctx["has_initial_state"]  # type: ignore[assignment]
         seq_lens_t: torch.Tensor | None = ctx["seq_lens"]  # type: ignore[assignment]
         layer_id: int = ctx["layer_id"]  # type: ignore[assignment]
+        ckpt_offs_raw = ctx.get("ckpt_offsets")
+        ckpt_idx_raw = ctx.get("ckpt_indices")
+        ckpt_offs_t: torch.Tensor | None = (
+            ckpt_offs_raw
+            if (
+                gk is None
+                and isinstance(ckpt_offs_raw, torch.Tensor)
+                and isinstance(ckpt_idx_raw, torch.Tensor)
+                and ckpt_offs_raw.numel() == N
+                and ckpt_idx_raw.numel() == N
+            )
+            else None
+        )
+        ckpt_idx_t: torch.Tensor | None = (
+            ckpt_idx_raw if ckpt_offs_t is not None else None
+        )
         use_sr = use_sr_env and ssm_state.dtype in (torch.float16, torch.bfloat16)
+
+        if try_chunk_delta_h_direct_c550(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            gk=gk,
+            h=h,
+            v_new=v_new,
+            ssm_state=ssm_state,
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            state_indices=state_indices,
+            has_init=has_init,
+            seq_lens_t=seq_lens_t,
+            ckpt_offs_t=ckpt_offs_t,
+            ckpt_idx_t=ckpt_idx_t,
+            layer_id=layer_id,
+            B=B,
+            N=N,
+            H=H,
+            Hg=Hg,
+            K=K,
+            V=V,
+            BT=BT,
+            save_new_value=save_new_value,
+            use_exp2=use_exp2,
+            use_sr=use_sr,
+        ):
+            return h, v_new, None
 
         BV = 32 if V >= 32 else triton.next_power_of_2(V)
         grid = (triton.cdiv(V, BV), N * H)
-        from vllm_metax import envs as metax_envs
-
         _nw = (
             2
             if (
                 (N >= 4 or (T >= 6144 and N >= 2))
                 and V == 128
+                and ckpt_offs_t is None
                 and metax_envs.VLLM_METAX_GDN_C550_PREFILL_TUNE
             )
             else 4
@@ -517,12 +742,16 @@ def chunk_gated_delta_rule_fwd_h(
             has_initial_state_ptr=has_init,
             ht_indices=state_indices,
             seq_lens=seq_lens_t,
+            ckpt_offsets=ckpt_offs_t,
+            ckpt_indices=ckpt_idx_t,
             stride_h0_slot=ssm_state.stride(0),
             stride_ht_slot=ssm_state.stride(0),
             stride_h0_idx=state_indices.stride(0),
             stride_ht_idx=state_indices.stride(0),
             stride_has_init=has_init.stride(0),
             stride_seq_lens=seq_lens_t.stride(0) if seq_lens_t is not None else 1,
+            stride_ckpt_off=ckpt_offs_t.stride(0) if ckpt_offs_t is not None else 1,
+            stride_ckpt_idx=ckpt_idx_t.stride(0) if ckpt_idx_t is not None else 1,
             num_state_slots=ssm_state.shape[0],
             layer_id=layer_id,
             USE_SR=use_sr,
@@ -536,10 +765,34 @@ def chunk_gated_delta_rule_fwd_h(
         k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None
     )
 
+    from vllm_metax.ops.c550_gdn_prefill_vseg import try_chunk_delta_h_standalone_c550
+
+    if try_chunk_delta_h_standalone_c550(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        gk=gk,
+        h=h,
+        v_new=v_new,
+        initial_state=initial_state,
+        final_state=final_state,
+        cu_seqlens=cu_seqlens,
+        chunk_offsets=chunk_offsets,
+        B=B,
+        N=N,
+        H=H,
+        Hg=Hg,
+        K=K,
+        V=V,
+        BT=BT,
+        save_new_value=save_new_value,
+        use_exp2=use_exp2,
+    ):
+        return h, v_new, final_state
+
     BV = 32 if V >= 32 else triton.next_power_of_2(V)
     grid = (triton.cdiv(V, BV), N * H)
-    from vllm_metax import envs as metax_envs
-
     _nw = (
         2
         if (

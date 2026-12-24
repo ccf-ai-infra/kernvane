@@ -238,9 +238,7 @@ def test_int8_lm_head_optin_target_sharing_and_real_weight_refresh(monkeypatch):
         ParallelLMHead,
         UnquantizedEmbeddingMethod,
     )
-    from vllm_metax.patch.enhancement.performance import int8_lm_head_patch
 
-    assert eagle_utils.load_eagle_model is int8_lm_head_patch._load_eagle_model_metax
     assert "int8" in online_lm_head._LM_HEAD_METHODS
 
     # Build a lightweight real ParallelLMHead-like unquantized source head
@@ -295,23 +293,22 @@ def test_int8_lm_head_optin_target_sharing_and_real_weight_refresh(monkeypatch):
     target2 = _Model(orig_head2)
     draft1 = _Model(draft_head1)
 
-    monkeypatch.setattr(
-        int8_lm_head_patch, "_ORIG_LOAD_EAGLE_MODEL", lambda tm, cfg: draft1
-    )
-    monkeypatch.setattr(eagle_utils, "get_target_lm_head", lambda tm, tlm: tm.lm_head)
-    cfg_int8 = SimpleNamespace(
-        speculative_config=SimpleNamespace(draft_lm_head_quantization="int8")
-    )
+    monkeypatch.setattr(eagle_utils.current_platform, "is_maca", lambda: True)
+    cfg_int8 = SimpleNamespace(draft_lm_head_quantization="int8")
 
     # Default OFF: opting into draft INT8 does NOT replace target head
     monkeypatch.delenv("VLLM_METAX_TARGET_LM_HEAD_INT8", raising=False)
-    eagle_utils.load_eagle_model(target1, cfg_int8)
+    eagle_utils._maybe_share_target_int8_lm_head(
+        target1, target1, orig_head1, draft1, cfg_int8
+    )
     assert target1.lm_head is orig_head1
     assert target2.lm_head is orig_head2
 
     # Opt-in ON: replaces target1 head, keeps target2 untouched, preserves _SOURCES
     monkeypatch.setenv("VLLM_METAX_TARGET_LM_HEAD_INT8", "1")
-    eagle_utils.load_eagle_model(target1, cfg_int8)
+    eagle_utils._maybe_share_target_int8_lm_head(
+        target1, target1, orig_head1, draft1, cfg_int8
+    )
     assert target1.lm_head is draft_head1
     assert target2.lm_head is orig_head2
     assert online_lm_head._SOURCES.get(draft_head1) == (orig_head1, "int8")

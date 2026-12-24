@@ -496,6 +496,23 @@ PRECISION_POINTS: tuple[PrecisionPoint, ...] = (
         max_abs_tol=0.01,
     ),
     PrecisionPoint(
+        point_id="qsa.indexer_mctlass",
+        env_flag="KERNVANE_C550_QSA_INDEXER_MCTLASS",
+        group="prefill",
+        risk_level="fp_reassoc",
+        default_enabled=True,
+        master_flags=(
+            "KERNVANE_C550_FAST_PREFILL_OPS",
+            "KERNVANE_C550_QSA_PREFILL_OPS",
+        ),
+        fallback="Triton contiguous FP16 QSA indexer prefill kernel",
+        summary=(
+            "Native C550 MCTlass FP16 MQA + u16/tmax16 QSA indexer prefill kernel."
+        ),
+        min_cos=0.9999,
+        max_abs_tol=0.01,
+    ),
+    PrecisionPoint(
         point_id="hc.combine_norm_exact",
         env_flag="KERNVANE_C550_HC_COMBINE_NORM_EXACT",
         group="mhc",

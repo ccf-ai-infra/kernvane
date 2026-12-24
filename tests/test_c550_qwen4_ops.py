@@ -108,6 +108,7 @@ def test_env_kill_switches(monkeypatch: pytest.MonkeyPatch) -> None:
     assert c550_qwen4_ops.is_c550_hc_combine_norm_exact_enabled() is False
     assert c550_qwen4_ops.is_c550_qsa_topk_large_enabled() is False
     assert c550_qwen4_ops.is_c550_qsa_indexer_contig_fp16_enabled() is False
+    assert c550_qwen4_ops.is_c550_qsa_indexer_mctlass_enabled() is False
 
     monkeypatch.setenv("KERNVANE_C550_FAST_PREFILL_OPS", "1")
     monkeypatch.setenv("KERNVANE_C550_QSA_TOPK_LARGE", "0")
@@ -115,6 +116,9 @@ def test_env_kill_switches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("KERNVANE_C550_QSA_TOPK_LARGE", raising=False)
     monkeypatch.setenv("KERNVANE_C550_QSA_INDEXER_CONTIG_FP16", "0")
     assert c550_qwen4_ops.is_c550_qsa_indexer_contig_fp16_enabled() is False
+    monkeypatch.delenv("KERNVANE_C550_QSA_INDEXER_CONTIG_FP16", raising=False)
+    monkeypatch.setenv("KERNVANE_C550_QSA_INDEXER_MCTLASS", "0")
+    assert c550_qwen4_ops.is_c550_qsa_indexer_mctlass_enabled() is False
 
 
 def test_guard_matrix_rejects_cpu_and_bad_shapes() -> None:
@@ -531,3 +535,317 @@ def test_gdn_packing_requires_its_own_opt_in(monkeypatch, value):
     layer = torch.nn.Module()
     assert not gdn._ensure_fused_gdn_qkvz_ba(layer)
     assert getattr(layer, "_w9_qkvz_ba_state", 0) == (0 if value == "1" else -1)
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_default"),
+    [
+        ("VLLM_METAX_GDN_CHUNK_H_C550", True),
+        ("VLLM_METAX_GDN_CHUNK_O_C550", True),
+        ("VLLM_METAX_GDN_F2_C550_V3", True),
+        ("VLLM_METAX_GDN_F2_C550_V4", True),
+        ("VLLM_METAX_QSA_INDEXER_MCTLASS_C550", True),
+        ("VLLM_METAX_QSA_INDEXER_BM64_U16_C550", True),
+        ("VLLM_METAX_QSA_PREFILL_BLOCK_SHARE", False),
+        ("VLLM_METAX_QSA_SPARSE_2ROW_C550", True),
+        ("VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550", True),
+        ("VLLM_METAX_QSA_SPARSE_HM_BLK4_C550", True),
+        ("VLLM_METAX_QSA_SPARSE_HM_NVFP4_MIN_KV", 65536),
+    ],
+)
+def test_prefill_c550_env_vars_registered(
+    monkeypatch: pytest.MonkeyPatch, name: str, expected_default: object
+) -> None:
+    from vllm_metax import envs as metax_envs
+
+    monkeypatch.delenv(name, raising=False)
+    assert name in metax_envs.environment_variables
+    assert getattr(metax_envs, name) == expected_default
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_gpu_chunk_fwd_o_c550_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parity test for native C550 chunk_fwd_o_c550 vs Triton chunk_fwd_o."""
+    from vllm.third_party.flash_linear_attention.ops.chunk_o import chunk_fwd_o
+    from vllm.third_party.flash_linear_attention.ops.index import (
+        prepare_chunk_indices,
+    )
+
+    ext = c550_qwen4_ops.get_gdn_prefill_c550_ops()
+    if ext is None or not hasattr(ext, "chunk_fwd_o_c550"):
+        pytest.skip("chunk_fwd_o_c550 extension unavailable")
+
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    H, Hg, K, V, BT = 32, 16, 128, 128, 64
+    cu = torch.tensor([0, 128, 320], dtype=torch.int32, device=device)
+    chunk_indices = prepare_chunk_indices(cu, BT)
+    T = int(cu[-1].item())
+    NT = len(chunk_indices)
+
+    q = torch.randn((1, T, Hg, K), dtype=torch.bfloat16, device=device) * 0.25
+    k = torch.randn((1, T, Hg, K), dtype=torch.bfloat16, device=device) * 0.25
+    v = torch.randn((1, T, H, V), dtype=torch.bfloat16, device=device) * 0.25
+    h = torch.randn((1, NT, H, V, K), dtype=torch.bfloat16, device=device) * 0.1
+    g = -torch.rand((1, T, H), dtype=torch.float32, device=device) * 0.5
+    scale = K**-0.5
+
+    monkeypatch.setenv("VLLM_METAX_GDN_CHUNK_O_C550", "0")
+    o_ref = chunk_fwd_o(
+        q, k, v, h, g=g, scale=scale, cu_seqlens=cu, chunk_indices=chunk_indices
+    )
+    monkeypatch.setenv("VLLM_METAX_GDN_CHUNK_O_C550", "1")
+    o_c550 = chunk_fwd_o(
+        q, k, v, h, g=g, scale=scale, cu_seqlens=cu, chunk_indices=chunk_indices
+    )
+    torch.cuda.synchronize()
+    max_diff = float((o_ref.float() - o_c550.float()).abs().max().item())
+    assert max_diff <= 2e-2, f"chunk_fwd_o_c550 max_diff={max_diff}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_gpu_chunk_delta_h_v2_c550_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parity and slot-bounds canary test for chunk_delta_h_v2_c550 vs Triton."""
+    from vllm.third_party.flash_linear_attention.ops.index import (
+        prepare_chunk_indices,
+        prepare_chunk_offsets,
+    )
+    from vllm_metax.patch.bugfix.triton_support import chunk_delta_h as cdh
+
+    ext = c550_qwen4_ops.get_gdn_prefill_c550_ops()
+    if ext is None or not hasattr(ext, "chunk_delta_h_v2_c550"):
+        pytest.skip("chunk_delta_h_v2_c550 extension unavailable")
+
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    H, Hg, K, V, BT = 32, 16, 128, 128, 64
+    cu = torch.tensor([0, 128, 256, 320], dtype=torch.int32, device=device)
+    ci = prepare_chunk_indices(cu, BT)
+    co = prepare_chunk_offsets(cu, BT)
+    T = int(cu[-1].item())
+
+    k = torch.randn((1, T, Hg, K), dtype=torch.bfloat16, device=device) * 0.2
+    w = torch.randn((1, T, H, K), dtype=torch.bfloat16, device=device) * 0.2
+    u = torch.randn((1, T, H, V), dtype=torch.bfloat16, device=device) * 0.2
+    g = -torch.rand((1, T, H), dtype=torch.float32, device=device) * 0.5
+
+    # Direct-state with valid slots 1, 2 and out-of-bounds slot 99 (canary must stay untouched)
+    num_slots = 4
+    canary = -3.25
+    ssm_ref = torch.full(
+        (num_slots, H, V, K), canary, dtype=torch.float16, device=device
+    )
+    ssm_ref[1].normal_(0, 0.05)
+    ssm_c550 = ssm_ref.clone()
+
+    state_idx = torch.tensor([1, 2, 99], dtype=torch.int32, device=device)
+    has_init = torch.tensor([True, False, True], dtype=torch.bool, device=device)
+    seq_lens = torch.tensor([128, 128, 64], dtype=torch.int32, device=device)
+
+    monkeypatch.setenv("VLLM_METAX_GDN_FP16_SR", "0")
+
+    monkeypatch.setenv("VLLM_METAX_GDN_CHUNK_H_C550", "0")
+    cdh.set_prefill_direct_state_ctx(ssm_ref, state_idx, has_init, seq_lens, 0)
+    h_ref, vn_ref, _ = cdh.chunk_gated_delta_rule_fwd_h(
+        k,
+        w,
+        u,
+        g=g,
+        output_final_state=True,
+        cu_seqlens=cu,
+        chunk_indices=ci,
+        chunk_offsets=co,
+    )
+
+    monkeypatch.setenv("VLLM_METAX_GDN_CHUNK_H_C550", "1")
+    cdh.set_prefill_direct_state_ctx(ssm_c550, state_idx, has_init, seq_lens, 0)
+    h_c550, vn_c550, _ = cdh.chunk_gated_delta_rule_fwd_h(
+        k,
+        w,
+        u,
+        g=g,
+        output_final_state=True,
+        cu_seqlens=cu,
+        chunk_indices=ci,
+        chunk_offsets=co,
+    )
+    torch.cuda.synchronize()
+
+    assert float((h_ref.float() - h_c550.float()).abs().max().item()) <= 2e-2
+    assert vn_ref is not None and vn_c550 is not None
+    assert float((vn_ref.float() - vn_c550.float()).abs().max().item()) <= 2e-2
+    assert (
+        float((ssm_ref[1:3].float() - ssm_c550[1:3].float()).abs().max().item()) <= 2e-2
+    )
+    # Slot 0 and untouched slot 3 must preserve exact canary value
+    assert torch.equal(ssm_c550[0], torch.full_like(ssm_c550[0], canary))
+    assert torch.equal(ssm_c550[3], torch.full_like(ssm_c550[3], canary))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_gpu_qsa_mctlass_and_u16_topk_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parity test for qsa_mqa_contig_fp16_mctlass_c550 & qsa_hist_topk_u16_from_tmax_exact_c550."""
+    from vllm_metax.models.qwen4_exp.metax.ops import qsa_indexer as qi
+
+    m_ext = c550_qwen4_ops.get_qsa_indexer_mctlass_c550_ops()
+    if m_ext is None or not hasattr(m_ext, "qsa_mqa_contig_fp16_mctlass_c550"):
+        pytest.skip("qsa_mqa_contig_fp16_mctlass_c550 extension unavailable")
+
+    torch.manual_seed(11)
+    device = torch.device("cuda")
+    seq_len = 32768
+    page_size, compress_ratio, token_topk, h, d = 280, 4, 2048, 4, 128
+    lw = ((seq_len + compress_ratio - 1) // compress_ratio + 63) // 64 * 64
+    pages = (lw + page_size - 1) // page_size
+    k_cache = torch.randint(
+        0, 120, (pages + 1, page_size, 1, d), dtype=torch.uint8, device=device
+    )
+    k_cache |= torch.randint(0, 2, k_cache.shape, dtype=torch.uint8, device=device) << 7
+    pt = torch.arange(pages, dtype=torch.int32, device=device).view(1, pages)
+    q = torch.randn(32, h, d, dtype=torch.bfloat16, device=device) * 0.5
+    qsl = torch.tensor([0, 32], dtype=torch.int32, device=device)
+    vis = torch.arange(lw - 32, lw, dtype=torch.int32, device=device)
+
+    out_ref = torch.empty((32, 512), dtype=torch.int32, device=device)
+    out_mctlass = torch.empty((32, 512), dtype=torch.int32, device=device)
+
+    monkeypatch.setenv("KERNVANE_C550_QSA_INDEXER_MCTLASS", "0")
+    monkeypatch.setenv("KERNVANE_C550_QSA_INDEXER_CONTIG_FP16", "0")
+    monkeypatch.setenv("KERNVANE_C550_QSA_TOPK_LARGE", "0")
+    qi.qsa_select_paged_prefill(
+        q, k_cache, pt, qsl, vis, token_topk, compress_ratio, 32, out_ref, seq_len
+    )
+
+    monkeypatch.setenv("KERNVANE_C550_QSA_INDEXER_MCTLASS", "1")
+    monkeypatch.setenv("KERNVANE_C550_QSA_INDEXER_CONTIG_FP16", "1")
+    monkeypatch.setenv("KERNVANE_C550_QSA_TOPK_LARGE", "1")
+    monkeypatch.setenv("VLLM_METAX_QSA_INDEXER_BM64_U16_C550", "1")
+    qi.qsa_select_paged_prefill(
+        q, k_cache, pt, qsl, vis, token_topk, compress_ratio, 32, out_mctlass, seq_len
+    )
+    torch.cuda.synchronize()
+    for r in range(32):
+        assert torch.equal(
+            torch.sort(out_ref[r].cpu())[0], torch.sort(out_mctlass[r].cpu())[0]
+        ), f"mctlass/u16 topk mismatch row={r}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_gpu_qsa_sparse_hm_nvfp4_mma_2row_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parity test for qsa_sparse_hm_nvfp4_mma_2row and blk4 variant vs FP16 2row."""
+    from types import SimpleNamespace
+
+    from vllm_metax.models.qwen4_exp.metax.ops import qsa_hybrid_prefill as qhp
+
+    ext = c550_qwen4_ops.get_qsa_prefill_c550_ops()
+    if ext is None or not hasattr(ext, "qsa_sparse_hm_nvfp4_mma_2row_blk4"):
+        pytest.skip("qsa_sparse_hm_nvfp4_mma_2row* extension unavailable")
+
+    torch.manual_seed(23)
+    device = torch.device("cuda")
+    page_size = 1120
+    seq_len = 4480  # 4 pages, all queries past dense_budget=2048
+    q_len = 256
+    num_pages = seq_len // page_size
+    selection_width = 2048
+
+    q = torch.randn((q_len, 16, 256), dtype=torch.bfloat16, device=device) * 0.25
+    gate = torch.randn((q_len, 16, 256), dtype=torch.bfloat16, device=device) * 0.5
+    # NVFP4 paged cache: [num_pages, page_size, 2, 144] uint8 (128 packed fp4 + 16 e4m3 scales)
+    k_cache = torch.randint(
+        0, 255, (num_pages, page_size, 2, 144), dtype=torch.uint8, device=device
+    )
+    v_cache = torch.randint(
+        0, 255, (num_pages, page_size, 2, 144), dtype=torch.uint8, device=device
+    )
+    # Keep E4M3 scale bytes finite (avoid 0x7F/0xFF NaN)
+    k_cache[..., 128:] &= 0x7E
+    v_cache[..., 128:] &= 0x7E
+
+    block_table = torch.arange(num_pages, dtype=torch.int32, device=device).view(
+        1, num_pages
+    )
+    # Every query is at position [seq_len - q_len, seq_len), selecting 2048 valid positions
+    # logical_indices has width selection_width + 1 (trailing -1 sentinel)
+    base_idx = torch.cat(
+        [
+            torch.arange(0, selection_width, dtype=torch.int32, device=device),
+            torch.tensor([-1], dtype=torch.int32, device=device),
+        ]
+    )
+    logical_indices = (
+        base_idx.unsqueeze(0).expand(q_len, selection_width + 1).contiguous()
+    )
+    token_to_req = torch.zeros((q_len,), dtype=torch.int32, device=device)
+    attn_md = SimpleNamespace(
+        query_start_loc=torch.tensor([0, q_len], dtype=torch.int32, device=device),
+        seq_lens=torch.tensor([seq_len], dtype=torch.int32, device=device),
+        block_table=block_table,
+    )
+
+    out_fp16 = torch.empty_like(q)
+    out_hm = torch.empty_like(q)
+    out_blk4 = torch.empty_like(q)
+
+    monkeypatch.setenv("VLLM_METAX_QSA_SPARSE_HM_NVFP4_MIN_KV", "4096")
+    monkeypatch.setenv("VLLM_METAX_QSA_SPARSE_2ROW_C550", "1")
+
+    monkeypatch.setenv("VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550", "0")
+    ok_fp16 = qhp.try_qsa_hybrid_nvfp4_prefill(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        attn_md,
+        token_to_req,
+        out_fp16,
+        1.0,
+        1.0,
+        256**-0.5,
+        gate.reshape(q_len, -1),
+    )
+    assert ok_fp16 is True
+
+    monkeypatch.setenv("VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550", "1")
+    monkeypatch.setenv("VLLM_METAX_QSA_SPARSE_HM_BLK4_C550", "0")
+    ok_hm = qhp.try_qsa_hybrid_nvfp4_prefill(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        attn_md,
+        token_to_req,
+        out_hm,
+        1.0,
+        1.0,
+        256**-0.5,
+        gate.reshape(q_len, -1),
+    )
+    assert ok_hm is True
+
+    monkeypatch.setenv("VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550", "1")
+    monkeypatch.setenv("VLLM_METAX_QSA_SPARSE_HM_BLK4_C550", "1")
+    ok_blk4 = qhp.try_qsa_hybrid_nvfp4_prefill(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        attn_md,
+        token_to_req,
+        out_blk4,
+        1.0,
+        1.0,
+        256**-0.5,
+        gate.reshape(q_len, -1),
+    )
+    assert ok_blk4 is True
+    torch.cuda.synchronize()
+
+    assert torch.equal(out_fp16, out_hm), (
+        f"HM-NVFP4 2row max_diff={(out_fp16.float() - out_hm.float()).abs().max().item()}"
+    )
+    assert torch.equal(out_fp16, out_blk4), (
+        f"HM-NVFP4 blk4 max_diff={(out_fp16.float() - out_blk4.float()).abs().max().item()}"
+    )

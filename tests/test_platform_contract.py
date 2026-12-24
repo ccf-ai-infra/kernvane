@@ -106,6 +106,7 @@ def test_quantization_capability_gating(platform):
 
 def test_environment_validation_accepts_plugin_variables(monkeypatch):
     monkeypatch.setenv("VLLM_METAX_ENABLE_MRV2_HWQ_BALANCING", "1")
+    monkeypatch.setenv("VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC", "1")
     monkeypatch.delenv("VLLM_USE_V1", raising=False)
     MacaPlatform.validate_environ(hard_fail=True)
 
@@ -130,6 +131,82 @@ def test_pre_register_preserves_async_scheduling_auto_default():
     assert parser.parse_args([]).async_scheduling is None
     assert parser.parse_args(["--async-scheduling"]).async_scheduling is True
     assert parser.parse_args(["--no-async-scheduling"]).async_scheduling is False
+
+
+@pytest.mark.parametrize(
+    (
+        "initial_mode_name",
+        "async_scheduling",
+        "allow_override",
+        "expected_mode_name",
+        "expected_sizes",
+        "expected_max_size",
+    ),
+    [
+        ("FULL_AND_PIECEWISE", True, None, "FULL_DECODE_ONLY", [1, 2, 4], 4),
+        ("PIECEWISE", True, None, "NONE", [], 0),
+        ("FULL_DECODE_ONLY", True, None, "FULL_DECODE_ONLY", [1, 2, 4], 4),
+        ("FULL", True, None, "FULL", [1, 2, 4], 4),
+        ("NONE", True, None, "NONE", [], 0),
+        ("FULL_AND_PIECEWISE", False, None, "FULL_AND_PIECEWISE", [1, 2, 4], 4),
+        ("PIECEWISE", False, None, "PIECEWISE", [1, 2, 4], 4),
+        ("FULL_AND_PIECEWISE", True, "1", "FULL_AND_PIECEWISE", [1, 2, 4], 4),
+        ("PIECEWISE", True, "1", "PIECEWISE", [1, 2, 4], 4),
+    ],
+)
+def test_check_and_update_config_disables_piecewise_cudagraph_under_async(
+    monkeypatch,
+    initial_mode_name,
+    async_scheduling,
+    allow_override,
+    expected_mode_name,
+    expected_sizes,
+    expected_max_size,
+):
+    from types import SimpleNamespace
+
+    from vllm.config.compilation import CUDAGraphMode
+
+    if allow_override is None:
+        monkeypatch.delenv(
+            "VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC", raising=False
+        )
+    else:
+        monkeypatch.setenv(
+            "VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC", allow_override
+        )
+
+    initial_mode = CUDAGraphMode[initial_mode_name]
+    expected_mode = CUDAGraphMode[expected_mode_name]
+    initial_sizes = [] if initial_mode == CUDAGraphMode.NONE else [1, 2, 4]
+    initial_max_size = 0 if initial_mode == CUDAGraphMode.NONE else 4
+
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            data_parallel_size=1,
+            worker_cls="vllm.v1.worker.gpu_worker.Worker",
+        ),
+        compilation_config=SimpleNamespace(
+            _attention_ops=[],
+            cudagraph_mode=initial_mode,
+            cudagraph_capture_sizes=list(initial_sizes),
+            max_cudagraph_capture_size=initial_max_size,
+        ),
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
+        model_config=None,
+        attention_config=None,
+        kernel_config=None,
+        additional_config={},
+    )
+
+    MacaPlatform.check_and_update_config(vllm_config)
+
+    assert vllm_config.compilation_config.cudagraph_mode == expected_mode
+    assert vllm_config.compilation_config.cudagraph_capture_sizes == expected_sizes
+    assert (
+        vllm_config.compilation_config.max_cudagraph_capture_size == expected_max_size
+    )
 
 
 def test_flash_attn_mm_prefix_staging_buffer_disables_pin_memory_for_mrv2():

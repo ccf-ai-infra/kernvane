@@ -76,7 +76,16 @@ def attempt(layer, q, cache, meta):
         _fp8_kv_pages,
         in_piecewise_cudagraph,
         is_int8_kv_656_enabled,
+        is_mx_mla_int4_enabled,
     )
+    from vllm_metax.v1.attention.ops.mla_kv_mx_int4 import (
+        mx_mla_int4_group_size,
+        mx_mla_int4_row_bytes,
+    )
+
+    use_mx_mla_int4 = is_mx_mla_int4_enabled()
+    mx_mla_gs = mx_mla_int4_group_size() if use_mx_mla_int4 else 0
+    expected_slot_bytes = mx_mla_int4_row_bytes() if use_mx_mla_int4 else SLOT_BYTES
 
     impl = layer.impl
     rows = q.shape[0]
@@ -104,7 +113,7 @@ def attempt(layer, q, cache, meta):
         and layer.kv_lora_rank == LATENT
         and layer.qk_nope_head_dim == layer.v_head_dim == HEAD_DIM
         and layer.kv_cache_dtype == "fp8_ds_mla"
-        and is_int8_kv_656_enabled()
+        and (use_mx_mla_int4 or is_int8_kv_656_enabled())
         and q.ndim == 3
         and q.shape[1] in (8, HEADS)
         and q.shape[2] == HEAD_DIM
@@ -173,15 +182,55 @@ def attempt(layer, q, cache, meta):
     row_stride_blk = block_stride_rows if block_stride_rows is not None else page_size
     if (
         pages.ndim != 3
-        or pages.shape[1:] != (64, SLOT_BYTES)
+        or pages.shape[1:]
+        != (page_size if use_mx_mla_int4 else 64, expected_slot_bytes)
         or pages.stride(-1) != 1
         or pages.dtype not in (torch.int8, torch.uint8)
     ):
         _note("cache_fallback", rows)
         return None
+
+    def _gather_phys_slots(phys_slots: torch.Tensor) -> torch.Tensor:
+        if use_mx_mla_int4:
+            from kernvane_kernels.ops.mx_mla_int4 import mx_mla_int4_gather_upconvert
+
+            return mx_mla_int4_gather_upconvert(
+                pages.view(torch.uint8),
+                phys_slots.to(torch.int64),
+                group_size=mx_mla_gs,
+            )
+        return gather_selected(pages.view(torch.int8), phys_slots.to(torch.int32))
+
+    def _gather_logical(
+        logical_idx: torch.Tensor, bt_row: torch.Tensor
+    ) -> torch.Tensor:
+        if use_mx_mla_int4:
+            phys = bt_row[(logical_idx // page_size).long()].to(
+                torch.int64
+            ) * row_stride_blk + (logical_idx % page_size).to(torch.int64)
+            return _gather_phys_slots(phys)
+        latent_i8 = c550_gather_int8_656_bf16(
+            pages.view(torch.int8),
+            logical_idx,
+            block_table=bt_row,
+            page_size=page_size,
+            row_stride_blk=row_stride_blk,
+        )
+        if latent_i8 is not None:
+            return latent_i8
+        phys = (
+            bt_row[(logical_idx // page_size).long()] * row_stride_blk
+            + (logical_idx % page_size)
+        ).to(torch.int32)
+        return gather_selected(pages.view(torch.int8), phys)
+
     num_reqs = int(meta.num_prefills)
     max_blk_ctx = meta.block_table.shape[1] * page_size
     max_ctx = get_prefill_masked_int8_max_ctx()
+    # For MX-MLA-288/320, single-segment native bitmap Masked-MHA beats absorbed
+    # sparse decode by 1.1x-2.2x up to 1M context when n_uniq <= seg_k (gated below).
+    if use_mx_mla_int4 and get_prefill_ops_lib() is not None:
+        max_ctx = max(max_ctx, 1_048_576)
     if num_reqs > 1:
         qsl_t = getattr(meta, "query_start_loc", None)
         if qsl_t is None or qsl_t.numel() < num_reqs + 1:
@@ -212,14 +261,14 @@ def attempt(layer, q, cache, meta):
             idx_b = torch.arange(cb, device=q.device, dtype=torch.int32)
             page_b = meta.block_table[b, (idx_b // page_size).long()]
             slots_parts.append(
-                (page_b * row_stride_blk + (idx_b % page_size)).to(torch.int32)
+                page_b.to(torch.int64) * row_stride_blk
+                + (idx_b % page_size).to(torch.int64)
             )
             topk_list.append(refs[qs:qe])
             q_lens.append(qe - qs)
             cuk_list.append(cuk_list[-1] + cb)
         all_slots = torch.cat(slots_parts, dim=0)
-        signed = pages.view(torch.int8)
-        latent = gather_selected(signed, all_slots)
+        latent = _gather_phys_slots(all_slots)
         k, v = (
             layer.kv_b_proj(latent)[0]
             .view(tot_k, local_heads, 2 * HEAD_DIM)
@@ -267,18 +316,7 @@ def attempt(layer, q, cache, meta):
 
         local_heads = q.shape[1]
         idx = torch.arange(ctx, device=q.device, dtype=torch.int32)
-        signed = pages.view(torch.int8)
-        latent = c550_gather_int8_656_bf16(
-            signed,
-            idx,
-            block_table=meta.block_table[0],
-            page_size=page_size,
-            row_stride_blk=row_stride_blk,
-        )
-        if latent is None:
-            page = meta.block_table[0, (idx // page_size).long()]
-            slots = (page * row_stride_blk + (idx % page_size)).to(torch.int32)
-            latent = gather_selected(signed, slots)
+        latent = _gather_logical(idx, meta.block_table[0])
         k, v = (
             layer.kv_b_proj(latent)[0]
             .view(ctx, local_heads, 2 * HEAD_DIM)
@@ -321,7 +359,10 @@ def attempt(layer, q, cache, meta):
             _note("native_plan_fallback", rows, ctx)
             return None
         bufs, n_uniq = plan
-        if n_uniq <= 0 or n_uniq > max_uniq:
+        # For MX-MLA-288/320 at 64K-1M, multi-segment projection regresses up to 6x
+        # on wide long-range retrieval; strictly gate to single-segment (n_uniq <= seg_k).
+        eff_max_uniq = seg_k if use_mx_mla_int4 else max_uniq
+        if n_uniq <= 0 or n_uniq > eff_max_uniq:
             _note("density_fallback", rows, ctx, n_uniq)
             return None
 
@@ -361,13 +402,7 @@ def attempt(layer, q, cache, meta):
                 seg_end=0,
                 do_pack=True,
             )
-            latent = c550_gather_int8_656_bf16(
-                signed,
-                selected,
-                block_table=bt0,
-                page_size=page_size,
-                row_stride_blk=row_stride_blk,
-            )
+            latent = _gather_logical(selected, bt0)
             assert latent is not None
             k, v = (
                 layer.kv_b_proj(latent)[0]
@@ -451,7 +486,7 @@ def attempt(layer, q, cache, meta):
         return acc_out.reshape(rows, local_heads * HEAD_DIM)
 
     # Legacy Triton bitmap fallback: keep 32K default guard when native lib is absent.
-    if ctx > DEFAULT_PREFILL_MASKED_INT8_LEGACY_MAX_CTX:
+    if use_mx_mla_int4 or ctx > DEFAULT_PREFILL_MASKED_INT8_LEGACY_MAX_CTX:
         _note("long_ctx_no_native_fallback", rows, ctx)
         return None
 

@@ -39,6 +39,7 @@
 - [ ] **Design Fit:** Minimizes impact on existing components, reuses existing functionality and justifies added complexity.
 - [ ] **Testing and Validation:** Briefly states the validation method, provides reproducible evidence and marks pending checks as `Pending verification`.
 - [ ] **Code Quality and Style:** Keeps code and comments clear and concise and updates relevant documentation and examples.
+- [ ] **Knowledge Capture:** Updated `docs/developing/experiments.jsonl`, `docs/developing/metax_c550_optimization_guide.md`, or `tools/kernvane.py` serve profiles if this PR introduces a validated speedup, tuning knob, or disproved hypothesis.
 - [ ] **Pull Request Contents:** Provides a detailed explanation of what changed, why it changed, relevant links, root causes, target applicability and implementation tradeoffs.
 - [ ] **Public Disclosure:** Does not disclose why verification is unavailable or expose vendor/chip, private environment, internal path or credential details.
 - [ ] **Review Readiness:** The human owner is identified, ported work identifies its provenance, and all pending review risks are explicit rather than presented as merge-ready.

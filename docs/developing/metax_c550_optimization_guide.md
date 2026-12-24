@@ -30,7 +30,7 @@ out-of-regime shapes transparently fall back to the vendor library.
 | Wave64 KDA Recurrent Decode v3 | `vllm_metax/models/glm5next/metax/ops/third_party/kda/kernels.py` | `K=128, V=128, BF16`, `N <= 4` or `N >= 12` | **1.59x** (`C=1`), **1.11x** (`C=4`), **1.37x** (`C=16`) | Default ON (`KERNVANE_C550_FAST_KDA_RECURRENT`) |
 | KDA `f_b_proj + g_b_proj` `torch.bmm` | `vllm_metax/models/glm5next/common/kda.py` | `num_tokens <= 64`, matching BF16 bias-free weights | **1.20x–1.78x** (`M=4..32`) | Default ON (`KERNVANE_C550_FAST_KDA_BMM`) |
 | Native H=8/16 INT8 656B Sparse MLA Decode | `vllm_metax/ops/c550_decode_ops.py` | `H in {8, 16}`, `T <= 65535`, INT8 656B KV | Eliminates 8->64 head zero-padding & mixed-batch OOM | Default ON (`KERNVANE_C550_MLA_INT8_DECODE`) |
-| 1-CTA Wave64 MoE Align + Sort | `vllm_metax/patch/enhancement/performance/fast_moe_align.py` | `num_experts <= 512, elems <= 1024, BM <= 64` | Fuses align + count_and_sort into 1 launch | Default ON (`KERNVANE_C550_FAST_MOE_ALIGN`) |
+| 1-CTA Wave64 MoE Align + Sort | `engine/vllm/_custom_ops.py` (`moe_align_block_size`) | `num_experts <= 512, elems <= 1024, BM <= 64` | Fuses align + count_and_sort into 1 launch | Default ON (`KERNVANE_C550_FAST_MOE_ALIGN`) |
 | Native SK=64 MMA mHC Decode | `vllm_metax/ops/c550_decode_ops.py` | `M <= 64`, `hc_mult=4` | Replaces TileLang mHC post+prenorm on Decode | Default ON (`KERNVANE_C550_FAST_MHC_DECODE`) |
 | Wave64 RMSNorm / SwiGLU+INT8 / Router MMA | `vllm_metax/ops/c550_decode_ops.py` | Small decode `M <= 32` (`gate_linear M <= 64`) | **1.39x–1.78x** over unfused paths | Default ON (`KERNVANE_C550_FAST_DECODE_OPS`) |
 | Block-Skipping Masked MHA (`D=256`, CTK64, INT8 656B KV) | `vllm_metax/model_executor/layers/attention/_kernvane_prefill_int8_masked_serving.py` | Pure prefill `ctx <= 32768` (`ctx > 32768` falls back to absorbed MQA) | **+27.4%–46.9%** at 8K–32K; avoids 64K–480K bitmap regression | Default ON (`KERNVANE_PREFILL_MASKED_INT8_BITMAP`, cap `KERNVANE_PREFILL_MASKED_INT8_MAX_CTX=32768`) |
@@ -90,3 +90,41 @@ libraries are already at hardware roofline or custom overrides are unsafe:
     - At `C=8`, `HW4xR2_nt1` showed higher wave-occupancy variance than Triton.
       Restricting `mxcc` strictly to `N <= 4` and `N >= 12` eliminated the
       regression and yielded **+13.7%** end-to-end `C=8` throughput.
+8. **CuTe-lite `Swizzle<4,1,4>` Shared-Memory Indexing in `int8_paged_mqa.cu` (PR #51)**
+    - Replacing stride-33 shared-memory padding with XOR `Swizzle<4,1,4>`
+      regressed CUDAGraph latency by **-4.0% to -8.1%** on large shapes
+      (`H=32 B=4 L=122K`: `119.9 -> 124.8 µs`, `0.960x`; `H=64 B=4 L=122K`:
+      `172.8 -> 188.0 µs`, `0.919x`) because extra VALU address-swizzle
+      instructions sit inside the MMA inner loop.
+    - **Decision**: Keep zero-instruction stride-33 padding in
+      `int8_paged_mqa.cu`.
+9. **DeepEP-LL (`mxshmem` IBGDA) on Non-InfiniBand Hosts**
+    - On hosts without Mellanox `mlx5` InfiniBand HCAs (including RoCE-only
+      or PCIe/MetaXLink-only nodes), `mxshmem` IBGDA initialization returns
+      `-2`. Check `python tools/kernvane.py env-check` (`nic_class == "ib_mlx5"`)
+      before attempting DeepEP-LL bring-up; otherwise use MCCL or DeepEP-HT
+      MetaXLink IPC.
+
+## 4. Team Experiment Ledger
+
+Append sanitized A/B benchmark outcomes (both verified speedups and disproved
+hypotheses) to [experiments.jsonl](experiments.jsonl) via:
+
+```bash
+python tools/kernvane.py env-check
+python tools/kernvane.py record-exp \
+  --model <ModelName> \
+  --profile <serve-profile-or-microbench> \
+  --topic <mla|moe|kda|eplb|comm|cudagraph|scheduling> \
+  --change "<concise change or knob diff>" \
+  --baseline "<before metric>" \
+  --result "<after metric>" \
+  --accuracy "<pass|fail|n/a>" \
+  --verdict <keep|drop|blocked|wip> \
+  --reason "<one-sentence takeaway>"
+```
+
+`record-exp` automatically attaches the sanitized runtime fingerprint and
+rejects private IPv4 addresses or local filesystem paths. Promote stable
+speedups and high-value negative proofs from `experiments.jsonl` into Sections
+2 and 3 above.

@@ -2,7 +2,7 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
@@ -64,6 +64,13 @@ from vllm_metax.v1.attention.ops.mla_kv_int8_656 import (
     concat_and_cache_mla_int8_656,
     cp_gather_and_upconvert_int8_656_kv_cache,
     is_int8_kv_656_enabled,
+)
+from vllm_metax.v1.attention.ops.mla_kv_mx_int4 import (
+    concat_and_cache_mx_mla_int4,
+    cp_gather_and_upconvert_mx_mla_int4_kv_cache,
+    is_mx_mla_int4_enabled,
+    mx_mla_int4_row_bytes,
+    sparse_mx_mla_int4_decode,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -149,6 +156,12 @@ def _fp8_kv_pages(
 ) -> tuple[torch.Tensor, int | None]:
     """The cache as the fp8 kernel's 64-token pages, and the block stride in
     rows when a block spans several pages."""
+    # MX kernels use logical slots and the original physical page stride.
+    # Never pad/truncate the last page or include adjacent layers in the view.
+    if kv_cache.shape[-1] in (288, 320) and is_mx_mla_int4_enabled():
+        if kv_cache.shape[1] != block_size:
+            raise ValueError("MX-MLA page size differs from the block table")
+        return kv_cache, None
     if block_size == 64:
         return kv_cache, None
     rows, block_stride_rows = flat_kv_row_view(kv_cache, block_size)
@@ -187,6 +200,12 @@ class MacaFlashMLASparseBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if (
+            getattr(spec, "cache_dtype_str", None) == "fp8_ds_mla"
+            and spec.head_size == 512
+            and is_mx_mla_int4_enabled()
+        ):
+            spec = replace(spec, state_content_bytes=mx_mla_int4_row_bytes())
         return align_blocks_to_rows(spec)
 
     @staticmethod
@@ -1912,7 +1931,15 @@ class FlashMLASparseImpl(
                     assert prefill_ready is not None
                     current_stream().wait_event(prefill_ready)
                 elif self.kv_cache_dtype == "fp8_ds_mla":
-                    if is_int8_kv_656_enabled():
+                    if self.qk_rope_head_dim == 0 and is_mx_mla_int4_enabled():
+                        cp_gather_and_upconvert_mx_mla_int4_kv_cache(
+                            kv_c_and_k_pe_cache,
+                            chunk_workspace,
+                            chunk.block_table,
+                            chunk.workspace_starts,
+                            len(chunk.block_table),
+                        )
+                    elif is_int8_kv_656_enabled():
                         cp_gather_and_upconvert_int8_656_kv_cache(
                             kv_c_and_k_pe_cache,
                             chunk_workspace,
@@ -2069,6 +2096,14 @@ class FlashMLASparseImpl(
         kernel_metadata: FlashMLASparseMetadata.FP8KernelMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # q shape: (batch, seq_len, num_heads, head_dim)
+        if self.qk_rope_head_dim == 0 and is_mx_mla_int4_enabled():
+            return sparse_mx_mla_int4_decode(
+                q,
+                kv_c_and_k_pe_cache,
+                topk_indices,
+                self.softmax_scale,
+            )
+
         shadow_fast_out: tuple[torch.Tensor, torch.Tensor] | None = None
         shadow_point_id: str | None = None
         if is_int8_kv_656_enabled():
@@ -2296,9 +2331,13 @@ class FlashMLASparseImpl(
         k_scale: torch.Tensor,
         skip_scale: bool = False,
     ) -> None:
-        if kv_cache_dtype == "fp8_ds_mla" and is_int8_kv_656_enabled():
-            concat_and_cache_mla_int8_656(kv_c_normed, k_pe, kv_cache, slot_mapping)
-            return
+        if kv_cache_dtype == "fp8_ds_mla":
+            if self.qk_rope_head_dim == 0 and is_mx_mla_int4_enabled():
+                concat_and_cache_mx_mla_int4(kv_c_normed, k_pe, kv_cache, slot_mapping)
+                return
+            if is_int8_kv_656_enabled():
+                concat_and_cache_mla_int8_656(kv_c_normed, k_pe, kv_cache, slot_mapping)
+                return
         super().do_kv_cache_update(
             kv_c_normed,
             k_pe,

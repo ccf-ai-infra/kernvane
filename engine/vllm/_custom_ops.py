@@ -2206,6 +2206,20 @@ def moe_align_block_size(
     expert_map: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
 ) -> None:
+    if current_platform.is_maca():
+        from vllm_metax.ops.c550_decode_ops import try_fast_moe_align_block_size
+
+        if try_fast_moe_align_block_size(
+            topk_ids,
+            num_experts,
+            block_size,
+            sorted_token_ids,
+            experts_ids,
+            num_tokens_post_pad,
+            expert_map=expert_map,
+            scatter_idx=scatter_idx,
+        ):
+            return
     if current_platform.is_xpu():
         if scatter_idx is not None:
             raise NotImplementedError("scatter_idx is not supported on XPU")

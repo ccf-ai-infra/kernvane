@@ -5,6 +5,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.logger import init_logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
@@ -12,7 +13,10 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.utils import get_pp_safe_draft_load_config
+
+logger = init_logger(__name__)
 
 
 def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
@@ -75,6 +79,40 @@ def maybe_share_target_embed(
         if draft_embed is not None:
             del draft_inner.embed_tokens
         draft_inner.embed_tokens = target_embed
+
+
+def _maybe_share_target_int8_lm_head(
+    target_model: nn.Module,
+    target_language_model: nn.Module,
+    target_lm_head: nn.Module | None,
+    eagle_model: nn.Module,
+    speculative_config,
+) -> None:
+    """Optionally share online INT8 draft lm_head with target on MACA."""
+    if (
+        speculative_config is None
+        or speculative_config.draft_lm_head_quantization != "int8"
+        or not current_platform.is_maca()
+    ):
+        return
+    from vllm_metax import envs as metax_envs
+
+    if not metax_envs.VLLM_METAX_TARGET_LM_HEAD_INT8:
+        return
+    installed_head = getattr(eagle_model, "lm_head", None)
+    if (
+        installed_head is not None
+        and target_lm_head is not None
+        and installed_head is not target_lm_head
+    ):
+        if getattr(target_language_model, "lm_head", None) is target_lm_head:
+            target_language_model.lm_head = installed_head
+        if getattr(target_model, "lm_head", None) is target_lm_head:
+            target_model.lm_head = installed_head
+        logger.info(
+            "Shared online INT8 lm_head with target model "
+            "(VLLM_METAX_TARGET_LM_HEAD_INT8=1)."
+        )
 
 
 def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
@@ -143,5 +181,13 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
             for _, module in draft_inner.named_modules():
                 if hasattr(module, "topk_indices_buffer"):
                     module.topk_indices_buffer = target_buffer
+
+    _maybe_share_target_int8_lm_head(
+        target_model,
+        target_language_model,
+        target_lm_head,
+        eagle_model,
+        speculative_config,
+    )
 
     return eagle_model
