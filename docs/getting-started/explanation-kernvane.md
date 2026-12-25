@@ -85,6 +85,8 @@ Kernvane 的目标是在沐曦（MetaX）GPU（尤其是 C550）上把这两个�
 - **稀疏 MLA/Indexer、Fused MoE Align+Sort、Wave64 RMSNorm/SwiGLU+INT8/Router MMA、mHC Decode** 等 Decode 优化；通过 shape guard 保证不触发错误路径。
 - **Block-skipping Masked MHA**：在 Prefill 阶段跳过稀疏注意力中的空块，减少无效计算，并通过上下文长度上限控制回退。
 - **Prefill 组合算子**：把 KDA KKT、`solve_tril`、mHC、MoE Sum 等组合优化，在长上下文 Prefill 中降低 kernel 开销。
+- **Qwen4 无损长文本 QSA + GDN Prefill 内核栈（PR #83）**：面向 C550 编写 MCTlass FP16 `u16` 评分 + `tmax16` 两阶段剪枝精确 Top-K（带确定性最小列下标 tie-break）、128-bit 向量化索引展开、Head-Major NVFP4 预转置重排与 2-row/4-row 稀疏 MMA，以及 GDN `F2 v4` / Wave64 `chunk_delta_h` 与 `chunk_fwd_o`；在严格无损（`VLLM_METAX_QSA_INDEX_SHARE=0`、`VLLM_METAX_QSA_PREFILL_BLOCK_SHARE=0`）前提下，将单卡 512K（524,256 tokens）代码语料冷 Prefill 从 `39.657 s` 降至 **`32.765 s`（`16,065 tok/s`，`1.211×`）**，全套 11 个公开开关均已注册在 `vllm_metax/envs.py` 并默认开启。
+- **多模型低比特 KV Cache 家族与状态自动调优（PR #88 / #90 / #91）**：新增 C550 原生 `MX-MLA-288/320 INT4`、`MX-GQA-K8V4` 分页 KV 内核与统一 `--kv-policy` L1/L2/L3 状态自动调优框架。
 
 更重要的是，项目文档还记录了**负向证明（negative proofs）**：例如手写 P2P AllReduce、手写 `mxcc` MMA 替代 `mcblas`/`mctlassEx`、在 `M >= 32` 重写 W8A8 MoE 等方向实测更慢或不安全，因此明确不再重试。这种“实测后记录为什么不做”对后来开发者非常有价值。
 
@@ -96,7 +98,7 @@ Qwen4-35B-A3B 不是标准 Transformer，它混合了多种结构，给推理实
 - **QSA 稀疏注意力/Indexer**：需要预计算/选择索引，维护压缩的 QSA key 行、环形缓冲区、paged block 布局和对齐规则；与传统 dense attention 的 KV cache 形状和访问方式不同。
 - **PLE/ngram embedding（Engram）**：模型包含约 41 GB 的 PLE/ngram 表；Kernvane 支持 `--engram-config '{"cpu_offload":true}'`，把这类嵌入放到主机内存并通过 UVA 访问，否则单卡 64 GiB 显存放不下完整模型。
 - **Hyper-connection、MTP（Multi-Token Prediction）**：Qwen4 带 MTP draft 层，用于投机解码（`method: mtp`，`num_speculative_tokens` 等）；MTP 会引入额外的 draft cache/状态和 batch-size 相关的接收长度权衡，项目使用 `Adaptive-K` 等策略在不同并发下调整投机深度。
-- **混合量化**：Qwen4 checkpoint 可能是 W8A8 INT8，同时 QKV/indexer 等子模块量化策略不完全相同；项目专门修复了混合 QKV/indexer 量化的检测问题（PR #79），避免在归一化 QSA 层误判。
+- **混合量化与官方权重兼容**：Qwen4 checkpoint 可能是 W8A8 INT8，同时 QKV/indexer 与 MTP 子模块量化策略不完全相同；项目修复了混合 QKV/indexer 量化检测问题（PR #79），并在 **PR #85** 中原生注册了官方 `Qwen4MoeForConditionalGeneration` / `qwen4_moe` 架构与 W8A8 MTP 权重映射，实现公开权重零改动加载。
 - **前缀缓存与混合状态**：prefix caching 需要和 GDN/Mamba 状态、QSA 压缩状态、MTP scratch 对齐，不能简单按普通 attention KV 处理；block size 还要满足 QSA/Mamba page 对齐（例如本次跑出的对齐后 attention block 为 2240）。
 
 这些结构决定了 Qwen4 不能只靠“套个通用模型实现”跑好；缓存几何、量化分支、MTP、offload 和 tokenizer 都需要一起适配。
@@ -117,7 +119,7 @@ Issue #72 记录该快路径把 489K 原始文本冷 Prefill 的 TTFT 从约 30.
 
 - 在 MetaX 环境下，上游 host register 查找 `libcudart.so` 的路径不存在；项目增加 `libmcruntime.so` 的 `mcHostRegister` / `mcHostUnregister` fallback，把 CPU offload 区域注册为锁页内存，避免退化成可页化内存导致 DMA 变慢。
 - 使用 `/dev/shm/vllm_offload_*.mmap` 存放 offload 区域，并在映射完成后及时 `unlink`、注册退出清理，避免多 GB 文件残留。
-- 对 Qwen4 本地 `OffloadingConnector` 放行，使其可以与 QSA/GDN/PLE 的混合缓存一起工作（Issue #72 提到的 `pd.py` / `qsa.py` 适配）。
+- 对 Qwen4 本地 `OffloadingConnector`（`CPUOffloadingSpec`）放行（PR #107），使其可以与 QSA/GDN/PLE 的混合缓存一起开箱工作，同时仍拦截非本地或自定义 connector。
 
 Issue #72 报告该机制下 75K 上下文从 CPU 回载只需 0.35 s（冷启 4.52 s 的 12.9 倍），并给出 CPU→GPU 44.04 GB/s、GPU→CPU 50.19 GB/s 的实测 DMA 吞吐（参考基线，本次未复测）。
 
@@ -136,6 +138,7 @@ CUDAGraph 对推理延迟很重要（减少 Python/launch 开销），但它对�
 
 - 分派策略只能基于**主机侧张量元数据**（shape、dtype、stride、device、连续性等），不能在 forward 中做会触发 D2H 同步的判断（例如 `.item()`、设备侧 min/max 统计再决定分支），否则会破坏图捕获或引入同步开销。
 - 设备侧自旋等待必须有 bounded watchdog，避免异常时把 GPU 硬件队列卡死；跨 GPU/P2P 场景需要使用正确的 fine-grained 内存分配标志并分阶段验证。
+- 在 C550 上启用 `--async-scheduling` 时，单卡 Qwen4 必须使用 `FULL_DECODE_ONLY` CUDAGraph，不可与 `PIECEWISE` / `FULL_AND_PIECEWISE`（BreakableCUDAGraph）混用，避免触发驱动硬件队列死锁与 `Xnack(0x8)`（见 [Issue #77](https://github.com/ccf-ai-infra/kernvane/issues/77)）。
 - 项目把安全规则写入 `docs/developing/metax_c550_kernel_safety.md`，并要求做单 GPU → 双 GPU → 多 GPU 的阶梯式 bring-up。
 
 ### 7. 测量方法本身也是工程的一部分
@@ -191,5 +194,4 @@ Kernvane 强调区分：
     - [C550 kernel 安全指南](../developing/metax_c550_kernel_safety.md)
     - [生产服务基准方法](../developing/production_serving_benchmark.md)
     - [Serve profiles](../developing/serve_profiles.md)
-- Qwen4 单卡基线数据引用自 [Issue #72](https://github.com/ccf-ai-infra/kernvane/issues/72)，其运行环境（MACA `3.10.3.x` / Torch `2.13.0+metax3.10.3.3`、内部 `Qwen4-35B-A3B-Apsara-INT8-MTP1207-exp` 权重、48 档 CUDAGraph）与本次教程环境（MACA `3.9.0.31` / Torch `2.13.0+metax3.10.1.3`、ModelScope `Apsara-Stack/Qwen4-35B-A3B-INT8` 权重）不同。
-- 本次教程在目标容器上实际验证的是：构建、依赖安装、权重下载与 config 适配、简化配置服务启动与第一条请求成功；完整 `#72` 配置只验证到启动和 `/health` 200，没有在本文环境复测性能数字。
+- Qwen4 单卡基线数据与长文本加速数据引用自 [Issue #72](https://github.com/ccf-ai-infra/kernvane/issues/72) 与 [PR #83](https://github.com/ccf-ai-infra/kernvane/pull/83)（运行环境为 MACA `3.10.3.x` / Torch `2.13.0+metax3.10.3.3`）；原始教程在模力方舟容器上（MACA `3.9.0.31` / Torch `2.13.0+metax3.10.1.3`）验证了从构建、安装到首次推理的端到端流程，PR #85 实机验证了官方 `Apsara-Stack/Qwen4-35B-A3B-INT8` 零改动原生加载与 W8A8 MTP 推理。

@@ -11,13 +11,13 @@
 | [Phase 0 · 准备 C550 容器并连接](#phase-0) | 选镜像、设置密码、SSH 登录（已有容器可跳过） | 进入云端的 C550 Linux 终端 |
 | [Phase 1 · 检查设备、源码和权重需求](#phase-1) | `mx-smi`、源码、`plan`、权重容量估算 | 确认 GPU 可用，知道需要 INT8 权重 |
 | [Phase 2 · 创建 PyTorch 环境并验证 GPU](#phase-2) | venv、Torch 2.13、矩阵乘法 | 一个能在 C550 上计算的 Python 环境 |
-| [Phase 3 · 让 CMake 找到沐曦版 PyTorch 和工具链](#phase-3) | `maca.cmake`、`cmake_maca` 包装脚本 | 能通过 Kernvane 构建的 CMake 兼容层 |
-| [Phase 4 · 构建 Kernvane、安装依赖与准备权重](#phase-4) | 构建三个 wheel、装依赖、下载并适配 INT8 权重 | 可启动的运行环境和可用模型目录 |
+| [Phase 3 · CMake 兼容层（仅 MACA 3.9 旧镜像需要）](#phase-3) | `maca.cmake`、`cmake_maca` 包装脚本 | 绕过 MACA 3.9 镜像 CMake 探测问题 |
+| [Phase 4 · 构建 Kernvane、安装依赖与准备权重](#phase-4) | 构建三个 wheel、装依赖、下载并校验官方 INT8 权重 | 可启动的运行环境和原生可用的模型目录 |
 | [Phase 5 · 启动单卡 Qwen4 服务](#phase-5) | 启动参数、日志里程碑、健康检查 | 运行在 `127.0.0.1:18000` 的服务 |
 | [Phase 6 · 发送第一条推理请求并验证回答](#phase-6) | `curl` 请求、解析 JSON、确认输出 | 模型返回第一条有效回答 |
 | [验收清单](#acceptance) | 检查全链路产物 | 知道哪些已完成、哪些未复测 |
 
-**本次实测环境：** 1 × MetaX C550（64 GiB），MACA `3.9.0.31`，Python 3.12.11，PyTorch `2.13.0+metax3.10.1.3`，Kernvane 提交 `0f80501a10b4a6b3b0026a0b365552d56dc60ed9`（上游 main），模型 `Apsara-Stack/Qwen4-35B-A3B-INT8`。
+**环境说明：** 本教程基于 `main` 分支，支持直接加载 ModelScope 公开模型 `Apsara-Stack/Qwen4-35B-A3B-INT8`，并默认启用无损 C550 长文本 Prefill 内核。云端模力方舟默认镜像为 MACA `3.9.0.31` + PyTorch `2.13.0+metax3.10.1.3`（需配合 Phase 3 兼容层）；生产与性能压测推荐 **MACA `3.10.3.x` + PyTorch `2.13.0+metax3.10.3.3`**（见 [Issue #72](https://github.com/ccf-ai-infra/kernvane/issues/72)）。
 
 **约定：** 只需要复制标有 `bash` 的命令块；`text`、`json` 输出块和表格用于对照，不要粘贴进终端。
 
@@ -84,27 +84,26 @@ Python 3.12.11
 
 ### 1.2 获取最新源码并读取构建计划
 
-新环境可联网时克隆上游仓库；已有源码则确认当前提交和分支。本教程实测的提交是 `0f80501`。建议先固定到该提交，再运行 `plan`，避免上游 main 在你克隆后前进导致输出与教程不一致：
+新环境可联网时直接克隆上游 `main`；已有源码则先拉取最新提交并运行 `plan`：
 
 ```bash
 git clone https://github.com/ccf-ai-infra/kernvane.git /data/kernvane
 cd /data/kernvane
 git fetch origin
-git checkout 0f80501a10b4a6b3b0026a0b365552d56dc60ed9
+git checkout main
+git pull --ff-only origin main
 git rev-parse HEAD
 git status --short
 python tools/kernvane.py plan
 ```
 
-如果 checkout 提示找不到提交，先确认 `git fetch origin` 成功；如果希望跟随最新 main，也可以不 checkout，但要记录自己的 HEAD 并对照后续行为差异。
-
-`plan` 只读取构建锁和检查版本，不安装软件，也不编译。本次 `plan` 输出节选：
+`plan` 只读取构建锁和检查版本，不安装软件，也不编译。输出节选（其中 `checkout` 与 commit hash 对应当前 `HEAD`）：
 
 ```json
 {
-  "checkout": "0f80501a10b4a6b3b0026a0b365552d56dc60ed9",
-  "engine_version": "0.33.0+empty.kernvane.g0f80501a10b4",
-  "backend_version_base": "0.33.0+kernvane.g0f80501a10b4.precompiled",
+  "checkout": "<your-main-commit-sha>",
+  "engine_version": "0.33.0+empty.kernvane.g<short-sha>",
+  "backend_version_base": "0.33.0+kernvane.g<short-sha>.precompiled",
   "provider": "precompiled",
   "runtime": {
     "id": "metax3.10.1.3-torch2.13",
@@ -119,12 +118,10 @@ python tools/kernvane.py plan
 | `lock.engine.ref = v0.33.0` | 项目基于的 vLLM 版本 |
 | `provider = precompiled` | 使用预编译算子方案，仍需构建并安装三个 wheel |
 | `lock.build.python = 3.11 / 3.12` | 本次继续使用 3.12 |
-| `runtime.torch = 2.13.0+metax3.10.1.3` | 安装 Torch 时必须保留 `+` 后的完整版本标识 |
+| `runtime.torch = 2.13.0+metax3.10.1.3` | 安装 Torch 时必须保留 `+` 后的完整版本标识（MACA `3.10.3.x` 环境使用对应 `2.13.0+metax3.10.3.3`） |
 | `runtime.status = validated` | 项目登记为已验证组合，仍需在目标容器逐项验证 |
 
-`engine_pristine: false` 表示引擎源码相对上游基线做过项目内修改，这是 Kernvane 的正常状态。工作区是否有未提交修改看 `git status --short`。后面的兼容配置和模型适配目录都放在仓库外，避免改动 Kernvane 源码。
-
-> 本次复现使用上游 main 的 `0f80501`，它包含 `Qwen4Renderer` / `--tokenizer-mode qwen4`（PR #80）以及 Qwen4 混合量化相关修复（PR #79）。更早的 `da11b22` 不含 `Qwen4Renderer`。复现时请记录自己的 `git rev-parse HEAD`。
+`engine_pristine: false` 表示引擎源码相对上游基线做过项目内修改，这是 Kernvane 的正常状态。工作区是否有未提交修改看 `git status --short`。
 
 ### 1.3 确认权重需求
 
@@ -230,7 +227,10 @@ export TORCH_CUDA_ARCH_LIST=8.0
 
 <a id="phase-3"></a>
 
-## Phase 3 · 让 CMake 找到沐曦版 PyTorch 和工具链
+## Phase 3 · 让 CMake 找到沐曦版 PyTorch 和工具链（仅 MACA 3.9 旧镜像需要）
+
+> [!TIP]
+> 如果你使用的是较新的 **MACA 3.10.3.x** 环境且直接运行 Phase 4.1 `kernvane.py build` 能正常通过，可以跳过本节。仅当你在模力方舟默认 **MACA 3.9.0.31** 镜像中遇到下方表格所列的 CMake / `CUDAToolkit` 探测失败时，才需要配置本节兼容层。
 
 ### 3.1 为什么需要兼容层
 
@@ -417,12 +417,12 @@ ls -lh /data/kernvane-wheels-v7
 cat /data/kernvane-wheels-v7/build.json
 ```
 
-本次应生成：
+应生成三个 wheel 与 `build.json`（其中 `<short-sha>` 为当前源码提交短哈希）：
 
 ```text
-vllm-0.33.0+empty.kernvane.g0f80501a10b4-cp312-cp312-linux_x86_64.whl
-vllm_metax-0.33.0+kernvane.g0f80501a10b4.precompiled.maca3.9.0.31.torch2.13.0-cp312-cp312-linux_x86_64.whl
-kernvane_kernels-0.1.0+kernvane.g0f80501a10b4-py3-none-any.whl
+vllm-0.33.0+empty.kernvane.g<short-sha>-cp312-cp312-linux_x86_64.whl
+vllm_metax-0.33.0+kernvane.g<short-sha>.precompiled.maca3.9.0.31.torch2.13.0-cp312-cp312-linux_x86_64.whl
+kernvane_kernels-0.1.0+kernvane.g<short-sha>-py3-none-any.whl
 build.json
 ```
 
@@ -430,7 +430,7 @@ build.json
 
 ```json
 {
-  "checkout": "0f80501a10b4a6b3b0026a0b365552d56dc60ed9",
+  "checkout": "<your-main-commit-sha>",
   "provider": "precompiled",
   "runtime": { "id": "metax3.10.1.3-torch2.13", "torch": "2.13.0+metax3.10.1.3" },
   "environment": { "maca": "3.9.0.31", "arch": "xcore1002", "jobs": 2 }
@@ -449,9 +449,9 @@ python -m pip install --no-index --no-deps /data/kernvane-wheels-v7/*.whl
 `--no-index --no-deps` 表示只安装本地 wheel，不从网络解析依赖；运行时依赖在 4.3 单独处理。预期看到：
 
 ```text
-Successfully installed kernvane-kernels-0.1.0+kernvane.g0f80501a10b4 \
-  vllm-0.33.0+empty.kernvane.g0f80501a10b4 \
-  vllm-metax-0.33.0+kernvane.g0f80501a10b4.precompiled.maca3.9.0.31.torch2.13.0
+Successfully installed kernvane-kernels-0.1.0+kernvane.g<short-sha> \
+  vllm-0.33.0+empty.kernvane.g<short-sha> \
+  vllm-metax-0.33.0+kernvane.g<short-sha>.precompiled.maca3.9.0.31.torch2.13.0
 ```
 
 此时只有三个 Kernvane 包和 `torch`，`pip check` 会报大量缺失，这是下一步的工作。
@@ -663,59 +663,16 @@ shards 33 bad [] tensors 64617 total_GB 79.325
 no partial files
 ```
 
-### 4.5 让当前 Kernvane 识别这份权重（本地适配）
+### 4.5 验证模型配置与分词器模式
 
-下载后的 `config.json` 使用公开 Qwen4 命名：
-
-```text
-architectures: ["Qwen4MoeForConditionalGeneration"]
-model_type: "qwen4_moe"
-text_config.model_type: "qwen4_moe_text"
-```
-
-当前环境 transformers 5.20.2 只注册了 `qwen4_exp` / `qwen4_exp_text` / `qwen4_exp_vision`，直接加载会报：
-
-```text
-Error parsing config for ...: The checkpoint you are trying to load has model type
-`qwen4_moe` but Transformers does not recognize this architecture.
-```
-
-Kernvane 当前 Qwen4 路径注册的架构是 `Qwen4ExpForConditionalGeneration`。在不修改原始权重和原始目录的前提下，创建一个软链接适配目录，只改写 `config.json`：
-
-```bash
-SRC=/data/models/Qwen4-35B-A3B-INT8
-DST=/data/models/Qwen4-35B-A3B-INT8-exp
-rm -rf "$DST"
-mkdir -p "$DST"
-for f in "$SRC"/*; do
-  b=$(basename "$f")
-  if [[ "$b" == *.safetensors ]]; then
-    ln -s "$f" "$DST/$b"
-  elif [ -d "$f" ]; then
-    cp -r "$f" "$DST/$b"
-  elif [ "$b" != "config.json" ]; then
-    cp "$f" "$DST/$b"
-  fi
-done
-python3 - <<'PY'
-import json
-c = json.load(open('/data/models/Qwen4-35B-A3B-INT8/config.json'))
-c['architectures'] = ['Qwen4ExpForConditionalGeneration']
-c['model_type'] = 'qwen4_exp'
-c['text_config']['model_type'] = 'qwen4_exp_text'
-c['vision_config']['model_type'] = 'qwen4_exp_vision'
-json.dump(c, open('/data/models/Qwen4-35B-A3B-INT8-exp/config.json', 'w'), indent=2)
-PY
-```
-
-验证配置能被 Kernvane 识别，并且 tokenizer mode 自动选择 `qwen4`：
+Kernvane 原生支持公开 `Qwen4MoeForConditionalGeneration` / `qwen4_moe` 配置及 `qwen4` 分词器快路径。下载完 `Apsara-Stack/Qwen4-35B-A3B-INT8` 后，直接用 `ModelConfig` 验证模型目录即可：
 
 ```bash
 cd /data/kernvane
 python - <<'PY'
 from vllm.config import ModelConfig
 mc = ModelConfig(
-    model="/data/models/Qwen4-35B-A3B-INT8-exp",
+    model="/data/models/Qwen4-35B-A3B-INT8",
     trust_remote_code=True,
     dtype="bfloat16",
     max_model_len=4480,
@@ -727,16 +684,14 @@ print("quant:", mc.quantization)
 PY
 ```
 
-本次预期输出：
+预期输出：
 
 ```text
-arch: ['Qwen4ExpForConditionalGeneration']
-model_type: qwen4_exp
+arch: ['Qwen4MoeForConditionalGeneration']
+model_type: qwen4_moe
 tokenizer_mode: qwen4
 quant: compressed-tensors
 ```
-
-说明：这个 `model_type` 改写只是当前版本（transformers 5.20.2 + Kernvane `0f80501`）的兼容做法。以后 Kernvane 或 transformers 原生支持 `qwen4_moe` 后，应优先使用官方配置方式。
 
 > [!WARNING]
 > 后面的启动命令使用 `--trust-remote-code`。transformers/vLLM 会执行模型目录中的自定义 Python 代码（tokenizer/processor 等）；只对来源可信、并且已经核对文件列表和索引哈希的模型目录开启，不要把模型路径指向来源不明的目录。
@@ -765,7 +720,7 @@ export VLLM_ENGINE_READY_TIMEOUT_S=3600
 export VLLM_METAX_QSA_INDEX_SHARE=0
 cd /data/kernvane
 exec python tools/kernvane.py serve \
-  --model /data/models/Qwen4-35B-A3B-INT8-exp \
+  --model /data/models/Qwen4-35B-A3B-INT8 \
   --port 18000 -- \
   --served-model-name qwen4-35b-a3b \
   --tensor-parallel-size 1 \
@@ -796,7 +751,10 @@ chmod +x /data/start_qwen4.sh
 | `--gpu-memory-utilization 0.85` | 允许 vLLM 使用的 GPU 显存比例 |
 | `--engram-config '{"cpu_offload":true}'` | 把 PLE/ngram embedding 放到 CPU，避免单卡权重放不下 |
 | `--tool-call-parser qwen3_coder --reasoning-parser qwen3` | 解析 Qwen 系列工具调用和思考字段 |
-| `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` | 只对 decode 启用 CUDA Graph |
+| `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` | 只对 decode 启用 CUDA Graph（切勿在开启 `--async-scheduling` 时改用 `PIECEWISE` / `FULL_AND_PIECEWISE`，见 [Issue #77](https://github.com/ccf-ai-infra/kernvane/issues/77)） |
+
+> [!NOTE]
+> C550 无损长文本 QSA + GDN Prefill 内核默认已开启（`VLLM_METAX_QSA_INDEX_SHARE=0` 与 `VLLM_METAX_QSA_PREFILL_BLOCK_SHARE=0` 默认保持严格无损），无需在脚本中额外配置一长串算子开关。
 
 ### 5.2 启动并观察日志
 
@@ -811,8 +769,8 @@ tail -f /data/qwen4-serve.log
 ```text
 Version info: mcoplib_Version = '0.4.16' ...
 INFO: Torch version compatibility check passed ...
-Resolved architecture: Qwen4ExpForConditionalGeneration
-Defaulting to tokenizer_mode='qwen4' for Qwen4ExpForConditionalGeneration
+Resolved architecture: Qwen4MoeForConditionalGeneration
+Defaulting to tokenizer_mode='qwen4' for Qwen4MoeForConditionalGeneration
 Using max model len 4480
 ...
 Loading safetensors checkpoint shards: 100% Completed | 33/33
@@ -950,8 +908,7 @@ print(response.choices[0].message.content)
 
 | 问题 | 去哪里看 |
 | --- | --- |
-| 模型报 `qwen4_moe` 不被 transformers 识别 | [如何适配模型配置](./how-to-qwen4-c550.md#config-adapt) |
-| 启用 CPU KV Offload 报 `requires the native NixlConnector` | [如何启用完整基线配置](./how-to-qwen4-c550.md#full-baseline) |
+| 需要启用 512K 上下文、MTP 推测解码或 14 GiB Native CPU KV Offload | [如何启用完整基线配置](./how-to-qwen4-c550.md#full-baseline) |
 | `libmpi.so.40` 找不到、CMake 报错、启动很久没日志 | [如何排查常见启动错误](./how-to-qwen4-c550.md#troubleshooting) |
 | 需要停止、重启、清理 `/dev/shm` 或升级 Kernvane | [如何停止、重启和升级服务](./how-to-qwen4-c550.md#lifecycle) |
 | 为什么需要专用 C550 kernel、CPU KV Offload 难在哪里 | [Kernvane 的主要创新与突破难点](./explanation-kernvane.md#innovation) |
@@ -967,7 +924,7 @@ print(response.choices[0].message.content)
 | CMake 兼容层 | `which cmake_maca` 指向 `/data/kernvane-cmake-fix/bin/cmake_maca` | 已验证 |
 | 构建产物 | 三个 wheel 和 `build.json` 生成，退出码为 0 | 已验证 |
 | 运行时依赖 | 核心包导入 OK；`pip check` 只剩已知可选告警 | 已验证 |
-| 权重 | 33 个分片完整性检查通过；配置适配后可被 `ModelConfig` 识别 | 已验证 |
+| 权重 | 33 个分片完整性检查通过；`ModelConfig` 原生识别 `Qwen4MoeForConditionalGeneration` | 已验证 |
 | 服务启动 | `/health` 返回 200，`/v1/models` 列出 `qwen4-35b-a3b` | 已验证 |
 | 第一条请求 | `/v1/chat/completions` 返回 200，非空 `content`，`finish_reason=stop` | 已验证 |
 | 完整 Issue #72 基线 | 按 How-to 配置启动，健康检查通过 | 仅验证启动/健康检查，未复测性能 |

@@ -1,6 +1,6 @@
 # How-to Guide · Qwen4-35B-A3B/C550 部署进阶任务
 
-本页假设你已经完成 [第一次部署教程](./tutorial-qwen4-c550.md) 的基础流程，或已经有一个可用的 C550/Kernvane 环境。这里集中解决具体任务：开启完整基线、适配模型配置、排查报错、重启与升级。
+本页假设你已经完成 [第一次部署教程](./tutorial-qwen4-c550.md) 的基础流程，或已经有一个可用的 C550/Kernvane 环境。这里集中解决具体任务：开启完整单卡基线、排查报错、重启与升级。
 >
 > 返回：[文档总览](./README.md) · 第一次部署：[Tutorial](./tutorial-qwen4-c550.md) · 原理说明：[Explanation](./explanation-kernvane.md)
 
@@ -9,15 +9,14 @@
 | 任务 | 适用场景 | 完成后你会得到 |
 | --- | --- | --- |
 | [如何启用 Issue #72 的完整单卡基线配置](#full-baseline) | 需要 MTP、14 GiB CPU KV Offload、524288 上下文和 32 并发 | 完整配置服务启动并通过 `/health` |
-| [如何适配当前 Kernvane 无法直接识别的模型配置](#config-adapt) | 使用公开 `Qwen4MoeForConditionalGeneration` / `qwen4_moe` 权重 | 一个可被 `ModelConfig` 识别的软链接模型目录 |
 | [如何排查常见启动错误](#troubleshooting) | 构建、导入、加载模型或启动服务报错 | 能定位根因并采用最小修复 |
 | [如何停止、重启、清理和升级服务](#lifecycle) | 需要换启动参数、清理显存、重建 wheel | 干净地重启或升级到新提交 |
 
 **前提假设：**
 
-- 已有 `/data/kernvane`（已构建并安装某个版本的 wheel）；
+- 已有 `/data/kernvane`（已构建并安装三个 wheel）；
 - 已有 `/data/kernvane-env`，三件套 `vllm`、`vllm_metax`、`kernvane-kernels` 已安装；
-- 已有 `/data/models/Qwen4-35B-A3B-INT8` 和适配目录 `/data/models/Qwen4-35B-A3B-INT8-exp`；
+- 已有 `/data/models/Qwen4-35B-A3B-INT8`；
 - 当前终端能执行 `mx-smi`，并且知道当前服务的端口（本页以 `18000` 为例）。
 
 <a id="full-baseline"></a>
@@ -56,62 +55,7 @@ df -h /dev/shm
 
 如果 `/dev/shm` 明显小于 15 GiB，需要调小 `--kv-offloading-size` 或调整容器配置。
 
-### 步骤 3：处理 OffloadingConnector 校验限制
-
-直接启用 `--kv-offloading-backend native --kv-offloading-size 14` 会报：
-
-```text
-ValueError: Qwen4Exp PD currently requires the native NixlConnector.
-```
-
-原因是 `vllm_metax/models/qwen4_exp/metax/pd.py` 的 `validate_pd_config()` 和 `qsa.py` 的 `supports_kv_connector()` 只允许 `NixlConnector`，需要放行本地 `OffloadingConnector`。这是当前版本的本地适配，**不是官方通用方案**。
-
-修改 `vllm_metax/models/qwen4_exp/metax/pd.py` 的 `validate_pd_config()`：
-
-```python
-    transfer = vllm_config.kv_transfer_config
-    if transfer is None or transfer.kv_connector is None:
-        return
-    if (
-        transfer.kv_connector == "OffloadingConnector"
-        and not transfer.kv_connector_module_path
-    ):
-        return
-    if not supports_nixl_transfer(vllm_config):
-        raise ValueError("Qwen4Exp PD currently requires the native NixlConnector.")
-```
-
-修改 `vllm_metax/models/qwen4_exp/metax/qsa.py` 的 `supports_kv_connector()`：
-
-```python
-        if supports_nixl_transfer(config):
-            return True
-        transfer = config.kv_transfer_config
-        return (
-            transfer is not None
-            and transfer.kv_connector == "OffloadingConnector"
-            and not transfer.kv_connector_module_path
-        )
-```
-
-修改源码后重新构建并安装 wheel；本地验证也可以同时改已安装包中的同名文件：
-
-```text
-/data/kernvane-env/lib/python3.12/site-packages/vllm_metax/models/qwen4_exp/metax/pd.py
-/data/kernvane-env/lib/python3.12/site-packages/vllm_metax/models/qwen4_exp/metax/qsa.py
-```
-
-确认四处（源码与 site-packages）都包含 `OffloadingConnector`：
-
-```bash
-grep -n 'OffloadingConnector' \
-  /data/kernvane/vllm_metax/models/qwen4_exp/metax/pd.py \
-  /data/kernvane/vllm_metax/models/qwen4_exp/metax/qsa.py \
-  /data/kernvane-env/lib/python3.12/site-packages/vllm_metax/models/qwen4_exp/metax/pd.py \
-  /data/kernvane-env/lib/python3.12/site-packages/vllm_metax/models/qwen4_exp/metax/qsa.py
-```
-
-### 步骤 4：准备完整配置启动脚本
+### 步骤 3：准备完整配置启动脚本
 
 ```bash
 cat > /data/start_qwen4_full.sh <<'EOS'
@@ -125,10 +69,11 @@ export HF_HOME=/data/huggingface_home
 export HF_HUB_CACHE=$HF_HOME/hub
 export VLLM_ENGINE_READY_TIMEOUT_S=3600
 export VLLM_METAX_QSA_INDEX_SHARE=0
+export VLLM_METAX_QSA_PREFILL_BLOCK_SHARE=0
 export VLLM_METAX_ADAPTIVE_K=1
 cd /data/kernvane
 exec python tools/kernvane.py serve \
-  --model /data/models/Qwen4-35B-A3B-INT8-exp \
+  --model /data/models/Qwen4-35B-A3B-INT8 \
   --port 18000 -- \
   --served-model-name qwen4-35b-a3b \
   --tensor-parallel-size 1 \
@@ -142,14 +87,22 @@ exec python tools/kernvane.py serve \
   --engram-config '{"cpu_offload":true}' \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":11,"num_speculative_tokens_per_batch_size":[[1,8,11],[9,16,4],[17,32,3]],"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"int8"}' \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16,24,32,48,64,96,128,160,192,256,384,512]}'
 EOS
 chmod +x /data/start_qwen4_full.sh
 ```
 
-> Issue #72 提到的一些细粒度环境变量（例如 `VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550`、`VLLM_METAX_GDN_F2_C550_V4` 等）在当前 main 的 `vllm_metax/envs.py` 中已不存在或改名，设置会打印 `Unknown vLLM environment variable detected`。以当前源码里的变量名为准。
+**关键配置说明：**
 
-### 步骤 5：启动并验收
+- **无损长文本算子已默认开启**：`vllm_metax/envs.py` 已默认启用全部 11 个 C550 长文本预填充开关（包括 `VLLM_METAX_QSA_INDEXER_MCTLASS_C550`、`VLLM_METAX_QSA_INDEXER_BM64_U16_C550`、`VLLM_METAX_QSA_SPARSE_HM_NVFP4_C550`、`VLLM_METAX_QSA_SPARSE_HM_BLK4_C550`、`VLLM_METAX_QSA_SPARSE_2ROW_C550`、`VLLM_METAX_GDN_F2_C550_V4`、`VLLM_METAX_GDN_CHUNK_H_C550`、`VLLM_METAX_GDN_CHUNK_O_C550`），单卡 512K 冷 Prefill 可提速 `1.21×` 且严格无损（`VLLM_METAX_QSA_INDEX_SHARE=0`、`VLLM_METAX_QSA_PREFILL_BLOCK_SHARE=0`）。仅在对比基线或排查问题时才需手动将其设为 `0`。
+- **官方 W8A8 MTP 权重选档**：`Apsara-Stack/Qwen4-35B-A3B-INT8` 自带官方 W8A8 量化 MTP 权重。如果以稳健低显存为主，可将 `--speculative-config` 简化为固定 `num_speculative_tokens: 3` 或 `4`（如 `{"method":"mtp","num_speculative_tokens":4,"index_share_for_mtp_iteration":true}`，此时无需 `VLLM_METAX_ADAPTIVE_K=1`）；高并发吞吐压测可使用脚本中的 `Adaptive-K` 分档配置。
+- **显式限制 `cudagraph_capture_sizes`**：不指定 `cudagraph_capture_sizes` 会默认捕获过多档位，显著拉长首次启动耗时（163 秒以上）并多占显存；按目标并发显式收敛档位（例如上例 17 档，或按 Issue #72 使用 48 档 `1..512`）可同时缩短启动时间并留出更多 HBM KV 空间。
+- **SDK/Torch 版本差异**：模力方舟默认镜像为 MACA `3.9.0.31` + Torch `2.13.0+metax3.10.1.3`（可用于功能验证）；长期生产与 512K/高并发压测建议使用 **MACA `3.10.3.x` + Torch `2.13.0+metax3.10.3.3`**。
+
+> [!WARNING]
+> **硬件安全红线**：在 MetaX C550 上启用 `--async-scheduling` 时，**必须保持 `cudagraph_mode: "FULL_DECODE_ONLY"`**，切勿改为 `PIECEWISE` 或 `FULL_AND_PIECEWISE`（BreakableCUDAGraph），否则高负载下可能触发驱动硬件队列死锁或 `Xnack(0x8)`，详见 [Issue #77](https://github.com/ccf-ai-infra/kernvane/issues/77)。
+
+### 步骤 4：启动并验收
 
 ```bash
 setsid nohup /data/start_qwen4_full.sh > /data/qwen4-serve-full.log 2>&1 < /dev/null &
@@ -183,65 +136,7 @@ curl -sS -m 10 http://127.0.0.1:18000/v1/models
 
 预期 `/health` 返回 200，`/v1/models` 包含 `qwen4-35b-a3b`。
 
-**与 Issue #72 的已知差异：** 本次没有指定 #72 的 48 档 CUDAGraph sizes，默认使用更多 graph capture 档位，因此本次 KV 容量为 `7.66 GiB / 913,329 tokens`，与 #72 报告的 `7.32 GiB / 1,135,594 tokens` 有差异；另外本次 SDK/Torch 版本和权重目录也与 #72 不同。不要直接把两组容量或性能数字当作等价对比。
-
-<a id="config-adapt"></a>
-
-## 如何适配当前 Kernvane 无法直接识别的模型配置
-
-### 现象
-
-使用公开 `Apsara-Stack/Qwen4-35B-A3B-INT8` 或 `Qwen/Qwen4-35B-A3B` 权重时，`config.json` 通常是：
-
-```text
-architectures: ["Qwen4MoeForConditionalGeneration"]
-model_type: "qwen4_moe"
-text_config.model_type: "qwen4_moe_text"
-vision_config.model_type: "qwen4_moe_vision"
-```
-
-当前环境 transformers 5.20.2 不识别 `qwen4_moe`，`ModelConfig` 会报：
-
-```text
-The checkpoint you are trying to load has model type `qwen4_moe` but Transformers does not recognize this architecture.
-```
-
-### 解决步骤
-
-1. 不修改原始权重目录和原始 `config.json`；
-2. 创建软链接适配目录 `/data/models/<name>-exp`；
-3. 复制所有权重以外的文件（含 tokenizer、`*.py`、`tokenizer-compat/` 等），对 `.safetensors` 使用软链接；
-4. 只在适配目录的 `config.json` 中修改四处：
-
-```python
-c['architectures'] = ['Qwen4ExpForConditionalGeneration']
-c['model_type'] = 'qwen4_exp'
-c['text_config']['model_type'] = 'qwen4_exp_text'
-c['vision_config']['model_type'] = 'qwen4_exp_vision'
-```
-
-可直接复用 Tutorial Phase 4.5 的命令。适配完成后用下面的最小检查确认：
-
-```bash
-cd /data/kernvane
-python - <<'PY'
-from vllm.config import ModelConfig
-mc = ModelConfig(
-    model="/data/models/Qwen4-35B-A3B-INT8-exp",
-    trust_remote_code=True,
-    dtype="bfloat16",
-    max_model_len=4480,
-)
-print("arch:", mc.architectures)
-print("model_type:", mc.hf_config.model_type)
-print("tokenizer_mode:", mc.tokenizer_mode)
-print("quant:", mc.quantization)
-PY
-```
-
-期望看到 `arch: ['Qwen4ExpForConditionalGeneration']`、`model_type: qwen4_exp`、`tokenizer_mode: qwen4`、`quant: compressed-tensors`。如果输出不同，先检查适配目录中的 `config.json` 是否覆盖了原始文件，以及 `import vllm_metax` 是否来自当前 venv。
-
-> 该适配依赖当前 transformers 版本（5.20.2）和 Kernvane 的 Qwen4Exp 路径。升级 Kernvane 或 transformers 后可能不再需要，优先使用官方原生支持。
+**与 Issue #72 的已知差异：** 若未指定 #72 的 48 档 CUDAGraph sizes，默认会使用更多 graph capture 档位，例如捕获后 KV 容量可能为 `7.66 GiB / 913,329 tokens`，与 #72 报告的 `7.32 GiB / 1,135,594 tokens` 有差异；另外 SDK/Torch 版本和权重目录若与 #72 不同，也不要直接把两组容量或性能数字当作等价对比。
 
 <a id="troubleshooting"></a>
 
@@ -267,10 +162,9 @@ PY
 | `CUDA_nvrtc_LIBRARY-NOTFOUND` / `CUDA::cudart` 不存在 | 无独立 NVRTC 与标准 CUDA 工具链 | 使用兼容层 `maca.cmake` 的库映射和包装脚本 |
 | `mcoplib` 提示 `Release maca version incompatibility` | 容器 SDK 3.9.0.31 与私有包构建号不同 | 确认出现 `MACA minimum compatibility check passed`；若出现符号/算子错误再核对 SDK 与包版本 |
 | `deep_ep` / `deep_gemm` 缺失，`lmcache` 版本告警 | 沐曦索引缺少 Torch 2.13 对应版本；lmcache 有可选依赖和版本上限 | 本次部署和第一条请求不受影响；启用相关功能时再处理 |
-| `The checkpoint ... model type qwen4_moe but Transformers does not recognize this architecture` | transformers 5.20.2 只支持 `qwen4_exp` 配置类 | 按[配置适配](#config-adapt)创建软链接适配目录 |
-| 没有 `--tokenizer-mode qwen4` 或缺少 `Qwen4Renderer` | 使用了早于 PR #80 的 Kernvane 提交 | 更新到包含 PR #80 的提交（如本次 `0f80501`）并重新构建安装 wheel |
-| `ValueError: Qwen4Exp PD currently requires the native NixlConnector.` | CPU KV Offload 的 `OffloadingConnector` 被 P/D 校验拦截 | 按[完整基线配置](#full-baseline)修改 `pd.py` 与 `qsa.py` |
-| `Unknown vLLM environment variable detected: VLLM_METAX_...` | 该环境变量在当前 main 不存在或改名 | 不设置未知变量，以当前 `vllm_metax/envs.py` 为准 |
+| `ValueError: Qwen4Exp currently requires the native NixlConnector or local CPU OffloadingConnector.` | 配置了不受支持的第三方/自定义 KV connector | 本地 CPU KV 卸载请使用原生 `--kv-offloading-backend native`；跨节点 P/D 使用原生 `NixlConnector` |
+| `Unknown vLLM environment variable detected: VLLM_METAX_...` | 环境变量名拼写错误或不在注册表中 | 核对当前源码 `vllm_metax/envs.py` 中的变量名 |
+| 开启 `--async-scheduling` 后卡死或出现 `Xnack(0x8)` / 硬件队列超时 | 将 `--async-scheduling` 与 `PIECEWISE` / `FULL_AND_PIECEWISE` CUDAGraph 混用 | 改为 `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`，详见 [Issue #77](https://github.com/ccf-ai-infra/kernvane/issues/77) |
 | 启动很久没有新日志 | 首次 `mxcc` JIT 编译或 CUDA Graph capture | 用 `ps`/`mx-smi` 确认仍在工作；本次首次启动超过 10 分钟 |
 | `/dev/shm` 空间不足或有残留 `vllm_offload_*.mmap` | CPU KV Offload 需要约 14 GiB `/dev/shm` | 检查 `df -h /dev/shm`；停止服务后清理残留 mmap 文件 |
 | 显存不足 OOM | BF16 权重放不下，或上下文/并发/缓存过大 | 使用 INT8 权重与 `--engram-config '{"cpu_offload":true}'`，先降低 `max-model-len`、`max-num-seqs` 验证 |
@@ -329,7 +223,5 @@ python -m pip check
 
 注意：
 
-- 新提交可能包含新的修复或特性（例如 PR #80 的 Qwen4Renderer、PR #79 的混合量化检测）；先看 `plan` 和 `git log`；
-- 之前手改过的本地补丁（如 `pd.py`/`qsa.py` 的 `OffloadingConnector` 放行）在更新源码后可能被覆盖，需要重新核对并应用；
-- 重新构建后重新确认 `/data/models/Qwen4-35B-A3B-INT8-exp` 适配目录是否仍适用；
+- 升级前先查看 `python tools/kernvane.py plan` 和 `git log`，确认三个 wheel 来自同一个 commit；
 - 升级后先按 Tutorial 的简化配置启动并验证第一条请求，再决定是否启用完整基线配置。

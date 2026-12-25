@@ -20,8 +20,8 @@ Kernvane 将 vLLM 推理引擎、MetaX 后端与 GPU 算子集成在统一的版
 
 | 特性 | 说明 |
 | --- | --- |
-| 面向 MetaX GPU 的硬件适配 | 覆盖 MACA/CMake 工具链、私有算子包，以及 C550 上的关键 Prefill/Decode kernel |
-| 面向有限显存的内存优化 | 支持 INT8 权重、PLE CPU offload、KV cache 量化；Native CPU KV Offload 在当前版本启用前需要按 How-to 适配 `OffloadingConnector` 校验 |
+| 面向 MetaX GPU 的硬件适配 | 覆盖 MACA/CMake 工具链、私有算子包，以及 C550 上的关键 Prefill/Decode kernel（内置 512K 无损长文本 QSA + GDN Prefill 内核与官方 `qwen4_moe` 原生支持） |
+| 面向有限显存的内存优化 | 支持 INT8 权重、PLE CPU offload、KV cache 量化，以及原生锁页 Native CPU KV Offload（详见 [How-to](./how-to-qwen4-c550.md#full-baseline)） |
 | 版本锁定与可复现构建 | `plan` / `build` / `deps` 将引擎、后端、kernel 与运行时版本绑定，`build.json` 记录 commit、环境和校验信息 |
 
 架构概览（概念示意）：
@@ -82,18 +82,16 @@ Tutorial 中使用 `curl` 请求 `/v1/chat/completions`，本次实际得到的�
 > 如果你已经拥有可用的 C550 容器和连接方式（Web 终端、SSH、VS Code Remote 等），可以跳过 Phase 0，直接从设备检查开始。
 
 <details>
-<summary>查看完整验证环境与验证范围</summary>
+<summary>查看验证环境与生产推荐环境</summary>
 
-| 项目 | 本次环境 |
-| --- | --- |
-| 镜像 Python | 3.12.11（原镜像 Torch 为 2.10 系列） |
-| MACA SDK | 3.9.0.31 |
-| 新建 venv PyTorch | `2.13.0+metax3.10.1.3` |
-| Kernvane 提交 | `0f80501a10b4a6b3b0026a0b365552d56dc60ed9`（上游 main） |
-| 模型 | `Apsara-Stack/Qwen4-35B-A3B-INT8`（ModelScope，33 个分片，约 79.3 GB） |
-| Kernel provider | `precompiled` |
-
-本次实际验证到：构建并安装三个 Kernvane wheel、安装运行时依赖、下载并校验 INT8 权重、启动简化单卡服务（`/health` 返回 200），以及发送第一条 `/v1/chat/completions` 请求得到回答。完整 Issue #72 配置只验证到启动和 `/health` 返回 200，未重新复测性能数据。
+| 项目 | 模力方舟云镜像环境 | 生产推荐环境（Issue #72） |
+| --- | --- | --- |
+| 镜像 Python | 3.12.11（原镜像 Torch 为 2.10 系列） | 3.12 |
+| MACA SDK | 3.9.0.31（需配置 Phase 3 CMake 兼容层） | `3.10.3.x` |
+| venv PyTorch | `2.13.0+metax3.10.1.3` | `2.13.0+metax3.10.3.3` |
+| Kernvane 分支 | `main` | `main` |
+| 模型 | `Apsara-Stack/Qwen4-35B-A3B-INT8`（ModelScope，33 个 safetensors 分片，约 79.3 GB） | 同左 |
+| Kernel provider | `precompiled` | `precompiled` / `source` |
 
 </details>
 
@@ -111,7 +109,7 @@ Tutorial 中使用 `curl` 请求 `/v1/chat/completions`，本次实际得到的�
 | [Phase 0 · 准备容器](./tutorial-qwen4-c550.md#phase-0) | 选择 C550 与镜像，连接容器（已有容器可跳过） | `mx-smi` 显示 `MetaX C550 / Available` |
 | [Phase 1 · 设备与源码](./tutorial-qwen4-c550.md#phase-1) | 检查 GPU、源码和构建计划，确认权重需求 | `plan` 输出 runtime 与 commit |
 | [Phase 2 · 运行时配置](./tutorial-qwen4-c550.md#phase-2) | 创建 venv，安装指定 PyTorch 和构建依赖，验证 GPU | 输出 `Matmul OK` |
-| [Phase 3 · 编译环境](./tutorial-qwen4-c550.md#phase-3) | 配置 MACA 兼容 CMake 与 `cmake_maca` | `which cmake_maca` 指向 `/data/kernvane-cmake-fix/bin/cmake_maca` |
-| [Phase 4 · 构建与权重](./tutorial-qwen4-c550.md#phase-4) | 构建三个 wheel、安装依赖、下载并适配 INT8 权重 | 成功生成三个 wheel 和 `build.json`，安装后 `ModelConfig` 能正确识别模型 |
+| [Phase 3 · 编译环境（旧镜像可选）](./tutorial-qwen4-c550.md#phase-3) | 仅在旧版 MACA 3.9 镜像 CMake 探测失败时配置 `maca.cmake` 与 `cmake_maca` | `which cmake_maca` 指向可用包装脚本或系统 SDK |
+| [Phase 4 · 构建与权重](./tutorial-qwen4-c550.md#phase-4) | 构建三个 wheel、安装依赖、下载并校验官方 INT8 权重 | 成功生成三个 wheel 和 `build.json`，安装后 `ModelConfig` 原生识别 `Qwen4MoeForConditionalGeneration` |
 | [Phase 5 · 启动服务](./tutorial-qwen4-c550.md#phase-5) | 加载 Qwen4 并启动 API 服务 | `/health` 返回 `HTTP 200` |
 | [Phase 6 · 第一次推理](./tutorial-qwen4-c550.md#phase-6) | 发送 Chat Completion 请求并读取回答 | 收到非空 `content`，`finish_reason=stop` |
