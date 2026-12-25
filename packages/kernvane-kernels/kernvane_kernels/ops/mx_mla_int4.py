@@ -5,11 +5,21 @@
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 from pathlib import Path
 
 import torch
 
-from kernvane_kernels.runtime.jit import KernelLibrary, resolve_csrc_root
+from kernvane_kernels.runtime.arch import get_arch_info
+from kernvane_kernels.runtime.jit import (
+    KernelLibrary,
+    compute_source_hash,
+    resolve_csrc_root,
+)
+from kernvane_kernels.runtime.policy import (
+    format_mla_shape_key,
+    lookup_dispatch,
+)
 
 OP_NAME = "mx_mla_int4"
 
@@ -106,6 +116,119 @@ LIBRARY = KernelLibrary(
     prebuilt_path=_PREBUILT,
     configure_fn=_configure,
 )
+
+
+@lru_cache(maxsize=1)
+def mx_mla_int4_source_version() -> str:
+    """Return cached recursive SHA-256 hash of mx_mla_int4 native sources."""
+    if _CSRC.is_file():
+        return compute_source_hash(_CSRC, (_COMMON_INC,))
+    return "prebuilt"
+
+
+def can_use_mla_q_pack2(
+    *,
+    num_heads: int,
+    seq_len_q: int,
+    orig_ndim: int,
+    shared_indices: bool,
+    broadcast_idx: bool,
+) -> bool:
+    """Strict semantic invariant for Q_PACK=2 across MLA kernels.
+
+    Q_PACK=2 packs two queries from the same request into one M=16 MMA tile
+    reading a single shared top-k index row. It MUST NEVER be enabled unless
+    index semantics explicitly guarantee shared indices across tokens.
+    """
+    return bool(
+        (broadcast_idx or shared_indices)
+        and orig_ndim == 4
+        and seq_len_q >= 2
+        and num_heads <= 8
+    )
+
+
+def select_mx_mla_int4_config(
+    *,
+    batch_size: int,
+    seq_len_q: int,
+    num_heads: int,
+    topk: int,
+    group_size: int,
+    orig_ndim: int,
+    shared_indices: bool,
+    broadcast_idx: bool,
+    page_stride_padded: bool = False,
+    arch: str = "xcore1000",
+    device_name: str | None = None,
+    is_cudagraph: bool = True,
+    eff_topk: int | None = None,
+    force_q_pack: int | None = None,
+) -> tuple[int, int]:
+    """Host-metadata-only selector returning ``(q_pack, num_splits)``.
+
+    Dispatch table entries may choose between verified configurations, but can
+    NEVER relax the ``can_use_mla_q_pack2`` semantic guard.
+    """
+    q_pack2_allowed = can_use_mla_q_pack2(
+        num_heads=num_heads,
+        seq_len_q=seq_len_q,
+        orig_ndim=orig_ndim,
+        shared_indices=shared_indices,
+        broadcast_idx=broadcast_idx,
+    )
+    if force_q_pack is not None:
+        if force_q_pack == 2 and not q_pack2_allowed:
+            raise ValueError(
+                "Q_PACK=2 is forbidden unless shared/broadcast indices, 4D q, "
+                "S_q >= 2, and H_q <= 8 are explicitly satisfied."
+            )
+        if force_q_pack not in (1, 2):
+            raise ValueError(f"Unsupported q_pack={force_q_pack}; expected 1 or 2")
+        q_pack = force_q_pack
+    else:
+        num_q = batch_size * seq_len_q
+        q_pack = 2 if (q_pack2_allowed and num_q >= 24) else 1
+        variant = f"mla_int4_{mx_mla_row_bytes(group_size)}"
+        shape_key = format_mla_shape_key(
+            variant,
+            batch_size,
+            seq_len_q,
+            num_heads,
+            topk,
+            eff_topk,
+            group_size=group_size,
+            shared_indices=(broadcast_idx or shared_indices),
+            page_stride_padded=page_stride_padded,
+            is_cudagraph=is_cudagraph,
+        )
+        override = lookup_dispatch(
+            OP_NAME,
+            arch,
+            variant,
+            shape_key,
+            expected_op_version=mx_mla_int4_source_version(),
+            expected_device_name=device_name,
+            require_verified=True,
+        )
+        if override is not None:
+            rec_qp = override.get("q_pack")
+            if rec_qp == 2 and q_pack2_allowed:
+                q_pack = 2
+            elif rec_qp == 1:
+                q_pack = 1
+            rec_splits = override.get("num_splits")
+            if isinstance(rec_splits, int) and 1 <= rec_splits <= 16:
+                return q_pack, rec_splits
+
+    num_splits = choose_num_splits(
+        batch_size * seq_len_q,
+        num_heads,
+        topk,
+        q_pack=q_pack,
+        seq_len_q=seq_len_q,
+    )
+    return q_pack, num_splits
 
 
 def mx_mla_row_bytes(group_size: int = 32) -> int:
@@ -277,6 +400,7 @@ def mx_mla_int4_sparse_decode(
     out: torch.Tensor | None = None,
     out_lse: torch.Tensor | None = None,
     shared_indices: bool = False,
+    force_q_pack: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Wave64 Hybrid INT8/BF16-MMA Split-K Sparse Decode over MX-MLA-288/320 KV cache.
 
@@ -328,11 +452,26 @@ def mx_mla_int4_sparse_decode(
             raise ValueError("Expected one row of indices per query")
         idx_stride_req = S_q * topk
 
-    can_share = (broadcast_idx or shared_indices) and orig_ndim == 4 and S_q >= 2
-    q_pack = 2 if (can_share and H_q <= 8 and num_q >= 24) else 1
-
+    arch = get_arch_info(q_3d.device)
+    is_cg = bool(torch.cuda.is_current_stream_capturing())
+    page_padded = (block_stride - block_size * row_bytes) > 0
+    q_pack, selected_splits = select_mx_mla_int4_config(
+        batch_size=B,
+        seq_len_q=S_q,
+        num_heads=H_q,
+        topk=topk,
+        group_size=group_size,
+        orig_ndim=orig_ndim,
+        shared_indices=shared_indices,
+        broadcast_idx=broadcast_idx,
+        page_stride_padded=page_padded,
+        arch=arch.family,
+        device_name=arch.device_name,
+        is_cudagraph=is_cg,
+        force_q_pack=force_q_pack,
+    )
     if num_splits is None:
-        num_splits = choose_num_splits(num_q, H_q, topk, q_pack=q_pack, seq_len_q=S_q)
+        num_splits = selected_splits
 
     dev = q_3d.device
     if out is None:
