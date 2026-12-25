@@ -27,6 +27,9 @@ MOE_KDA_CSRC = C550_CSRC_DIR / "c550_moe_kda_ops.cu"
 MOE_KDA_DEFAULT_SO = OPS_DIR / "_c550_moe_kda_ops.so"
 PAGED_MQA_CSRC = C550_CSRC_DIR / "c550_int8_paged_mqa.cu"
 PAGED_MQA_DEFAULT_SO = OPS_DIR / "_c550_int8_paged_mqa.so"
+PREFILL_OPS_CSRC = C550_CSRC_DIR / "c550_prefill_ops.cu"
+PREFILL_OPS_DEFAULT_SO = OPS_DIR / "_c550_prefill_ops.so"
+MASKED_MHA_CSRC = CSRC_DIR / "attention" / "masked_mha_ctk64.cu"
 
 
 def collect_local_includes(
@@ -205,5 +208,88 @@ def build_decode_ops_ext(
                 os.replace(tmp_dest, dest)
                 write_sidecar_hash(dest, src_hash)
             return ext
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+_MASKED_MHA_EXT: Any = None
+
+
+def load_masked_mha_ctk64_ext() -> Any:
+    """Load or hash-keyed JIT-build the C550 INT8 Masked MHA CTK64 extension."""
+    global _MASKED_MHA_EXT
+    if _MASKED_MHA_EXT is not None:
+        return _MASKED_MHA_EXT
+
+    import importlib
+
+    for mod_name in (
+        "kernvane_kernels.ops._c550_masked_mha_ctk64",
+        "vllm_metax.ops._c550_masked_mha_ctk64",
+        "vllm_metax.models.glm5next.metax._sage21_masked_mha_ctk64",
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file and MASKED_MHA_CSRC.is_file():
+            fresh, reason = check_prebuilt_so_freshness(
+                Path(mod_file), [MASKED_MHA_CSRC]
+            )
+            if not fresh:
+                logger.warning(
+                    "Skipping stale prebuilt extension %s (%s); rebuilding from %s",
+                    mod_file,
+                    reason,
+                    MASKED_MHA_CSRC,
+                )
+                continue
+        _MASKED_MHA_EXT = mod
+        return _MASKED_MHA_EXT
+
+    from torch.utils.cpp_extension import load
+
+    if not MASKED_MHA_CSRC.is_file():
+        raise FileNotFoundError(f"Kernel source not found: {MASKED_MHA_CSRC}")
+
+    src_hash = compute_sources_sha256([MASKED_MHA_CSRC])
+    build_dir = get_kernvane_cache_dir("masked_mha_ctk64") / src_hash
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    maca_path = os.environ.get("MACA_PATH", "/opt/maca")
+    include_paths = [
+        path
+        for path in (
+            str(CSRC_DIR),
+            str(C550_CSRC_DIR),
+            os.path.join(maca_path, "include"),
+            os.path.join(maca_path, "tools", "cu-bridge", "include"),
+        )
+        if os.path.isdir(path)
+    ]
+
+    lock_path = build_dir / "_c550_masked_mha_ctk64.lock"
+    with open(lock_path, "w", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            _MASKED_MHA_EXT = load(
+                name="_c550_masked_mha_ctk64",
+                sources=[str(MASKED_MHA_CSRC)],
+                build_directory=str(build_dir),
+                extra_include_paths=include_paths,
+                extra_cuda_cflags=[
+                    "-O3",
+                    "-std=c++17",
+                    "-U__CUDA_NO_HALF_OPERATORS__",
+                    "-U__CUDA_NO_HALF_CONVERSIONS__",
+                    "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                    "-U__CUDA_NO_HALF2_OPERATORS__",
+                ],
+                verbose=False,
+            )
+            if getattr(_MASKED_MHA_EXT, "__file__", None):
+                write_sidecar_hash(Path(_MASKED_MHA_EXT.__file__), src_hash)
+            return _MASKED_MHA_EXT
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)

@@ -174,9 +174,9 @@ def test_prefill_mhc_supports_h5120_and_stale_so_configure() -> None:
     prefill_ops._configure_lib(stale_lib)
     assert not hasattr(stale_lib, "launch_c550_mhc_prefill_fused_h")
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_prefill_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_prefill_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "launch_c550_mhc_prefill_fused_h" in cu
     assert "mhc_prefill_fused_h128_sk_kernel<5120, 20>" in cu
 
@@ -482,9 +482,9 @@ def test_gather_int8_576_bf16_guards_and_stale_so(
         is False
     )
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_prefill_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_prefill_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "launch_c550_gather_int8_576_bf16" in cu
     assert "block_in_seq >= bt_cols" in cu
 
@@ -693,9 +693,9 @@ def test_round2_round3_guards_and_stale_so(
     )
     assert "fused_dsv4_gate_topk_softplus_sqrt" in decode_cu
 
-    prefill_cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_prefill_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    prefill_cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_prefill_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "launch_c550_composite_hadamard_bf16" in prefill_cu
     assert "launch_c550_kv_rope_quant_insert_int8" in prefill_cu
     assert "launch_c550_hc_prenorm_gemm_bf16" in prefill_cu
