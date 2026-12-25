@@ -31,10 +31,9 @@ def _quantize_input(
         and input_sf is None
     ):
         try:
-            from vllm_metax.models.qwen4_exp.metax.ops.moe_fuse import (
-                pop_pending_moe_prequant_a1,
-            )
-            _pq = pop_pending_moe_prequant_a1(a1)
+            from vllm.platforms import current_platform
+
+            _pq = current_platform.pop_pending_moe_prequant_a1(a1)
             if _pq is not None:
                 return _pq
         except Exception:

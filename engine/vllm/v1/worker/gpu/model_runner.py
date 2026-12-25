@@ -237,14 +237,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._metax_hwq_balancing_enabled = False
         self._metax_hwq_balanced_tagged = False
         if current_platform.is_maca():
-            import vllm_metax.envs as mx_envs
-
-            disable_maca_async_output = bool(
-                mx_envs.VLLM_METAX_DISABLE_ASYNC_OUTPUT
-                and self.model_config.runner_type != "pooling"
+            _disable_async, _enable_hwq = (
+                current_platform.get_runner_async_output_config()
             )
-            if mx_envs.VLLM_METAX_ENABLE_MRV2_HWQ_BALANCING:
-                if mx_envs.VLLM_METAX_DISABLE_ASYNC_OUTPUT:
+            disable_maca_async_output = bool(
+                _disable_async and self.model_config.runner_type != "pooling"
+            )
+            if _enable_hwq:
+                if _disable_async:
                     logger.warning(
                         "MRV2 HWQ balancing requires "
                         "VLLM_METAX_DISABLE_ASYNC_OUTPUT=0; "
@@ -445,7 +445,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.speculator, self.speculative_config, load_dummy_weights
                     )
             try:
-                from vllm_metax.ops.c550_qwen4_ops import (
+                from kernvane_kernels.ops.c550_qwen4_ops import (
                     prepare_w9_decode_weights,
                 )
 

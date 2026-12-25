@@ -41,6 +41,9 @@ def _attn_backends():
 ########### platform plugin ###########
 def register():
     """Register the METAX platform."""
+    from vllm_metax.ops._kernvane_kernels import ensure_kernvane_kernels_on_path
+
+    ensure_kernvane_kernels_on_path()
     return "vllm_metax.platform.MacaPlatform"
 
 

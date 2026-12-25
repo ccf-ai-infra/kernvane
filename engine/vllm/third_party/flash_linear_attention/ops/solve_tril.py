@@ -665,7 +665,7 @@ def solve_tril(
             and not torch.compiler.is_compiling()
         ):
             try:
-                from vllm_metax.ops.c550_qwen4_ops import (
+                from kernvane_kernels.ops.c550_qwen4_ops import (
                     get_gdn_prefill_c550_ops,
                 )
 

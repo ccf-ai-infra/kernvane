@@ -93,11 +93,8 @@ def _maybe_share_target_int8_lm_head(
         speculative_config is None
         or speculative_config.draft_lm_head_quantization != "int8"
         or not current_platform.is_maca()
+        or not current_platform.should_share_target_int8_lm_head()
     ):
-        return
-    from vllm_metax import envs as metax_envs
-
-    if not metax_envs.VLLM_METAX_TARGET_LM_HEAD_INT8:
         return
     installed_head = getattr(eagle_model, "lm_head", None)
     if (

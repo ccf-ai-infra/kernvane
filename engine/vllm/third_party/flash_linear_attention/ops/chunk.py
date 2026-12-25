@@ -32,7 +32,7 @@ def _get_gdn_wy_fused_fn():
     if not _GDN_WY_FUSED_CHECKED:
         _GDN_WY_FUSED_CHECKED = True
         try:
-            from vllm_metax.ops.c550_qwen4_ops import (
+            from kernvane_kernels.ops.c550_qwen4_ops import (
                 get_gdn_prefill_c550_ops,
             )
 

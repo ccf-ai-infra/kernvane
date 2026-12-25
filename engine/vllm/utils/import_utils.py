@@ -49,10 +49,10 @@ def import_pynvml():
     """
     platforms_mod = sys.modules.get("vllm.platforms")
     cur_plat = getattr(platforms_mod, "_current_platform", None)
-    if cur_plat is not None and cur_plat.is_maca():
-        from vllm_metax.utils import import_pymxsml
-
-        return import_pymxsml()
+    if cur_plat is not None:
+        oot_lib = cur_plat.import_device_management_library()
+        if oot_lib is not None:
+            return oot_lib
 
     import vllm.third_party.pynvml as pynvml
 
