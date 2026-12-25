@@ -270,15 +270,18 @@ class Qwen4ExpQSAFlashAttentionBackend(MacaFlashAttentionBackend):
     @classmethod
     def supports_kv_connector(cls) -> bool:
         # NIXL transfers complete requests, including QSA circular scratch,
-        # GDN recurrence and PLE history. Layerwise connectors do not.
+        # GDN recurrence and PLE history. Native local CPU OffloadingConnector
+        # offloads prefix-cacheable KV blocks locally on the same node.
+        # Layerwise/external connectors are not supported.
         from vllm.config import get_current_vllm_config
-        from .pd import supports_nixl_transfer
+
+        from .pd import supports_qwen4_kv_connector
 
         try:
             config = get_current_vllm_config()
         except (AssertionError, RuntimeError):
             return False
-        return supports_nixl_transfer(config)
+        return supports_qwen4_kv_connector(config)
 
 
 class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
