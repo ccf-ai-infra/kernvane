@@ -29,6 +29,7 @@ packages = [
     "kernvane_kernels.runtime",
     "kernvane_kernels.csrc",
     "kernvane_kernels.csrc.attention",
+    "kernvane_kernels.csrc.c550",
     "kernvane_kernels.csrc.common",
     "kernvane_kernels.csrc.linear_attn",
 ]
@@ -39,5 +40,6 @@ packages = [
 
 [tool.setuptools.package-data]
 "kernvane_kernels.csrc.attention" = ["*.cu", "*.cuh"]
+"kernvane_kernels.csrc.c550" = ["*.cu", "*.cuh"]
 "kernvane_kernels.csrc.common" = ["*.cu", "*.cuh"]
 "kernvane_kernels.csrc.linear_attn" = ["*.cu", "*.cuh"]

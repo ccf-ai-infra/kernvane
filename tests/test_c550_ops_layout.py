@@ -21,6 +21,7 @@ from vllm_metax.ops.attention import linear, mla
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODELS_DIR = REPO_ROOT / "vllm_metax" / "models"
 OPS_CSRC_DIR = REPO_ROOT / "vllm_metax" / "ops" / "csrc"
+KERNELS_CSRC_DIR = REPO_ROOT / "packages" / "kernvane-kernels" / "csrc"
 
 
 def test_no_native_kernels_under_models() -> None:
@@ -38,12 +39,14 @@ def test_no_native_kernels_under_models() -> None:
 def test_expected_ops_csrc_files_present() -> None:
     for rel in (
         "common/c550_primitives.cuh",
-        "attention/mla/masked_mha_ctk64.cu",
-        "c550_decode_ops.cu",
-        "c550_int8_paged_mqa.cu",
-        "c550_moe_kda_ops.cu",
+        "c550/c550_decode_ops.cu",
+        "c550/c550_int8_paged_mqa.cu",
+        "c550/c550_moe_kda_ops.cu",
     ):
-        assert (OPS_CSRC_DIR / rel).is_file(), f"Missing relocated kernel: {rel}"
+        assert (KERNELS_CSRC_DIR / rel).is_file(), (
+            f"Missing migrated kernvane-kernels source: {rel}"
+        )
+    assert (OPS_CSRC_DIR / "attention/mla/masked_mha_ctk64.cu").is_file()
 
 
 def test_domain_facades_reexport_exact_callables() -> None:

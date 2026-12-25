@@ -16,10 +16,11 @@ import pytest
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_DIR = REPO_ROOT / "vllm_metax/ops/csrc"
+CSRC_DIR = REPO_ROOT / "packages/kernvane-kernels/csrc/c550"
 
 _DOP_SPEC = importlib.util.spec_from_file_location(
-    "c550_decode_ops_opt3_test", REPO_ROOT / "vllm_metax/ops/c550_decode_ops.py"
+    "c550_decode_ops_opt3_test",
+    REPO_ROOT / "packages/kernvane-kernels/kernvane_kernels/ops/c550_decode_ops.py",
 )
 assert _DOP_SPEC is not None and _DOP_SPEC.loader is not None
 dop = importlib.util.module_from_spec(_DOP_SPEC)
@@ -133,14 +134,56 @@ def test_sparse_mla_int8_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
 
     # Rejections: unsupported H, D, KV width, T=0, T>65535, wrong dtypes, CPU
     bad_cases = [
-        ((1, 24, 32, 576), torch.bfloat16, (4096, 656), (1, 24, 2048), torch.int32, True),
-        ((1, 24, 8, 512), torch.bfloat16, (4096, 656), (1, 24, 2048), torch.int32, True),
-        ((1, 24, 8, 576), torch.bfloat16, (4096, 576), (1, 24, 2048), torch.int32, True),
+        (
+            (1, 24, 32, 576),
+            torch.bfloat16,
+            (4096, 656),
+            (1, 24, 2048),
+            torch.int32,
+            True,
+        ),
+        (
+            (1, 24, 8, 512),
+            torch.bfloat16,
+            (4096, 656),
+            (1, 24, 2048),
+            torch.int32,
+            True,
+        ),
+        (
+            (1, 24, 8, 576),
+            torch.bfloat16,
+            (4096, 576),
+            (1, 24, 2048),
+            torch.int32,
+            True,
+        ),
         ((1, 0, 8, 576), torch.bfloat16, (4096, 656), (1, 0, 2048), torch.int32, True),
-        ((1, 65536, 8, 576), torch.bfloat16, (4096, 656), (1, 65536, 2048), torch.int32, True),
+        (
+            (1, 65536, 8, 576),
+            torch.bfloat16,
+            (4096, 656),
+            (1, 65536, 2048),
+            torch.int32,
+            True,
+        ),
         ((1, 24, 8, 576), torch.float16, (4096, 656), (1, 24, 2048), torch.int32, True),
-        ((1, 24, 8, 576), torch.bfloat16, (4096, 656), (1, 24, 2048), torch.int64, True),
-        ((1, 24, 8, 576), torch.bfloat16, (4096, 656), (1, 24, 2048), torch.int32, False),
+        (
+            (1, 24, 8, 576),
+            torch.bfloat16,
+            (4096, 656),
+            (1, 24, 2048),
+            torch.int64,
+            True,
+        ),
+        (
+            (1, 24, 8, 576),
+            torch.bfloat16,
+            (4096, 656),
+            (1, 24, 2048),
+            torch.int32,
+            False,
+        ),
     ]
     for q_sh, q_dt, kv_sh, idx_sh, idx_dt, is_cuda in bad_cases:
         q = _FakeCudaTensor(q_sh, q_dt, is_cuda=is_cuda)
@@ -155,7 +198,11 @@ def test_sparse_mla_int8_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
         called.append((q.size(1), scale, splits))
         return ("out", "lse")
 
-    monkeypatch.setattr(dop, "get_decode_ops_ext", lambda: SimpleNamespace(sparse_mla_int8_decode=_fake_fn))
+    monkeypatch.setattr(
+        dop,
+        "get_decode_ops_ext",
+        lambda: SimpleNamespace(sparse_mla_int8_decode=_fake_fn),
+    )
     q = _FakeCudaTensor((1, 16384, 8, 576), torch.bfloat16)
     kv = _FakeCudaTensor((4096, 656), torch.uint8)
     idx = _FakeCudaTensor((1, 16384, 2048), torch.int32)
@@ -170,26 +217,83 @@ def test_fast_moe_align_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     expert_ids = _FakeCudaTensor((128,), torch.int32)
     post_pad = _FakeCudaTensor((1,), torch.int32)
 
-    assert dop.can_use_fast_moe_align_block_size(topk32, 288, 16, sorted_ids, expert_ids, post_pad) is True
-    assert dop.can_use_fast_moe_align_block_size(topk64, 512, 64, sorted_ids, expert_ids, post_pad) is True
+    assert (
+        dop.can_use_fast_moe_align_block_size(
+            topk32, 288, 16, sorted_ids, expert_ids, post_pad
+        )
+        is True
+    )
+    assert (
+        dop.can_use_fast_moe_align_block_size(
+            topk64, 512, 64, sorted_ids, expert_ids, post_pad
+        )
+        is True
+    )
 
     # Rejections
-    assert dop.can_use_fast_moe_align_block_size(topk32, 513, 16, sorted_ids, expert_ids, post_pad) is False
-    assert dop.can_use_fast_moe_align_block_size(topk32, 288, 128, sorted_ids, expert_ids, post_pad) is False
-    assert dop.can_use_fast_moe_align_block_size(_FakeCudaTensor((200, 8), torch.int32), 288, 16, sorted_ids, expert_ids, post_pad) is False
-    assert dop.can_use_fast_moe_align_block_size(topk32, 288, 16, sorted_ids, expert_ids, post_pad, expert_map=expert_ids) is False
-    assert dop.can_use_fast_moe_align_block_size(topk32, 288, 16, sorted_ids, expert_ids, post_pad, scatter_idx=sorted_ids) is False
-    assert dop.can_use_fast_moe_align_block_size(_FakeCudaTensor((24, 8), torch.int32, is_cuda=False), 288, 16, sorted_ids, expert_ids, post_pad) is False
+    assert (
+        dop.can_use_fast_moe_align_block_size(
+            topk32, 513, 16, sorted_ids, expert_ids, post_pad
+        )
+        is False
+    )
+    assert (
+        dop.can_use_fast_moe_align_block_size(
+            topk32, 288, 128, sorted_ids, expert_ids, post_pad
+        )
+        is False
+    )
+    assert (
+        dop.can_use_fast_moe_align_block_size(
+            _FakeCudaTensor((200, 8), torch.int32),
+            288,
+            16,
+            sorted_ids,
+            expert_ids,
+            post_pad,
+        )
+        is False
+    )
+    assert (
+        dop.can_use_fast_moe_align_block_size(
+            topk32, 288, 16, sorted_ids, expert_ids, post_pad, expert_map=expert_ids
+        )
+        is False
+    )
+    assert (
+        dop.can_use_fast_moe_align_block_size(
+            topk32, 288, 16, sorted_ids, expert_ids, post_pad, scatter_idx=sorted_ids
+        )
+        is False
+    )
+    assert (
+        dop.can_use_fast_moe_align_block_size(
+            _FakeCudaTensor((24, 8), torch.int32, is_cuda=False),
+            288,
+            16,
+            sorted_ids,
+            expert_ids,
+            post_pad,
+        )
+        is False
+    )
 
     dispatched: list[tuple[int, int]] = []
     monkeypatch.setattr(
         dop,
         "get_decode_ops_ext",
         lambda: SimpleNamespace(
-            fast_moe_align_block_size=lambda t, ne, bs, s, e, p: dispatched.append((ne, bs))
+            fast_moe_align_block_size=lambda t, ne, bs, s, e, p: dispatched.append(
+                (ne, bs)
+            )
         ),
     )
-    assert dop.try_fast_moe_align_block_size(topk32, 288, 16, sorted_ids, expert_ids, post_pad) is True
+    assert (
+        dop.try_fast_moe_align_block_size(
+            topk32, 288, 16, sorted_ids, expert_ids, post_pad
+        )
+        is True
+    )
     assert dispatched == [(288, 16)]
 
 
@@ -200,13 +304,104 @@ def test_fast_mhc_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     x = _FakeCudaTensor((24, 4096), torch.bfloat16)
     fn = _FakeCudaTensor((24, 4, 4096), torch.float32)
 
-    assert dop.can_use_fast_mhc_post_mma_sk64(comb, res, post, x, fn, num_tokens=24, hc_mult=4, hidden_size=4096, mix_size=24) is True
-    assert dop.can_use_fast_mhc_post_mma_sk64(comb, res, post, x, fn, num_tokens=64, hc_mult=4, hidden_size=4096, mix_size=24) is True
-    assert dop.can_use_fast_mhc_post_mma_sk64(comb, res, post, x, fn, num_tokens=65, hc_mult=4, hidden_size=4096, mix_size=24) is False
-    assert dop.can_use_fast_mhc_post_mma_sk64(comb, res, post, x, fn, num_tokens=0, hc_mult=4, hidden_size=4096, mix_size=24) is False
-    assert dop.can_use_fast_mhc_post_mma_sk64(comb, res, post, x, fn, num_tokens=24, hc_mult=2, hidden_size=4096, mix_size=24) is False
-    assert dop.can_use_fast_mhc_post_mma_sk64(comb, res, post, x, fn, num_tokens=24, hc_mult=4, hidden_size=2048, mix_size=24) is False
-    assert dop.can_use_fast_mhc_post_mma_sk64(comb, res, post, x, _FakeCudaTensor((24, 4, 4096), torch.bfloat16), num_tokens=24, hc_mult=4, hidden_size=4096, mix_size=24) is False
+    assert (
+        dop.can_use_fast_mhc_post_mma_sk64(
+            comb,
+            res,
+            post,
+            x,
+            fn,
+            num_tokens=24,
+            hc_mult=4,
+            hidden_size=4096,
+            mix_size=24,
+        )
+        is True
+    )
+    assert (
+        dop.can_use_fast_mhc_post_mma_sk64(
+            comb,
+            res,
+            post,
+            x,
+            fn,
+            num_tokens=64,
+            hc_mult=4,
+            hidden_size=4096,
+            mix_size=24,
+        )
+        is True
+    )
+    assert (
+        dop.can_use_fast_mhc_post_mma_sk64(
+            comb,
+            res,
+            post,
+            x,
+            fn,
+            num_tokens=65,
+            hc_mult=4,
+            hidden_size=4096,
+            mix_size=24,
+        )
+        is False
+    )
+    assert (
+        dop.can_use_fast_mhc_post_mma_sk64(
+            comb,
+            res,
+            post,
+            x,
+            fn,
+            num_tokens=0,
+            hc_mult=4,
+            hidden_size=4096,
+            mix_size=24,
+        )
+        is False
+    )
+    assert (
+        dop.can_use_fast_mhc_post_mma_sk64(
+            comb,
+            res,
+            post,
+            x,
+            fn,
+            num_tokens=24,
+            hc_mult=2,
+            hidden_size=4096,
+            mix_size=24,
+        )
+        is False
+    )
+    assert (
+        dop.can_use_fast_mhc_post_mma_sk64(
+            comb,
+            res,
+            post,
+            x,
+            fn,
+            num_tokens=24,
+            hc_mult=4,
+            hidden_size=2048,
+            mix_size=24,
+        )
+        is False
+    )
+    assert (
+        dop.can_use_fast_mhc_post_mma_sk64(
+            comb,
+            res,
+            post,
+            x,
+            _FakeCudaTensor((24, 4, 4096), torch.bfloat16),
+            num_tokens=24,
+            hc_mult=4,
+            hidden_size=4096,
+            mix_size=24,
+        )
+        is False
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="MetaX C550 GPU required")
@@ -220,7 +415,9 @@ def test_gpu_all_three_kernels_parity() -> None:
             "fast_mhc_post_mma_sk64",
         )
     ):
-        pytest.skip("Compiled _sage21_decode_ops extension with opt3 kernels not present")
+        pytest.skip(
+            "Compiled _sage21_decode_ops extension with opt3 kernels not present"
+        )
 
     # 1. Sparse MLA INT8 656B KV (Split-K T=24 H=8/16 + DIRECT_OUT T=512 H=8)
     from flash_mla import flash_mla_with_kvcache, get_mla_metadata
@@ -228,9 +425,15 @@ def test_gpu_all_three_kernels_parity() -> None:
     torch.manual_seed(42)
     nslots = 2048
     kv = torch.zeros((nslots, 656), device="cuda", dtype=torch.uint8)
-    kv[:, :512] = torch.randint(-60, 60, (nslots, 512), device="cuda", dtype=torch.int8).view(torch.uint8)
-    kv[:, 512:528] = (torch.rand((nslots, 4), device="cuda", dtype=torch.float32) * 0.05 + 0.01).view(torch.uint8)
-    kv[:, 528:656] = (torch.randn((nslots, 64), device="cuda", dtype=torch.bfloat16) * 0.2).view(torch.uint8)
+    kv[:, :512] = torch.randint(
+        -60, 60, (nslots, 512), device="cuda", dtype=torch.int8
+    ).view(torch.uint8)
+    kv[:, 512:528] = (
+        torch.rand((nslots, 4), device="cuda", dtype=torch.float32) * 0.05 + 0.01
+    ).view(torch.uint8)
+    kv[:, 528:656] = (
+        torch.randn((nslots, 64), device="cuda", dtype=torch.bfloat16) * 0.2
+    ).view(torch.uint8)
     cache_lens = torch.tensor([nslots], device="cuda", dtype=torch.int32)
     bt = torch.arange(nslots // 64, device="cuda", dtype=torch.int32).unsqueeze(0)
 
@@ -269,7 +472,9 @@ def test_gpu_all_three_kernels_parity() -> None:
         s_ours = torch.empty((max_pad,), device="cuda", dtype=torch.int32)
         e_ours = torch.empty((max_blks,), device="cuda", dtype=torch.int32)
         n_ours = torch.empty((1,), device="cuda", dtype=torch.int32)
-        ext.fast_moe_align_block_size(topk_ids, num_experts, block_size, s_ours, e_ours, n_ours)
+        ext.fast_moe_align_block_size(
+            topk_ids, num_experts, block_size, s_ours, e_ours, n_ours
+        )
 
         flat = topk_ids.reshape(-1).cpu().tolist()
         by_exp: list[list[int]] = [[] for _ in range(num_experts)]
@@ -321,5 +526,9 @@ def test_gpu_all_three_kernels_parity() -> None:
             "mjh,njh->mn", res_ref_bf16.float(), fn.to(torch.bfloat16).float()
         )
         assert (res_out - res_ref_bf16).abs().max().item() <= 0.02
-        assert (rp.sum(dim=0) - rp_ref).abs().max().item() / rp_ref.abs().max().item() < 1e-4
-        assert (yp.sum(dim=0) - yp_ref).abs().max().item() / yp_ref.abs().max().item() < 2e-3
+        assert (
+            rp.sum(dim=0) - rp_ref
+        ).abs().max().item() / rp_ref.abs().max().item() < 1e-4
+        assert (
+            yp.sum(dim=0) - yp_ref
+        ).abs().max().item() / yp_ref.abs().max().item() < 2e-3
