@@ -39,14 +39,25 @@ def test_no_native_kernels_under_models() -> None:
 def test_expected_ops_csrc_files_present() -> None:
     for rel in (
         "common/c550_primitives.cuh",
+        "attention/masked_mha_ctk64.cu",
         "c550/c550_decode_ops.cu",
         "c550/c550_int8_paged_mqa.cu",
         "c550/c550_moe_kda_ops.cu",
+        "c550/c550_prefill_ops.cu",
+        "c550/c550_qwen4_ops.cu",
+        "c550/c550_qsa_prefill_ops.cu",
+        "c550/c550_qsa_decode_ops.cu",
+        "c550/c550_gdn_prefill_ops.cu",
     ):
         assert (KERNELS_CSRC_DIR / rel).is_file(), (
             f"Missing migrated kernvane-kernels source: {rel}"
         )
-    assert (OPS_CSRC_DIR / "attention/mla/masked_mha_ctk64.cu").is_file()
+    stray_legacy = (
+        [p for p in OPS_CSRC_DIR.rglob("*") if p.is_file()]
+        if OPS_CSRC_DIR.exists()
+        else []
+    )
+    assert stray_legacy == [], f"Legacy vllm_metax/ops/csrc must be empty: {stray_legacy}"
 
 
 def test_domain_facades_reexport_exact_callables() -> None:

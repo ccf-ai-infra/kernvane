@@ -12,7 +12,13 @@ import torch
 
 from vllm_metax.ops import c550_qwen4_ops
 
-_CSRC_DIR = Path(__file__).resolve().parents[1] / "vllm_metax" / "ops" / "csrc"
+_CSRC_DIR = (
+    Path(__file__).resolve().parents[1]
+    / "packages"
+    / "kernvane-kernels"
+    / "csrc"
+    / "c550"
+)
 _QWEN4_CU_FILES = (
     "c550_qwen4_ops.cu",
     "c550_qsa_prefill_ops.cu",

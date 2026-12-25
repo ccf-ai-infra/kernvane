@@ -62,7 +62,7 @@ def test_dynamic_block_size_slot_mapping_math():
 
 def test_v8_kernel_prefetch_and_tile_causal_fastpath():
     cu = (
-        REPO_ROOT / "vllm_metax/ops/csrc/attention/mla/masked_mha_ctk64.cu"
+        REPO_ROOT / "packages/kernvane-kernels/csrc/attention/masked_mha_ctk64.cu"
     ).read_text()
     assert "load_mask_words<" in cu
     assert "if (full_kv && (below_diag || !CAUSAL))" in cu
