@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-"""Thin optional loader bridging ``vllm_metax`` to standalone ``kernvane-kernels``."""
+"""Thin loader bridging ``vllm_metax`` to standalone ``kernvane-kernels``."""
 
 from __future__ import annotations
 
@@ -8,10 +8,31 @@ import importlib
 import os
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 _LOADED: Any = None
 _TRIED: bool = False
+
+
+def ensure_kernvane_kernels_on_path() -> None:
+    """Ensure ``kernvane_kernels`` is importable (site-packages or repo checkout)."""
+    if "kernvane_kernels" in sys.modules:
+        return
+    repo_pkg = Path(__file__).resolve().parents[2] / "packages" / "kernvane-kernels"
+    if (repo_pkg / "kernvane_kernels" / "__init__.py").is_file():
+        pkg_str = str(repo_pkg)
+        if pkg_str not in sys.path:
+            sys.path.insert(0, pkg_str)
+
+
+def load_kernvane_submodule(module_name: str) -> ModuleType:
+    """Import a submodule from ``kernvane_kernels`` (always-on for core shims)."""
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        ensure_kernvane_kernels_on_path()
+        return importlib.import_module(module_name)
 
 
 def is_kernvane_kernels_bridge_enabled() -> bool:
@@ -39,19 +60,7 @@ def get_kernvane_kernels() -> Any | None:
         return _LOADED
     _TRIED = True
     try:
-        _LOADED = importlib.import_module("kernvane_kernels")
+        _LOADED = load_kernvane_submodule("kernvane_kernels")
         return _LOADED
     except ImportError:
-        pass
-
-    repo_pkg = Path(__file__).resolve().parents[2] / "packages" / "kernvane-kernels"
-    if (repo_pkg / "kernvane_kernels" / "__init__.py").is_file():
-        pkg_str = str(repo_pkg)
-        if pkg_str not in sys.path:
-            sys.path.insert(0, pkg_str)
-        try:
-            _LOADED = importlib.import_module("kernvane_kernels")
-            return _LOADED
-        except ImportError:
-            pass
-    return None
+        return None

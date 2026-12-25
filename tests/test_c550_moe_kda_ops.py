@@ -17,10 +17,11 @@ import torch
 import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_PATH = REPO_ROOT / "vllm_metax/ops/csrc/c550_moe_kda_ops.cu"
+CSRC_PATH = REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_moe_kda_ops.cu"
 
 _SPEC = importlib.util.spec_from_file_location(
-    "c550_moe_kda_ops_test", REPO_ROOT / "vllm_metax/ops/c550_moe_kda_ops.py"
+    "c550_moe_kda_ops_test",
+    REPO_ROOT / "packages/kernvane-kernels/kernvane_kernels/ops/c550_moe_kda_ops.py",
 )
 assert _SPEC is not None and _SPEC.loader is not None
 ops_mod = importlib.util.module_from_spec(_SPEC)

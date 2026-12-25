@@ -126,9 +126,9 @@ def test_decode_mhc_supports_h4096_and_h5120_and_guards_stale_so(
     assert _call(4096) == ("y", "r", "o")
     assert called == ["sk64"]
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_decode_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_decode_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "fast_mhc_fused_post_mma_sk64_dropin_kernel<4096, 64>" in cu
     assert "fast_mhc_fused_post_mma_sk64_dropin_kernel<5120, 80>" in cu
     assert 'm.def("fast_mhc_post_mma_h"' in cu
@@ -253,9 +253,9 @@ def test_int8_paged_mqa_supports_block_kv_32_and_alignment(
         is False
     )
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_int8_paged_mqa.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_int8_paged_mqa.cu"
+    ).read_text(encoding="utf-8")
     assert "launch_fast_int8_paged_mqa_logits_v4_bs" in cu
     assert "fast_int8_paged_mqa_logits_v4_kernel<32, 4, 32>" in cu
     assert "page_idx < bt_cols" in cu
@@ -439,9 +439,9 @@ def test_dsv4_topk_and_gate_linear_guards_and_stale_so(
         is None
     )
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_decode_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_decode_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "fast_dsv4_topk_softplus_sqrt_kernel" in cu
     assert 'm.def("fast_dsv4_topk_softplus_sqrt"' in cu
     assert "M >= 4" in cu
@@ -685,9 +685,9 @@ def test_round2_round3_guards_and_stale_so(
     assert "def _is_kernel_madv_collapse_supported(" in engram_src
     assert "self.embed(hash_ids)" in engram_src
 
-    decode_cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_decode_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    decode_cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_decode_ops.cu"
+    ).read_text(encoding="utf-8")
     assert (
         "template <bool HAS_CLAMP, int VEC_ITERS, bool HAS_TAIL = false>" in decode_cu
     )

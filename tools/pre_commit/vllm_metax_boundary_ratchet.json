@@ -2,15 +2,11 @@
   "description": "Shrink-only P0 boundary ratchet for decoupling engine/vllm and kernvane-kernels from legacy vllm_metax. Entries may only be removed or decreased; never add new legacy files or engine->vllm_metax imports.",
   "legacy_ops_csrc_files": [
     "vllm_metax/ops/csrc/attention/mla/masked_mha_ctk64.cu",
-    "vllm_metax/ops/csrc/c550_decode_ops.cu",
     "vllm_metax/ops/csrc/c550_gdn_prefill_ops.cu",
-    "vllm_metax/ops/csrc/c550_int8_paged_mqa.cu",
-    "vllm_metax/ops/csrc/c550_moe_kda_ops.cu",
     "vllm_metax/ops/csrc/c550_prefill_ops.cu",
     "vllm_metax/ops/csrc/c550_qsa_decode_ops.cu",
     "vllm_metax/ops/csrc/c550_qsa_prefill_ops.cu",
-    "vllm_metax/ops/csrc/c550_qwen4_ops.cu",
-    "vllm_metax/ops/csrc/common/c550_primitives.cuh"
+    "vllm_metax/ops/csrc/c550_qwen4_ops.cu"
   ],
   "legacy_ops_py_files": [
     "vllm_metax/ops/__init__.py",
