@@ -560,7 +560,7 @@ class DraftModelSpeculator(BaseSpeculator):
                     )
                     if 1 <= _n_eff <= _w_kn.shape[1]:
                         from vllm import _custom_ops as _vops
-                        from vllm_metax.ops.c550_qwen4_ops import (
+                        from kernvane_kernels.ops.c550_qwen4_ops import (
                             get_qwen4_c550_ops,
                         )
 
@@ -633,7 +633,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 and logits.stride(0) % 8 == 0
                 and (logits.data_ptr() & 15) == 0
             ):
-                from vllm_metax.ops.c550_qwen4_ops import (
+                from kernvane_kernels.ops.c550_qwen4_ops import (
                     get_qwen4_c550_ops,
                 )
 

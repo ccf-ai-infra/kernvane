@@ -1031,11 +1031,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             os.environ.get("KERNVANE_SAGE21_MASKED_MHA", "0") == "1"
             and current_platform.is_maca()
         ):
-            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
-                run_sage21_masked_mha_ctk64,
-            )
-
-            return run_sage21_masked_mha_ctk64(
+            _oot_out = current_platform.try_sparse_mla_masked_mha_prefill(
                 q=q,
                 k=k,
                 v=v,
@@ -1050,6 +1046,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 return_softmax_lse=return_softmax_lse,
                 topk_mask_workspace=topk_mask_workspace,
             )
+            if _oot_out is not None:
+                return _oot_out
         from vllm.model_executor.layers.attention.sparse_mla_mask import (
             dense_mask_mod,
             offset_dense_mask_mod,

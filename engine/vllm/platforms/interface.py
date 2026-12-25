@@ -1550,6 +1550,108 @@ class Platform:
         """
         return "vllm.v1.core.kv_cache_planning.DefaultKVCacheConfigBuilder"
 
+    # ------------------------------------------------------------------
+    # Out-of-tree platform extension hooks (avoids engine -> vendor imports)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def get_cumem_allocator_module(cls) -> Any | None:
+        """Return an OOT replacement module for ``vllm.device_allocator.cumem``."""
+        return None
+
+    @classmethod
+    def get_cuda_rt_library_types(cls) -> tuple[type, type] | None:
+        """Return ``(CudaRTLibrary, cudaIpcMemHandle_t)`` for OOT runtimes."""
+        return None
+
+    @classmethod
+    def get_nccl_library_cls(cls) -> type | None:
+        """Return an OOT replacement for ``NCCLLibrary`` (e.g. MCCL)."""
+        return None
+
+    @classmethod
+    def import_device_management_library(cls) -> Any | None:
+        """Return an OOT NVML-compatible device management library (e.g. pymxsml)."""
+        return None
+
+    @classmethod
+    def find_nccl_library(cls) -> str | None:
+        """Return the shared library path for an OOT collective backend."""
+        return None
+
+    @classmethod
+    def get_oot_flash_attn_version(
+        cls,
+        *,
+        requires_alibi: bool = False,
+        head_size: int | None = None,
+        head_size_v: int | None = None,
+        has_sinks: bool = False,
+    ) -> tuple[bool, int | None]:
+        """Return ``(handled, fa_version)`` for OOT FlashAttention backends."""
+        del requires_alibi, head_size, head_size_v, has_sinks
+        return False, None
+
+    @classmethod
+    def get_runner_async_output_config(cls) -> tuple[bool, bool]:
+        """Return ``(disable_async_output, enable_hwq_balancing)`` for GPUModelRunner."""
+        return False, False
+
+    @classmethod
+    def get_oot_gumbel_sample_fn(cls) -> Any | None:
+        """Return an OOT precompiled gumbel_sample callable if enabled."""
+        return None
+
+    @classmethod
+    def should_share_target_int8_lm_head(cls) -> bool:
+        """Return True when online INT8 draft lm_head should be shared with target."""
+        if cls.is_maca():
+            return os.getenv("VLLM_METAX_TARGET_LM_HEAD_INT8", "0") == "1"
+        return False
+
+    @classmethod
+    def get_int8_scaled_mm_fn(cls) -> Any | None:
+        """Return an OOT INT8 ``cutlass_scaled_mm`` implementation if available."""
+        return None
+
+    @classmethod
+    def try_prefill_int8_masked_mla(
+        cls,
+        layer: Any,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: Any,
+    ) -> torch.Tensor | None:
+        """Run an OOT INT8 masked MLA prefill fast path if available."""
+        del layer, q, kv_cache, attn_metadata
+        return None
+
+    @classmethod
+    def try_sparse_mla_masked_mha_prefill(cls, **kwargs: Any) -> Any | None:
+        """Run an OOT sparse MLA masked MHA prefill kernel if available."""
+        del kwargs
+        return None
+
+    @classmethod
+    def try_fused_rms_norm_gated(
+        cls,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        weight: torch.Tensor | None,
+        *,
+        eps: float,
+        activation: str,
+    ) -> torch.Tensor | None:
+        """Run an OOT fused RMSNormGated kernel if available."""
+        del x, g, weight, eps, activation
+        return None
+
+    @classmethod
+    def pop_pending_moe_prequant_a1(cls, a1: torch.Tensor) -> Any | None:
+        """Pop pre-quantized MoE activation cached by an OOT fusion path."""
+        del a1
+        return None
+
 
 class UnspecifiedPlatform(Platform):
     _enum = PlatformEnum.UNSPECIFIED

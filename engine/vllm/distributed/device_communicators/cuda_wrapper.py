@@ -213,10 +213,6 @@ class CudaRTLibrary:
         return self.funcs["cudaGetLastError"]()
 
 
-if current_platform.is_maca():
-    from vllm_metax.distributed.device_communicators.cuda_wrapper import (
-        CudaRTLibrary as CudaRTLibrary,  # noqa: F811
-    )
-    from vllm_metax.distributed.device_communicators.cuda_wrapper import (
-        cudaIpcMemHandle_t as cudaIpcMemHandle_t,  # noqa: F811
-    )
+_oot_cuda_rt = current_platform.get_cuda_rt_library_types()
+if _oot_cuda_rt is not None:
+    CudaRTLibrary, cudaIpcMemHandle_t = _oot_cuda_rt  # type: ignore[misc]

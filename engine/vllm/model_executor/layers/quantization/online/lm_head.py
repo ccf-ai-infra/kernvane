@@ -102,16 +102,14 @@ def _quantize_int8_per_channel(
 
 
 def _resolve_int8_scaled_mm():
-    try:
-        from vllm_metax.model_executor.layers.quantization import (
-            _python_api_ops as mctlass_ops,
-        )
+    from vllm.platforms import current_platform
 
-        return mctlass_ops.cutlass_scaled_mm
-    except ImportError:
-        from vllm import _custom_ops as ops
+    oot_fn = current_platform.get_int8_scaled_mm_fn()
+    if oot_fn is not None:
+        return oot_fn
+    from vllm import _custom_ops as ops
 
-        return ops.cutlass_scaled_mm
+    return ops.cutlass_scaled_mm
 
 
 class _LMHeadInt8Method(OnlineLinearBase):

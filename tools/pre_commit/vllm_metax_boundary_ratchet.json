@@ -379,26 +379,5 @@
     "vllm_metax/models/step3p5.py",
     "vllm_metax/models/step3p5_mtp.py"
   ],
-  "legacy_engine_vllm_metax_imports": {
-    "engine/vllm/_custom_ops.py": 1,
-    "engine/vllm/device_allocator/cumem.py": 1,
-    "engine/vllm/distributed/device_communicators/cuda_wrapper.py": 2,
-    "engine/vllm/distributed/device_communicators/pynccl_wrapper.py": 1,
-    "engine/vllm/model_executor/layers/attention/mla_attention.py": 2,
-    "engine/vllm/model_executor/layers/attention/sparse_mla_attention.py": 1,
-    "engine/vllm/model_executor/layers/fused_moe/prepare_finalize/no_dp_ep.py": 1,
-    "engine/vllm/model_executor/layers/fused_moe/router/gate_linear.py": 1,
-    "engine/vllm/model_executor/layers/quantization/online/lm_head.py": 1,
-    "engine/vllm/third_party/flash_linear_attention/ops/chunk.py": 1,
-    "engine/vllm/third_party/flash_linear_attention/ops/chunk_o.py": 1,
-    "engine/vllm/third_party/flash_linear_attention/ops/kda.py": 1,
-    "engine/vllm/third_party/flash_linear_attention/ops/solve_tril.py": 1,
-    "engine/vllm/utils/import_utils.py": 1,
-    "engine/vllm/utils/nccl.py": 1,
-    "engine/vllm/v1/attention/backends/fa_utils.py": 1,
-    "engine/vllm/v1/worker/gpu/model_runner.py": 2,
-    "engine/vllm/v1/worker/gpu/sample/sampler.py": 1,
-    "engine/vllm/v1/worker/gpu/spec_decode/eagle/utils.py": 1,
-    "engine/vllm/v1/worker/gpu/spec_decode/speculator.py": 2
-  }
+  "legacy_engine_vllm_metax_imports": {}
 }

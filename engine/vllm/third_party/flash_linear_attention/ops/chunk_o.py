@@ -224,7 +224,7 @@ def _get_gdn_chunk_o_c550_fn():
     global _GDN_CHUNK_O_C550_RESOLVED, _GDN_CHUNK_O_C550_FN
     if not _GDN_CHUNK_O_C550_RESOLVED:
         try:
-            from vllm_metax.ops.c550_qwen4_ops import (
+            from kernvane_kernels.ops.c550_qwen4_ops import (
                 get_gdn_prefill_c550_ops,
             )
 

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import torch
 from torch.distributed import PrefixStore, ProcessGroup
@@ -810,6 +810,147 @@ class MacaPlatformBase(Platform):
                         f"Unknown vLLM environment variable detected: {name}"
                     )
                 logger.warning("Unknown vLLM environment variable detected: %s", name)
+
+    # ------------------------------------------------------------------
+    # Out-of-tree platform extension hooks (called by engine/vllm/)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def get_cumem_allocator_module(cls) -> Any | None:
+        import vllm_metax.device_allocator.cumem as _metax_cumem
+
+        return _metax_cumem
+
+    @classmethod
+    def get_cuda_rt_library_types(cls) -> tuple[type, type] | None:
+        from vllm_metax.distributed.device_communicators.cuda_wrapper import (
+            CudaRTLibrary,
+            cudaIpcMemHandle_t,
+        )
+
+        return CudaRTLibrary, cudaIpcMemHandle_t
+
+    @classmethod
+    def get_nccl_library_cls(cls) -> type | None:
+        from vllm_metax.distributed.device_communicators.pynccl_wrapper import (
+            MCCLLibrary,
+        )
+
+        return MCCLLibrary
+
+    @classmethod
+    def import_device_management_library(cls) -> Any | None:
+        from vllm_metax.utils import import_pymxsml
+
+        return import_pymxsml()
+
+    @classmethod
+    def find_nccl_library(cls) -> str | None:
+        from vllm_metax.utils.mccl import find_mccl_library
+
+        return find_mccl_library()
+
+    @classmethod
+    def get_oot_flash_attn_version(
+        cls,
+        *,
+        requires_alibi: bool = False,
+        head_size: int | None = None,
+        head_size_v: int | None = None,
+        has_sinks: bool = False,
+    ) -> tuple[bool, int | None]:
+        from vllm_metax.v1.attention.backends.fa_utils import (
+            get_flash_attn_version as _metax_get_flash_attn_version,
+        )
+
+        return True, _metax_get_flash_attn_version(
+            requires_alibi=requires_alibi,
+            head_size=head_size,
+            head_size_v=head_size_v,
+            has_sinks=has_sinks,
+        )
+
+    @classmethod
+    def get_runner_async_output_config(cls) -> tuple[bool, bool]:
+        return (
+            bool(mx_envs.VLLM_METAX_DISABLE_ASYNC_OUTPUT),
+            bool(mx_envs.VLLM_METAX_ENABLE_MRV2_HWQ_BALANCING),
+        )
+
+    @classmethod
+    def get_oot_gumbel_sample_fn(cls) -> Any | None:
+        if not mx_envs.USE_PRECOMPILED_KERNEL:
+            return None
+        try:
+            from mcoplib.triton_gumbel_sample import gumbel_sample
+
+            return gumbel_sample
+        except ImportError:
+            return None
+
+    @classmethod
+    def should_share_target_int8_lm_head(cls) -> bool:
+        return bool(mx_envs.VLLM_METAX_TARGET_LM_HEAD_INT8)
+
+    @classmethod
+    def get_int8_scaled_mm_fn(cls) -> Any | None:
+        try:
+            from vllm_metax.model_executor.layers.quantization import (
+                _python_api_ops as mctlass_ops,
+            )
+
+            return mctlass_ops.cutlass_scaled_mm
+        except ImportError:
+            return None
+
+    @classmethod
+    def try_prefill_int8_masked_mla(
+        cls,
+        layer: Any,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: Any,
+    ) -> torch.Tensor | None:
+        from vllm_metax.model_executor.layers.attention._kernvane_prefill_int8_masked_serving import (
+            attempt as _attempt_int8_masked_prefill,
+        )
+
+        return _attempt_int8_masked_prefill(layer, q, kv_cache, attn_metadata)
+
+    @classmethod
+    def try_sparse_mla_masked_mha_prefill(cls, **kwargs: Any) -> Any | None:
+        from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+            run_sage21_masked_mha_ctk64,
+        )
+
+        return run_sage21_masked_mha_ctk64(**kwargs)
+
+    @classmethod
+    def try_fused_rms_norm_gated(
+        cls,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        weight: torch.Tensor | None,
+        *,
+        eps: float,
+        activation: str,
+    ) -> torch.Tensor | None:
+        from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+            fused_rms_norm_gated_maca,
+        )
+
+        return fused_rms_norm_gated_maca(x, g, weight, eps=eps, activation=activation)
+
+    @classmethod
+    def pop_pending_moe_prequant_a1(cls, a1: torch.Tensor) -> Any | None:
+        try:
+            from vllm_metax.models.qwen4_exp.metax.ops.moe_fuse import (
+                pop_pending_moe_prequant_a1,
+            )
+
+            return pop_pending_moe_prequant_a1(a1)
+        except Exception:
+            return None
 
 
 # NVML utils

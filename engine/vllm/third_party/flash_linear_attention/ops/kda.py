@@ -553,13 +553,13 @@ class FusedRMSNormGated(CustomOp):
             and x.shape[-1] == 128
             and (self.weight is None or self.weight.dtype == torch.bfloat16)
         ):
-            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
-                fused_rms_norm_gated_maca,
-            )
+            from vllm.platforms import current_platform
 
-            return fused_rms_norm_gated_maca(
+            _oot_out = current_platform.try_fused_rms_norm_gated(
                 x, g, self.weight, eps=self.eps, activation=self.activation
             )
+            if _oot_out is not None:
+                return _oot_out
         return self.forward_native(x, g, residual, prenorm, residual_in_fp32)
 
     def forward_xpu(
