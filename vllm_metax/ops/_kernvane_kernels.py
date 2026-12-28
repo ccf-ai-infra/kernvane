@@ -28,6 +28,11 @@ def ensure_kernvane_kernels_on_path() -> None:
         sys.path.insert(0, pkg_str)
 
 
+def require_kernvane_kernels() -> ModuleType:
+    """Fail fast with an actionable error when the kernel wheel is missing."""
+    return load_kernvane_submodule("kernvane_kernels")
+
+
 def load_kernvane_submodule(module_name: str) -> ModuleType:
     """Import a submodule from ``kernvane_kernels`` (always-on for core shims)."""
     # Resolve before importing: a failed submodule import still caches the

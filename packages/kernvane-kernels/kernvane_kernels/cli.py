@@ -11,6 +11,9 @@ from pathlib import Path
 import torch
 
 from kernvane_kernels.ops import (
+    c550_int8_paged_mqa,
+    c550_moe_kda_ops,
+    c550_prefill_ops,
     int8_paged_mqa,
     kda_decode,
     mx_gqa_k8v4,
@@ -18,6 +21,7 @@ from kernvane_kernels.ops import (
     radix_topk,
 )
 from kernvane_kernels.runtime.arch import get_arch_info
+from kernvane_kernels.runtime import c550_build
 from kernvane_kernels.runtime.policy import resolve_dispatch_table_path
 from kernvane_kernels.runtime.state_tuner import (
     QUALITY_TIER_MIN_COS,
@@ -42,6 +46,56 @@ _ALL_OPS = (
     kda_decode,
     mx_mla_int4,
     mx_gqa_k8v4,
+)
+
+
+def _build_c550_decode_ops(install: bool):
+    return c550_build.build_decode_ops_ext(install=install)
+
+
+def _build_c550_moe_kda_ops(install: bool):
+    dest = c550_build.MOE_KDA_DEFAULT_SO if install else None
+    return c550_moe_kda_ops.build_moe_kda_so(dest)
+
+
+def _build_c550_paged_mqa_ops(install: bool):
+    dest = c550_build.PAGED_MQA_DEFAULT_SO if install else None
+    return c550_int8_paged_mqa.build_int8_paged_mqa_so(dest)
+
+
+def _build_c550_prefill_ops(install: bool):
+    dest = c550_build.PREFILL_OPS_DEFAULT_SO if install else None
+    return c550_prefill_ops.build_prefill_ops_so(dest)
+
+
+_C550_BUILD_OPS = (
+    ("c550_decode_ops", _build_c550_decode_ops),
+    ("c550_moe_kda_ops", _build_c550_moe_kda_ops),
+    ("c550_int8_paged_mqa", _build_c550_paged_mqa_ops),
+    ("c550_prefill_ops", _build_c550_prefill_ops),
+)
+
+_C550_INFO = (
+    (
+        "c550_decode_ops",
+        c550_build.DECODE_OPS_DEFAULT_SO,
+        c550_build.DECODE_OPS_CSRC,
+    ),
+    (
+        "c550_moe_kda_ops",
+        c550_build.MOE_KDA_DEFAULT_SO,
+        c550_build.MOE_KDA_CSRC,
+    ),
+    (
+        "c550_int8_paged_mqa",
+        c550_build.PAGED_MQA_DEFAULT_SO,
+        c550_build.PAGED_MQA_CSRC,
+    ),
+    (
+        "c550_prefill_ops",
+        c550_build.PREFILL_OPS_DEFAULT_SO,
+        c550_build.PREFILL_OPS_CSRC,
+    ),
 )
 
 
@@ -166,6 +220,9 @@ def main(argv: list[str] | None = None) -> None:
             dest = mod.LIBRARY.prebuilt_path if args.install else None
             out = mod.LIBRARY.build(dest)
             print(f"Built {mod.OP_NAME}: {out}")
+        for name, builder in _C550_BUILD_OPS:
+            out = builder(args.install)
+            print(f"Built {name}: {out}")
         return
 
     if args.cmd == "info":
@@ -197,6 +254,15 @@ def main(argv: list[str] | None = None) -> None:
                 for mod in _ALL_OPS
             },
         }
+        payload["ops"].update(
+            {
+                name: {
+                    "prebuilt": bool(prebuilt.is_file()),
+                    "source": str(source),
+                }
+                for name, prebuilt, source in _C550_INFO
+            }
+        )
         print(json.dumps(payload, indent=2))
         return
 

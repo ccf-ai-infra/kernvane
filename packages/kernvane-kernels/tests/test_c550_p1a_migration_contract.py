@@ -48,6 +48,13 @@ def test_all_c550_csrc_sources_migrated_and_hash_tracked() -> None:
         assert [p for p in legacy_csrc.rglob("*") if p.is_file()] == []
 
 
+def test_qwen4_jit_hash_uses_shared_header_aware_helper() -> None:
+    src = c550_qwen4_ops._CSRC_DIR / "c550_qwen4_ops.cu"
+    assert c550_qwen4_ops._source_hash(src) == c550_build.compute_sources_sha256(
+        [src], length=12
+    )
+
+
 def test_standalone_import_without_vllm_or_vllm_metax() -> None:
     """All migrated C550 ops must import cleanly with zero vllm/vllm_metax deps."""
     script = (

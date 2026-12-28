@@ -136,6 +136,12 @@ def test_cli_tune_dry_run_and_info(capsys: pytest.CaptureFixture[str]) -> None:
         "int8_paged_mqa",
         "wave64_radix_topk",
         "kda_decode_fused",
+        "mx_mla_int4",
+        "mx_gqa_k8v4",
+        "c550_decode_ops",
+        "c550_moe_kda_ops",
+        "c550_int8_paged_mqa",
+        "c550_prefill_ops",
     }
 
 

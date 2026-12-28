@@ -858,16 +858,24 @@ class MacaPlatformBase(Platform):
         head_size: int | None = None,
         head_size_v: int | None = None,
         has_sinks: bool = False,
+        requires_softcap: bool = False,
+        kv_cache_block_size: int | None = None,
+        supports_fa4_hd256: bool = False,
     ) -> tuple[bool, int | None]:
         from vllm_metax.v1.attention.backends.fa_utils import (
             get_flash_attn_version as _metax_get_flash_attn_version,
         )
 
+        # Maca currently does not distinguish softcap/FA4-HD256; preserve the
+        # historical four-argument Maca selection rule while forwarding the
+        # cache block size that its backend accepts.
+        del requires_softcap, supports_fa4_hd256
         return True, _metax_get_flash_attn_version(
             requires_alibi=requires_alibi,
             head_size=head_size,
             head_size_v=head_size_v,
             has_sinks=has_sinks,
+            kernel_block_size=kv_cache_block_size,
         )
 
     @classmethod
@@ -894,7 +902,17 @@ class MacaPlatformBase(Platform):
 
     @classmethod
     def prepare_oot_decode_weights(cls, model: torch.nn.Module | None) -> None:
-        from vllm_metax.ops.c550_qwen4_ops import prepare_w9_decode_weights
+        try:
+            from vllm_metax.ops.c550_qwen4_ops import prepare_w9_decode_weights
+        except ImportError:
+            # W9 packing is an optional optimization. Keep older deployments
+            # that do not ship the Qwen4 adapter/kernel wheel loadable; the
+            # normal decode path remains available and unchanged.
+            logger.warning_once(
+                "W9 decode-weight pre-packing is unavailable; continuing "
+                "without the optional Qwen4/C550 adapter."
+            )
+            return
 
         prepare_w9_decode_weights(model)
 

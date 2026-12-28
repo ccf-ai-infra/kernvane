@@ -46,6 +46,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _get_qwen4_c550_ops_or_none() -> Any | None:
+    """Return the optional Maca Qwen4 kernel extension, or fall back cleanly."""
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_maca():
+        return None
+    try:
+        from kernvane_kernels.ops.c550_qwen4_ops import get_qwen4_c550_ops
+    except ImportError:
+        return None
+    return get_qwen4_c550_ops()
+
+
 def _target_feeds_hc_residual(vllm_config: VllmConfig) -> bool:
     """Whether the target replaces the drafter's input with its HC residual.
 
@@ -559,13 +572,9 @@ class DraftModelSpeculator(BaseSpeculator):
                         )
                     )
                     if 1 <= _n_eff <= _w_kn.shape[1]:
-                        from kernvane_kernels.ops.c550_qwen4_ops import (
-                            get_qwen4_c550_ops,
-                        )
-
                         from vllm import _custom_ops as _vops
 
-                        _c550_ext = get_qwen4_c550_ops()
+                        _c550_ext = _get_qwen4_c550_ops_or_none()
                         if _c550_ext is not None and hasattr(
                             _c550_ext, "int8_lm_head_argmax_16x128_c550"
                         ):
@@ -634,11 +643,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 and logits.stride(0) % 8 == 0
                 and (logits.data_ptr() & 15) == 0
             ):
-                from kernvane_kernels.ops.c550_qwen4_ops import (
-                    get_qwen4_c550_ops,
-                )
-
-                _c550_ext = get_qwen4_c550_ops()
+                _c550_ext = _get_qwen4_c550_ops_or_none()
                 if _c550_ext is not None and hasattr(
                     _c550_ext, "argmax_bf16_vocab_c550"
                 ):

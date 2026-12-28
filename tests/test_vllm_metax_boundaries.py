@@ -118,3 +118,21 @@ def test_ratchet_requires_and_supports_shrinking(tmp_path: Path) -> None:
     errors_after = checker.check_repo(repo)
     assert len(errors_after) == 1
     assert "csrc/sneaky.cu" in errors_after[0]
+
+
+def test_dynamic_import_literals_are_counted(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _make_mini_repo(tmp_path)
+    (repo / "engine" / "vllm" / "dynamic.py").write_text(
+        "import importlib\n"
+        "importlib.import_module('vllm_metax.ops.legacy')\n"
+        "importlib.import_module(name='vllm_metax.platform')\n"
+        "__import__('vllm_metax')\n"
+        "importlib.import_module('other')\n",
+        encoding="utf-8",
+    )
+
+    errors = checker.check_repo(repo)
+    assert len(errors) == 1
+    assert "engine/vllm/dynamic.py" in errors[0]
+    assert "introduces 3 new engine/vllm -> vllm_metax import(s)" in errors[0]

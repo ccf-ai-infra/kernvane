@@ -1587,9 +1587,13 @@ class Platform:
         head_size: int | None = None,
         head_size_v: int | None = None,
         has_sinks: bool = False,
+        requires_softcap: bool = False,
+        kv_cache_block_size: int | None = None,
+        supports_fa4_hd256: bool = False,
     ) -> tuple[bool, int | None]:
         """Return ``(handled, fa_version)`` for OOT FlashAttention backends."""
         del requires_alibi, head_size, head_size_v, has_sinks
+        del requires_softcap, kv_cache_block_size, supports_fa4_hd256
         return False, None
 
     @classmethod
