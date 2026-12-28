@@ -29,12 +29,11 @@ from vllm.platforms import current_platform
 from vllm.utils.system_utils import find_loaded_library
 from vllm.utils.torch_utils import PIN_MEMORY
 
-if current_platform.is_maca():
+_oot_cumem = current_platform.get_cumem_allocator_module()
+if _oot_cumem is not None:
     import sys
 
-    import vllm_metax.device_allocator.cumem as _metax_cumem
-
-    sys.modules[__name__] = _metax_cumem
+    sys.modules[__name__] = _oot_cumem
 
 logger = init_logger(__name__)
 

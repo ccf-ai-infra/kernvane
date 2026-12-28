@@ -10,13 +10,10 @@ from pathlib import Path
 
 import pytest
 
+from vllm_metax.ops import c550_decode_ops as dop
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_DIR = REPO_ROOT / "vllm_metax/ops/csrc"
-_MOD_PATH = REPO_ROOT / "vllm_metax/ops/c550_decode_ops.py"
-_SPEC = importlib.util.spec_from_file_location("c550_decode_ops", _MOD_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-dop = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(dop)
+CSRC_DIR = REPO_ROOT / "packages/kernvane-kernels/csrc"
 
 _DCP_PATH = REPO_ROOT / "vllm_metax/models/glm5next/metax/ops/kpool_dcp.py"
 _DCP_SPEC = importlib.util.spec_from_file_location("kpool_dcp", _DCP_PATH)
@@ -57,7 +54,7 @@ def test_autotune_config_lookup(
 
 def test_csrc_primitives_and_kernels_present() -> None:
     prim = (CSRC_DIR / "common/c550_primitives.cuh").read_text(encoding="utf-8")
-    cu = (CSRC_DIR / "c550_decode_ops.cu").read_text(encoding="utf-8")
+    cu = (CSRC_DIR / "c550/c550_decode_ops.cu").read_text(encoding="utf-8")
 
     assert "constexpr int WARP_SIZE = 64;" in prim
     assert "small_m_bf16_gemv_fp32_kernel" in prim
@@ -73,20 +70,20 @@ def test_csrc_primitives_and_kernels_present() -> None:
     assert "silu_and_mul_bf16" in cu
     assert "store_bf16x8" in prim
 
-    ln_src = (
-        REPO_ROOT / "vllm_metax/registry/custom_ops/layernorm.py"
-    ).read_text(encoding="utf-8")
-    act_src = (
-        REPO_ROOT / "vllm_metax/registry/custom_ops/activation.py"
-    ).read_text(encoding="utf-8")
+    ln_src = (REPO_ROOT / "vllm_metax/registry/custom_ops/layernorm.py").read_text(
+        encoding="utf-8"
+    )
+    act_src = (REPO_ROOT / "vllm_metax/registry/custom_ops/activation.py").read_text(
+        encoding="utf-8"
+    )
     assert "try_rmsnorm_bf16" in ln_src
     assert "try_silu_and_mul_bf16" in act_src
 
 
 def test_mtp_zero_init_bugfix_persisted() -> None:
-    mtp_src = (
-        REPO_ROOT / "vllm_metax/models/glm5next/common/mtp.py"
-    ).read_text(encoding="utf-8")
+    mtp_src = (REPO_ROOT / "vllm_metax/models/glm5next/common/mtp.py").read_text(
+        encoding="utf-8"
+    )
     assert "topk_indices_buffer = torch.zeros(" in mtp_src
 
     speculator_src = (
@@ -96,7 +93,9 @@ def test_mtp_zero_init_bugfix_persisted() -> None:
     assert "def _zero_speculator_buffers(self)" in speculator_src
     assert "self._zero_speculator_buffers()" in speculator_src
     assert "finally:" in speculator_src
-    assert not (REPO_ROOT / "vllm_metax/patch/bugfix/mtp_speculator_zero_init.py").exists()
+    assert not (
+        REPO_ROOT / "vllm_metax/patch/bugfix/mtp_speculator_zero_init.py"
+    ).exists()
 
 
 def test_kpool_dcp_default_disabled_and_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -124,7 +123,9 @@ def test_merge_dcp_topk_global_pytorch_exact_parity() -> None:
     expected_sets = []
     for r in range(rows):
         vals, idx = torch.topk(global_logits[r], topk, largest=True)
-        valid_ids = [int(i) for v, i in zip(vals, idx) if torch.isfinite(v)]
+        valid_ids = [
+            int(i) for v, i in zip(vals, idx, strict=True) if torch.isfinite(v)
+        ]
         expected_sets.append(set(valid_ids))
 
     # Shard global_logits across 4 DCP ranks with cp_interleave=16.
@@ -140,7 +141,9 @@ def test_merge_dcp_topk_global_pytorch_exact_parity() -> None:
         local_logits_per_rank.append(loc)
         vals, idx = torch.topk(loc, topk, dim=-1, largest=True)
         loc_idx = torch.where(
-            torch.isfinite(vals), idx.to(torch.int32), torch.full_like(idx, -1, dtype=torch.int32)
+            torch.isfinite(vals),
+            idx.to(torch.int32),
+            torch.full_like(idx, -1, dtype=torch.int32),
         )
         local_topk_per_rank.append(loc_idx)
 
@@ -149,7 +152,9 @@ def test_merge_dcp_topk_global_pytorch_exact_parity() -> None:
     for rank in range(dcp_world_size):
         holder = []
 
-        def _capture(tensor: torch.Tensor, dim: int = 1) -> torch.Tensor:
+        def _capture(
+            tensor: torch.Tensor, dim: int = 1, *, holder=holder
+        ) -> torch.Tensor:
             holder.append(tensor.clone())
             return tensor.repeat(1, dcp_world_size, 1)
 
@@ -205,7 +210,7 @@ def test_int8_kv_656_source_and_opt_in_contract() -> None:
 def test_general_gate_linear_mma_contract() -> None:
     assert dop.MAX_GATE_LINEAR_M == 64
 
-    cu = (CSRC_DIR / "c550_decode_ops.cu").read_text(encoding="utf-8")
+    cu = (CSRC_DIR / "c550/c550_decode_ops.cu").read_text(encoding="utf-8")
     assert "fused_gate_linear_fp32_mma_v3_kernel" in cu
     assert "fused_gate_reduce_sk_kernel" in cu
     assert "if (M >= 8 && (K % 256 == 0) && (K >= 2048))" in cu
@@ -223,7 +228,7 @@ def test_general_gate_linear_mma_contract() -> None:
 
 
 def test_universal_fused_ops_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    cu = (CSRC_DIR / "c550_decode_ops.cu").read_text(encoding="utf-8")
+    cu = (CSRC_DIR / "c550/c550_decode_ops.cu").read_text(encoding="utf-8")
     for sym in (
         "silu_mul_int8_quant_d256_kernel",
         "silu_mul_int8_quant_w64_vec8_kernel",
@@ -239,8 +244,7 @@ def test_universal_fused_ops_contract(monkeypatch: pytest.MonkeyPatch) -> None:
 
     # triton_moe should dispatch unclamped SwiGLU+INT8 as well (limit=0.0)
     moe_src = (
-        REPO_ROOT
-        / "vllm_metax/model_executor/layers/fused_moe/experts/triton_moe.py"
+        REPO_ROOT / "vllm_metax/model_executor/layers/fused_moe/experts/triton_moe.py"
     ).read_text(encoding="utf-8")
     assert "float(clamp_lim) if clamp_lim is not None else 0.0" in moe_src
 
@@ -262,7 +266,10 @@ def test_universal_fused_ops_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     res = torch.zeros(4, 4096, dtype=torch.bfloat16)
     w = torch.ones(4096, dtype=torch.bfloat16)
     assert dop.can_use_fused_add_rmsnorm_int8_quant(x, res, w) is False
-    assert dop.can_use_skinny_bf16_gemm(x, torch.zeros(512, 4096, dtype=torch.bfloat16)) is False
+    assert (
+        dop.can_use_skinny_bf16_gemm(x, torch.zeros(512, 4096, dtype=torch.bfloat16))
+        is False
+    )
     assert (
         dop.can_use_skinny_w8a8_gemm(
             torch.zeros(4, 4096, dtype=torch.int8),
@@ -272,4 +279,3 @@ def test_universal_fused_ops_contract(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         is False
     )
-

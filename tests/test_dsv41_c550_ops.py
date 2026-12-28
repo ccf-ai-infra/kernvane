@@ -4,22 +4,19 @@
 
 from __future__ import annotations
 
-import importlib.util
 import types
 from pathlib import Path
 
 import pytest
 import torch
 
+from vllm_metax.ops import (
+    c550_decode_ops as decode_ops,
+    c550_int8_paged_mqa as mqa,
+    c550_prefill_ops as prefill_ops,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_module(name: str, rel_path: str):
-    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 class _FakeDevice:
@@ -76,9 +73,6 @@ class _FakeCudaTensor:
 def test_decode_mhc_supports_h4096_and_h5120_and_guards_stale_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    decode_ops = _load_module(
-        "c550_decode_ops_dsv41", "vllm_metax/ops/c550_decode_ops.py"
-    )
     monkeypatch.setenv("KERNVANE_C550_FAST_DECODE_OPS", "1")
     monkeypatch.setenv("KERNVANE_C550_FAST_MHC_DECODE", "1")
 
@@ -126,18 +120,15 @@ def test_decode_mhc_supports_h4096_and_h5120_and_guards_stale_so(
     assert _call(4096) == ("y", "r", "o")
     assert called == ["sk64"]
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_decode_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_decode_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "fast_mhc_fused_post_mma_sk64_dropin_kernel<4096, 64>" in cu
     assert "fast_mhc_fused_post_mma_sk64_dropin_kernel<5120, 80>" in cu
     assert 'm.def("fast_mhc_post_mma_h"' in cu
 
 
 def test_prefill_mhc_supports_h5120_and_stale_so_configure() -> None:
-    prefill_ops = _load_module(
-        "c550_prefill_ops_dsv41", "vllm_metax/ops/c550_prefill_ops.py"
-    )
     for num_tokens, expected_sk in [
         (256, 20),
         (512, 20),
@@ -174,9 +165,9 @@ def test_prefill_mhc_supports_h5120_and_stale_so_configure() -> None:
     prefill_ops._configure_lib(stale_lib)
     assert not hasattr(stale_lib, "launch_c550_mhc_prefill_fused_h")
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_prefill_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_prefill_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "launch_c550_mhc_prefill_fused_h" in cu
     assert "mhc_prefill_fused_h128_sk_kernel<5120, 20>" in cu
 
@@ -184,9 +175,6 @@ def test_prefill_mhc_supports_h5120_and_stale_so_configure() -> None:
 def test_int8_paged_mqa_supports_block_kv_32_and_alignment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mqa = _load_module(
-        "c550_int8_paged_mqa_dsv41", "vllm_metax/ops/c550_int8_paged_mqa.py"
-    )
     monkeypatch.setattr(mqa, "_is_xcore1000_device", lambda _dev: True)
     monkeypatch.setenv("KERNVANE_C550_FAST_DECODE_OPS", "1")
     monkeypatch.setenv("KERNVANE_C550_FAST_PAGED_MQA_NEXTN", "1")
@@ -253,9 +241,9 @@ def test_int8_paged_mqa_supports_block_kv_32_and_alignment(
         is False
     )
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_int8_paged_mqa.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_int8_paged_mqa.cu"
+    ).read_text(encoding="utf-8")
     assert "launch_fast_int8_paged_mqa_logits_v4_bs" in cu
     assert "fast_int8_paged_mqa_logits_v4_kernel<32, 4, 32>" in cu
     assert "page_idx < bt_cols" in cu
@@ -265,16 +253,6 @@ def test_int8_paged_mqa_supports_block_kv_32_and_alignment(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/MACA GPU")
 def test_gpu_parity_dsv41_mhc_and_paged_mqa_bs32() -> None:
-    decode_ops = _load_module(
-        "c550_decode_ops_gpu", "vllm_metax/ops/c550_decode_ops.py"
-    )
-    prefill_ops = _load_module(
-        "c550_prefill_ops_gpu", "vllm_metax/ops/c550_prefill_ops.py"
-    )
-    mqa = _load_module(
-        "c550_int8_paged_mqa_gpu", "vllm_metax/ops/c550_int8_paged_mqa.py"
-    )
-
     torch.manual_seed(0)
     hidden = 5120
     fn = torch.randn(24, 4 * hidden, device="cuda", dtype=torch.float32) * 0.02
@@ -371,9 +349,6 @@ def test_gpu_parity_dsv41_mhc_and_paged_mqa_bs32() -> None:
 def test_dsv4_topk_and_gate_linear_guards_and_stale_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    decode_ops = _load_module(
-        "c550_decode_ops_reuse", "vllm_metax/ops/c550_decode_ops.py"
-    )
     monkeypatch.setenv("KERNVANE_C550_FAST_DECODE_OPS", "1")
 
     called: list[str] = []
@@ -439,9 +414,9 @@ def test_dsv4_topk_and_gate_linear_guards_and_stale_so(
         is None
     )
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_decode_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_decode_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "fast_dsv4_topk_softplus_sqrt_kernel" in cu
     assert 'm.def("fast_dsv4_topk_softplus_sqrt"' in cu
     assert "M >= 4" in cu
@@ -450,9 +425,6 @@ def test_dsv4_topk_and_gate_linear_guards_and_stale_so(
 def test_gather_int8_576_bf16_guards_and_stale_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    prefill_ops = _load_module(
-        "c550_prefill_ops_reuse", "vllm_metax/ops/c550_prefill_ops.py"
-    )
     monkeypatch.setenv("KERNVANE_C550_FAST_PREFILL_OPS", "1")
 
     out = _FakeCudaTensor((1, 1024, 512), torch.bfloat16)
@@ -482,9 +454,9 @@ def test_gather_int8_576_bf16_guards_and_stale_so(
         is False
     )
 
-    cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_prefill_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_prefill_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "launch_c550_gather_int8_576_bf16" in cu
     assert "block_in_seq >= bt_cols" in cu
 
@@ -508,12 +480,6 @@ def test_engram_comm_chunking_and_flashmla_sched_cache_source() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/MACA GPU")
 def test_gpu_parity_dsv41_reuse_ops() -> None:
-    decode_ops = _load_module(
-        "c550_decode_ops_reuse_gpu", "vllm_metax/ops/c550_decode_ops.py"
-    )
-    prefill_ops = _load_module(
-        "c550_prefill_ops_reuse_gpu", "vllm_metax/ops/c550_prefill_ops.py"
-    )
     torch.manual_seed(0)
 
     # 1. fused_gate_linear_fp32 at M=5 (DSpark)
@@ -566,10 +532,6 @@ def test_gpu_parity_dsv41_reuse_ops() -> None:
 def test_round2_round3_guards_and_stale_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    decode_ops = _load_module("c550_decode_ops_r3", "vllm_metax/ops/c550_decode_ops.py")
-    prefill_ops = _load_module(
-        "c550_prefill_ops_r3", "vllm_metax/ops/c550_prefill_ops.py"
-    )
     monkeypatch.setenv("KERNVANE_C550_FAST_DECODE_OPS", "1")
     monkeypatch.setenv("KERNVANE_C550_FAST_PREFILL_OPS", "1")
     monkeypatch.setenv("KERNVANE_C550_MHC_PREFILL_MMA", "1")
@@ -685,17 +647,17 @@ def test_round2_round3_guards_and_stale_so(
     assert "def _is_kernel_madv_collapse_supported(" in engram_src
     assert "self.embed(hash_ids)" in engram_src
 
-    decode_cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_decode_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    decode_cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_decode_ops.cu"
+    ).read_text(encoding="utf-8")
     assert (
         "template <bool HAS_CLAMP, int VEC_ITERS, bool HAS_TAIL = false>" in decode_cu
     )
     assert "fused_dsv4_gate_topk_softplus_sqrt" in decode_cu
 
-    prefill_cu = (REPO_ROOT / "vllm_metax/ops/csrc/c550_prefill_ops.cu").read_text(
-        encoding="utf-8"
-    )
+    prefill_cu = (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_prefill_ops.cu"
+    ).read_text(encoding="utf-8")
     assert "launch_c550_composite_hadamard_bf16" in prefill_cu
     assert "launch_c550_kv_rope_quant_insert_int8" in prefill_cu
     assert "launch_c550_hc_prenorm_gemm_bf16" in prefill_cu
@@ -703,12 +665,6 @@ def test_round2_round3_guards_and_stale_so(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/MACA GPU")
 def test_gpu_parity_round2_round3_c550_ops() -> None:
-    decode_ops = _load_module(
-        "c550_decode_ops_r3_gpu", "vllm_metax/ops/c550_decode_ops.py"
-    )
-    prefill_ops = _load_module(
-        "c550_prefill_ops_r3_gpu", "vllm_metax/ops/c550_prefill_ops.py"
-    )
     torch.manual_seed(42)
 
     # 1. Composite Hadamard BF16 (forward & inverse, K=1 and K=40)

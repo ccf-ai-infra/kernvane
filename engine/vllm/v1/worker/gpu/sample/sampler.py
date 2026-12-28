@@ -48,17 +48,7 @@ def _get_mcoplib_gumbel_sample():
     if not _MCOPLIB_GUMBEL_TRIED:
         _MCOPLIB_GUMBEL_TRIED = True
         if current_platform.is_maca():
-            import vllm_metax.envs as mx_envs
-
-            if mx_envs.USE_PRECOMPILED_KERNEL:
-                try:
-                    from mcoplib.triton_gumbel_sample import (
-                        gumbel_sample as _mcoplib_gumbel,
-                    )
-
-                    _MCOPLIB_GUMBEL_SAMPLE = _mcoplib_gumbel
-                except ImportError:
-                    pass
+            _MCOPLIB_GUMBEL_SAMPLE = current_platform.get_oot_gumbel_sample_fn()
     return _MCOPLIB_GUMBEL_SAMPLE
 
 

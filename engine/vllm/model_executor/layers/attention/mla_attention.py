@@ -928,16 +928,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and getattr(attn_metadata, "num_actual_tokens", 0) > 0
             and not self._use_sparse_mha(attn_metadata)
         ):
-            from vllm_metax.model_executor.layers.attention._kernvane_prefill_int8_masked_serving import (
-                attempt as _attempt_int8_masked_prefill,
-            )
-            from vllm_metax.ops.c550_prefill_ops import (
+            from kernvane_kernels.ops.c550_prefill_ops import (
                 is_prefill_masked_int8_bitmap_enabled,
             )
 
             if is_prefill_masked_int8_bitmap_enabled():
                 num_actual_toks = attn_metadata.num_actual_tokens
-                compact_out = _attempt_int8_masked_prefill(
+                compact_out = current_platform.try_prefill_int8_masked_mla(
                     self, q[:num_actual_toks, ...], kv_cache, attn_metadata
                 )
                 if compact_out is not None:

@@ -1044,43 +1044,30 @@ def _wait_tcp_port(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> 
     raise RuntimeError(f"Timed out waiting for mooncake_master on 127.0.0.1:{port}")
 
 
-def _warn_if_kernels_unavailable(info: dict[str, object]) -> None:
-    """Warn on stderr if kernvane-kernels is missing or mismatched."""
-    if os.environ.get("KERNVANE_KERNELS_ENABLE", "1").strip().lower() in (
-        "0",
-        "false",
-        "no",
-        "off",
-    ):
-        return
-    try:
-        installed = importlib_metadata.version("kernvane-kernels")
-    except PackageNotFoundError:
-        print(
-            "kernvane: warning: kernvane-kernels is not installed; "
-            "C550 fused KDA/TopK kernels are disabled. "
-            "Install kernvane_kernels-*.whl from the built wheel directory.",
-            file=sys.stderr,
-        )
-        return
-    expected = info.get("kernels_version")
-    if expected and installed != expected:
-        print(
-            f"kernvane: warning: kernvane-kernels=={installed} does not match "
-            f"checkout version {expected}.",
-            file=sys.stderr,
-        )
-
-
 def serve(args):
     info = plan(args.provider)
     dry_run = getattr(args, "dry_run", False)
     if not dry_run:
-        if version("vllm") != info["engine_version"] or not version(
-            "vllm-metax"
-        ).startswith(info["backend_version_base"] + "."):
-            raise ValueError("Install both Kernvane wheels built from this checkout.")
-        _warn_if_kernels_unavailable(info)
+        # The MACA engine imports core operators even with fast paths off.
+        # The isolated server (-I) cannot fall back to the source checkout.
+        try:
+            if version("vllm") != info["engine_version"] or not version(
+                "vllm-metax"
+            ).startswith(info["backend_version_base"] + "."):
+                raise ValueError(
+                    "Install all three Kernvane wheels built from this checkout."
+                )
+            kernels = version("kernvane-kernels")
+        except PackageNotFoundError as exc:
+            raise ValueError(
+                f"{exc.name} is not installed. Install all three Kernvane wheels "
+                "built from this checkout."
+            ) from exc
+        if kernels != info["kernels_version"]:
+            raise ValueError(
+                f"kernvane-kernels=={kernels} does not match checkout version "
+                f"{info['kernels_version']}. Install the matching wheel."
+            )
     raw_extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
     base_env = os.environ | {"USE_PRECOMPILED_KERNEL": PROVIDERS[info["provider"]]}
     if not base_env.get("MACA_CLANG_PATH"):

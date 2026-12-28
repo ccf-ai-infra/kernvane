@@ -4,8 +4,8 @@
 
 Because ``engine/vllm/`` is maintained in-tree, new features and bugfixes must
 edit ``engine/vllm/`` directly (and place native kernels under
-``vllm_metax/ops/`` with explicit call sites) instead of adding runtime monkey
-patches under ``vllm_metax/patch/``.
+``packages/kernvane-kernels/`` with explicit call sites) instead of adding
+runtime monkey patches under ``vllm_metax/patch/``.
 
 This check freezes the legacy allowlist of files under ``vllm_metax/patch/``
 (ratchet-only: legacy files may be removed, never added) and forbids importing
@@ -84,7 +84,7 @@ def check_repo(repo_root: Path = REPO_ROOT) -> list[str]:
     if unexpected:
         errors.append(
             "New monkey-patch file(s) under vllm_metax/patch/ are forbidden! "
-            "Edit engine/vllm/ directly and put native kernels in vllm_metax/ops/:\n"
+            "Edit engine/vllm/ directly and put native kernels in packages/kernvane-kernels/:\n"
             + "\n".join(f"  - {p}" for p in unexpected)
         )
 

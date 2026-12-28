@@ -4,22 +4,15 @@
 
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 
 import pytest
 import torch
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_PATH = REPO_ROOT / "vllm_metax/ops/csrc/c550_int8_paged_mqa.cu"
+from vllm_metax.ops import c550_int8_paged_mqa as mqa_mod
 
-_SPEC = importlib.util.spec_from_file_location(
-    "c550_int8_paged_mqa_test",
-    REPO_ROOT / "vllm_metax/ops/c550_int8_paged_mqa.py",
-)
-assert _SPEC is not None and _SPEC.loader is not None
-mqa_mod = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(mqa_mod)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CSRC_PATH = REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_int8_paged_mqa.cu"
 
 
 class _FakeDevice:

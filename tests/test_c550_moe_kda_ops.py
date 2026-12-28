@@ -9,22 +9,16 @@
 
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-CSRC_PATH = REPO_ROOT / "vllm_metax/ops/csrc/c550_moe_kda_ops.cu"
+from vllm_metax.ops import c550_moe_kda_ops as ops_mod
 
-_SPEC = importlib.util.spec_from_file_location(
-    "c550_moe_kda_ops_test", REPO_ROOT / "vllm_metax/ops/c550_moe_kda_ops.py"
-)
-assert _SPEC is not None and _SPEC.loader is not None
-ops_mod = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(ops_mod)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CSRC_PATH = REPO_ROOT / "packages/kernvane-kernels/csrc/c550/c550_moe_kda_ops.cu"
 
 
 class _FakeCudaTensor:

@@ -12,7 +12,13 @@ import torch
 
 from vllm_metax.ops import c550_qwen4_ops
 
-_CSRC_DIR = Path(__file__).resolve().parents[1] / "vllm_metax" / "ops" / "csrc"
+_CSRC_DIR = (
+    Path(__file__).resolve().parents[1]
+    / "packages"
+    / "kernvane-kernels"
+    / "csrc"
+    / "c550"
+)
 _QWEN4_CU_FILES = (
     "c550_qwen4_ops.cu",
     "c550_qsa_prefill_ops.cu",
@@ -32,7 +38,7 @@ _REMOVED_DEAD_EXPORTS = (
 
 
 def test_csrc_layout_dead_code_pruned_and_no_private_paths() -> None:
-    """Verify native .cu modules live under vllm_metax/ops/csrc/, contain no dead
+    """Verify native .cu modules live under kernvane-kernels/csrc/, contain no dead
     exports, no private paths, no unbounded GPU spin-waits, and enforce TORCH_CHECK."""
     wrapper_src = Path(c550_qwen4_ops.__file__).read_text(encoding="utf-8")
     assert "/data/" not in wrapper_src
@@ -849,3 +855,15 @@ def test_gpu_qsa_sparse_hm_nvfp4_mma_2row_parity(
     assert torch.equal(out_fp16, out_blk4), (
         f"HM-NVFP4 blk4 max_diff={(out_fp16.float() - out_blk4.float()).abs().max().item()}"
     )
+
+
+def test_engine_gemma_bindings_keep_meta_dispatch() -> None:
+    """Exercise registered fake kernels without a native extension or a GPU."""
+    x = torch.empty((4, 2048), dtype=torch.bfloat16, device="meta")
+    weight = torch.empty((2048,), dtype=x.dtype, device=x.device)
+    out = c550_qwen4_ops.gemma_rmsnorm_bf16_c550(x, weight, 1e-6)
+    quant, scale = c550_qwen4_ops.gemma_rmsnorm_int8_quant_c550(x, weight, 1e-6)
+    assert out.shape == x.shape and out.dtype == x.dtype
+    assert quant.shape == x.shape and quant.dtype == torch.int8
+    assert scale.shape == (4, 1) and scale.dtype == torch.float32
+    assert out.device == quant.device == scale.device == x.device

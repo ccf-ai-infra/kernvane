@@ -401,12 +401,6 @@ package_data = {
         "py.typed",
         "model_executor/layers/fused_moe/configs/*.json",
         "model_executor/layers/fused_moe/configs/*/*.json",
-        "ops/csrc/*.cu",
-        "ops/csrc/*.cuh",
-        "ops/csrc/*/*.cu",
-        "ops/csrc/*/*.cuh",
-        "ops/csrc/*/*/*.cu",
-        "ops/csrc/*/*/*.cuh",
     ]
 }
 

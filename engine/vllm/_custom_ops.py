@@ -2207,7 +2207,7 @@ def moe_align_block_size(
     scatter_idx: torch.Tensor | None = None,
 ) -> None:
     if current_platform.is_maca():
-        from vllm_metax.ops.c550_decode_ops import try_fast_moe_align_block_size
+        from kernvane_kernels.ops.c550_decode_ops import try_fast_moe_align_block_size
 
         if try_fast_moe_align_block_size(
             topk_ids,

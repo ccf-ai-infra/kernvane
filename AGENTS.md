@@ -80,10 +80,12 @@ optimization knowledge without leaking private infrastructure details:
   `tools/pre_commit/check_no_new_monkey_patches.py`). When migrating legacy
   patches into `engine/vllm/`, delete the patch file and shrink
   `LEGACY_PATCH_ALLOWLIST`.
-- **Place reusable MetaX/C550 native kernels & hardware backends in
-  `vllm_metax/ops/`** (with strict shape/dtype guards, `hasattr` stale-`.so`
-  fallbacks, and independent environment switches) and call them explicitly from
-  `engine/vllm/` or `vllm_metax/`.
+- **Place reusable MetaX/C550 native kernels in `packages/kernvane-kernels/`**
+  (with strict shape/dtype guards, `hasattr` stale-`.so` fallbacks, and
+  independent environment switches). Legacy `vllm_metax/ops/csrc/`,
+  `vllm_metax/ops/*.py`, root `csrc/`, `vllm_metax/models/`, and
+  `engine/vllm/ -> vllm_metax` imports are shrink-only ratchets enforced by
+  `tools/pre_commit/check_vllm_metax_boundaries.py`.
 
 ## Pull Request & Code Quality Rules
 

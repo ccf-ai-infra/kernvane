@@ -559,10 +559,11 @@ class DraftModelSpeculator(BaseSpeculator):
                         )
                     )
                     if 1 <= _n_eff <= _w_kn.shape[1]:
-                        from vllm import _custom_ops as _vops
-                        from vllm_metax.ops.c550_qwen4_ops import (
+                        from kernvane_kernels.ops.c550_qwen4_ops import (
                             get_qwen4_c550_ops,
                         )
+
+                        from vllm import _custom_ops as _vops
 
                         _c550_ext = get_qwen4_c550_ops()
                         if _c550_ext is not None and hasattr(
@@ -633,7 +634,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 and logits.stride(0) % 8 == 0
                 and (logits.data_ptr() & 15) == 0
             ):
-                from vllm_metax.ops.c550_qwen4_ops import (
+                from kernvane_kernels.ops.c550_qwen4_ops import (
                     get_qwen4_c550_ops,
                 )
 
@@ -643,9 +644,15 @@ class DraftModelSpeculator(BaseSpeculator):
                 ):
                     _m, _v = logits.shape
                     _nb = (_v + 4095) // 4096
-                    _tv = torch.empty((_m, _nb), dtype=torch.float32, device=logits.device)
-                    _ti = torch.empty((_m, _nb), dtype=torch.int32, device=logits.device)
-                    sampled = torch.empty((_m,), dtype=torch.int64, device=logits.device)
+                    _tv = torch.empty(
+                        (_m, _nb), dtype=torch.float32, device=logits.device
+                    )
+                    _ti = torch.empty(
+                        (_m, _nb), dtype=torch.int32, device=logits.device
+                    )
+                    sampled = torch.empty(
+                        (_m,), dtype=torch.int64, device=logits.device
+                    )
                     _c550_ext.argmax_bf16_vocab_c550(logits, _tv, _ti, sampled)
                 else:
                     sampled = logits.argmax(dim=-1)

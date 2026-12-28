@@ -40,7 +40,15 @@ contains all three wheels (`vllm`, `vllm-metax`, and `kernvane-kernels` with
 bundled `.cu`/`.cuh` sources) and a manifest with their SHA-256 digests. All
 package versions carry the Kernvane commit identifier. The application
 launches with matching packages installed, rather than falling back
-to another engine installed in the environment.
+to another engine installed in the environment. The launcher checks all three
+versions before starting the isolated server, even when fast paths are disabled.
+Disabling an optimization does not remove the engine's kernel API dependency.
+
+For source development, the MetaX bridge resolves the checkout's kernel package
+before the first import. Restart Python after switching checkouts: do not mix a
+previously imported wheel and new source modules in one interpreter. The native
+Qwen4 kernels can be imported without vLLM. Their graph registrations, W9
+context checks and weight preparation remain in the MetaX adapter.
 
 For native backend changes, add `--provider source` to both the build and
 serve commands. This makes the backend build its own source kernels instead

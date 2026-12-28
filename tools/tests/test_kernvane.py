@@ -89,6 +89,7 @@ class KernvaneTest(unittest.TestCase):
                 side_effect=[
                     info["engine_version"],
                     info["backend_version_base"] + ".maca3.10.1.3.torch2.13.0",
+                    info["kernels_version"],
                 ],
             ),
             patch.object(kernvane.os, "execve") as execve,
@@ -119,6 +120,7 @@ class KernvaneTest(unittest.TestCase):
                     side_effect=[
                         info["engine_version"],
                         info["backend_version_base"] + ".maca3.10.1.3.torch2.13.0",
+                        info["kernels_version"],
                     ],
                 ),
                 patch.object(kernvane.os, "execve") as execve,
@@ -141,7 +143,7 @@ class KernvaneTest(unittest.TestCase):
 
     def test_serve_refuses_unbundled_engine(self):
         with patch.object(kernvane, "version", return_value="0.33.0"):
-            with self.assertRaisesRegex(ValueError, "both Kernvane wheels"):
+            with self.assertRaisesRegex(ValueError, "all three Kernvane wheels"):
                 kernvane.serve(argparse.Namespace(provider=None))
 
     def plan_with_dev_runtime(self):
@@ -450,6 +452,7 @@ class KernvaneTest(unittest.TestCase):
                 side_effect=[
                     info["engine_version"],
                     info["backend_version_base"] + ".maca3.10.1.3.torch2.13.0",
+                    info["kernels_version"],
                 ],
             ),
             patch.object(kernvane, "_load_mooncake_helper", return_value=fake_mc),
@@ -507,6 +510,7 @@ class KernvaneTest(unittest.TestCase):
                 side_effect=[
                     info["engine_version"],
                     info["backend_version_base"] + ".maca3.10.1.3.torch2.13.0",
+                    info["kernels_version"],
                 ],
             ):
                 with self.assertRaisesRegex(ValueError, msg):
@@ -626,6 +630,11 @@ class KernvaneTest(unittest.TestCase):
             with zipfile.ZipFile(wheels[0]) as zf:
                 names = set(zf.namelist())
             for expected in (
+                "kernvane_kernels/runtime/c550_build.py",
+                "kernvane_kernels/csrc/c550/c550_decode_ops.cu",
+                "kernvane_kernels/csrc/c550/c550_qwen4_ops.cu",
+                "kernvane_kernels/csrc/attention/masked_mha_ctk64.cu",
+                "kernvane_kernels/csrc/common/c550_primitives.cuh",
                 "kernvane_kernels/csrc/attention/int8_paged_mqa.cu",
                 "kernvane_kernels/csrc/attention/wave64_radix_topk.cu",
                 "kernvane_kernels/csrc/common/arch.cuh",
@@ -637,41 +646,27 @@ class KernvaneTest(unittest.TestCase):
             ):
                 self.assertIn(expected, names)
 
-    def test_serve_warns_when_kernvane_kernels_missing_or_mismatched(self):
+    def test_serve_requires_matching_kernel_wheel_even_with_fast_paths_off(self):
         info = kernvane.plan()
-        buf = io.StringIO()
-        with (
-            patch.object(
-                kernvane.importlib_metadata,
-                "version",
-                side_effect=kernvane.PackageNotFoundError("kernvane-kernels"),
-            ),
-            redirect_stderr(buf),
+        for installed, message in (
+            (kernvane.PackageNotFoundError("kernvane-kernels"), "is not installed"),
+            ("0.1.0+stale", "does not match checkout version"),
         ):
-            kernvane._warn_if_kernels_unavailable(info)
-        self.assertIn("kernvane-kernels is not installed", buf.getvalue())
-
-        buf = io.StringIO()
-        with (
-            patch.object(
-                kernvane.importlib_metadata, "version", return_value="0.1.0+stale"
-            ),
-            redirect_stderr(buf),
-        ):
-            kernvane._warn_if_kernels_unavailable(info)
-        self.assertIn("does not match checkout version", buf.getvalue())
-
-        buf = io.StringIO()
-        with (
-            patch.object(
-                kernvane.importlib_metadata,
-                "version",
-                return_value=info["kernels_version"],
-            ),
-            redirect_stderr(buf),
-        ):
-            kernvane._warn_if_kernels_unavailable(info)
-        self.assertEqual(buf.getvalue(), "")
+            with (
+                self.subTest(message=message),
+                patch.dict(os.environ, {"KERNVANE_KERNELS_ENABLE": "0"}),
+                patch.object(
+                    kernvane,
+                    "version",
+                    side_effect=[
+                        info["engine_version"],
+                        info["backend_version_base"] + ".maca3.10.1.3.torch2.13.0",
+                        installed,
+                    ],
+                ),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                kernvane.serve(argparse.Namespace(provider=None))
 
     def test_build_native_offload_transfer_config_cpu_and_tiering(self):
         cpu_cfg = kernvane.build_native_offload_transfer_config(

@@ -100,3 +100,42 @@ def test_reverted_or_harness_files_absent():
         / "performance"
         / "fast_triton_launch.py"
     ).exists()
+
+
+def test_decode_hooks_are_platform_local(monkeypatch):
+    from vllm.platforms.interface import UnspecifiedPlatform
+
+    from vllm_metax.platform import MacaPlatformBase
+
+    monkeypatch.setenv("VLLM_METAX_TARGET_LM_HEAD_INT8", "1")
+    assert UnspecifiedPlatform().should_share_target_int8_lm_head() is False
+    assert MacaPlatformBase.should_share_target_int8_lm_head() is True
+    monkeypatch.setenv("VLLM_METAX_TARGET_LM_HEAD_INT8", "0")
+    assert MacaPlatformBase.should_share_target_int8_lm_head() is False
+
+
+def test_w9_prepack_is_platform_scoped_and_skips_lora(monkeypatch):
+    from vllm.platforms.interface import UnspecifiedPlatform
+
+    from vllm_metax.platform import MacaPlatformBase
+
+    class Layer(torch.nn.Module):
+        def __init__(self, lora):
+            super().__init__()
+            self._has_lora = lora
+            self.packed = 0
+
+        def _ensure_w9_hc_weights(self):
+            self.packed += 1
+
+    model = torch.nn.Sequential(Layer(False), Layer(True))
+    monkeypatch.setenv("VLLM_METAX_HC_UP_W8A8", "1")
+    # Only the device capture query requires a live GPU.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    MacaPlatformBase.prepare_oot_decode_weights(model)
+    assert [layer.packed for layer in model] == [0, 0]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    UnspecifiedPlatform.prepare_oot_decode_weights(model)
+    assert [layer.packed for layer in model] == [0, 0]
+    MacaPlatformBase.prepare_oot_decode_weights(model)
+    assert [layer.packed for layer in model] == [1, 0]

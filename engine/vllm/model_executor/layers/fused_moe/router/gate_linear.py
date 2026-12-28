@@ -280,7 +280,7 @@ class GateLinear(ReplicatedLinear):
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         if current_platform.is_maca():
-            from vllm_metax.ops.c550_decode_ops import try_gate_linear_fp32
+            from kernvane_kernels.ops.c550_decode_ops import try_gate_linear_fp32
 
             out = try_gate_linear_fp32(
                 x,
