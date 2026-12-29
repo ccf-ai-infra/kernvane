@@ -85,6 +85,9 @@ def get_flash_attn_version(
         head_size=head_size,
         head_size_v=head_size_v,
         has_sinks=has_sinks,
+        requires_softcap=requires_softcap,
+        kv_cache_block_size=kv_cache_block_size,
+        supports_fa4_hd256=supports_fa4_hd256,
     )
     if _oot_handled:
         return _oot_fa_version

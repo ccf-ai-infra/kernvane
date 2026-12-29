@@ -89,7 +89,10 @@ def test_derive_op_policies_and_save_roundtrip(tmp_path: Path) -> None:
                 "rows=1,cols=16384,topk=2048": {"backend": "fallback", "speedup": 0.91},
                 "rows=1,cols=32768,topk=2048": {"backend": "native", "speedup": 1.45},
                 "rows=16,cols=131072,topk=2048": {"backend": "native", "speedup": 2.10},
-                "rows=32,cols=131072,topk=2048": {"backend": "fallback", "speedup": 0.88},
+                "rows=32,cols=131072,topk=2048": {
+                    "backend": "fallback",
+                    "speedup": 0.88,
+                },
             }
         },
         "kda_decode_fused": {
@@ -136,6 +139,12 @@ def test_cli_tune_dry_run_and_info(capsys: pytest.CaptureFixture[str]) -> None:
         "int8_paged_mqa",
         "wave64_radix_topk",
         "kda_decode_fused",
+        "mx_mla_int4",
+        "mx_gqa_k8v4",
+        "c550_decode_ops",
+        "c550_moe_kda_ops",
+        "c550_int8_paged_mqa",
+        "c550_prefill_ops",
     }
 
 

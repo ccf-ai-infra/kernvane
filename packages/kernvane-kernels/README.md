@@ -17,6 +17,10 @@ Standalone, DeepGEMM-style MetaX C550 (`xcore1000`) / C600 (`xcore1500`) native 
 | `int8_paged_mqa` | DSA / Sparse-MLA models (`H in {32, 64}`, `D=128`) | `next_n=1..5` (varlen & 4D) |
 | `wave64_radix_topk` | All DSA / Sparse-MLA models (`K in {512, 1024, 2048}`) | `rows <= 16`, `L >= 32K` (`1.14x-1.25x` vs `top_k_per_row_decode`) |
 | `kda_decode_fused` | KDA / linear-attention models (`D=128, W=4`, any `H`) | `mk3in1` at `N*H >= 80` (`1.09x-1.26x`); `splitv` at `T=1` (`1.07x`) |
+| `c550_decode_ops` | C550 decode/MTP paths | JIT-built with the shared C550 source hash; see `vllm_metax.ops._build` |
+| `c550_moe_kda_ops` | C550 MoE/KDA paths | RMSNormGated and KDA recurrent native paths |
+| `c550_int8_paged_mqa` | C550 INT8 paged MQA | `B=256, H=32, block_kv=64` fast path |
+| `c550_prefill_ops` | C550 prefill paths | Shared-memory MHA/MLP prefill helpers |
 
 ## Quick Start
 
@@ -26,6 +30,16 @@ kernvane-kernels build --all --install
 kernvane-kernels tune --model all --install
 kernvane-kernels info
 ```
+
+`build --all` also prebuilds the four C550 libraries listed above. The
+Qwen4/QSA/GDN C550 extensions are JIT-built on first use because they are
+discovered through the `c550_qwen4_ops` loader rather than installed next to
+the Python operation modules. Run `kernvane-kernels info` to distinguish
+prebuildable ops from `jit_only` extensions. The five relocated decode, MoE/KDA,
+paged MQA, prefill and masked MHA sources retain their pre-migration cache
+keys. For parity comparisons, use identical toolchains and either freshly
+build both sides or isolate both caches; a missing decode extension selects
+a different implementation.
 
 ```python
 import kernvane_kernels as kk

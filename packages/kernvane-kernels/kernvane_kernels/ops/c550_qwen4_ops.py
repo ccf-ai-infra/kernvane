@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import sys
 import tempfile
@@ -142,6 +141,11 @@ def _ensure_maca_cuda_home() -> None:
             cast(Any, cpp_ext).CUDA_HOME = cuda_home
 
 
+def _source_hash(src_path: Path) -> str:
+    """Hash the source and any local quoted headers it includes."""
+    return _c550_build.compute_sources_sha256([src_path], length=12)
+
+
 def _load_c550_extension(
     ext_name: str,
     cu_filename: str,
@@ -164,7 +168,7 @@ def _load_c550_extension(
         _ensure_maca_cuda_home()
         from torch.utils.cpp_extension import load
 
-        src_hash = hashlib.sha256(src_path.read_bytes()).hexdigest()[:12]
+        src_hash = _source_hash(src_path)
         build_dir = _default_build_root() / f"{ext_name}_{src_hash}"
         build_dir.mkdir(parents=True, exist_ok=True)
         ext = load(

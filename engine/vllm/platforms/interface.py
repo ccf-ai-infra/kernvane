@@ -1587,9 +1587,13 @@ class Platform:
         head_size: int | None = None,
         head_size_v: int | None = None,
         has_sinks: bool = False,
+        requires_softcap: bool = False,
+        kv_cache_block_size: int | None = None,
+        supports_fa4_hd256: bool = False,
     ) -> tuple[bool, int | None]:
         """Return ``(handled, fa_version)`` for OOT FlashAttention backends."""
         del requires_alibi, head_size, head_size_v, has_sinks
+        del requires_softcap, kv_cache_block_size, supports_fa4_hd256
         return False, None
 
     @classmethod
@@ -1606,6 +1610,11 @@ class Platform:
     def should_share_target_int8_lm_head(cls) -> bool:
         """Return True when online INT8 draft lm_head should be shared with target."""
         return False
+
+    @classmethod
+    def get_oot_draft_argmax_kernels(cls) -> tuple[Any | None, Any | None]:
+        """Optional (fused INT8 LM-head argmax, BF16 logits argmax) kernels."""
+        return None, None
 
     @classmethod
     def prepare_oot_decode_weights(cls, model: torch.nn.Module | None) -> None:

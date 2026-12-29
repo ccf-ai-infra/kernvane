@@ -563,3 +563,17 @@ def is_set(name: str):
     if name in environment_variables:
         return name in os.environ
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def any_w9_decode_fusion_enabled() -> bool:
+    """Check opt-in flags without importing optional model bindings."""
+    return any(
+        environment_variables[name]()
+        for name in (
+            "VLLM_METAX_GDN_FUSE_QKVZ_BA",
+            "VLLM_METAX_QSA_FUSE_QKV_INDEX",
+            "VLLM_METAX_MOE_FUSE_SHARED_GATE",
+            "VLLM_METAX_HC_UP_W8A8",
+            "VLLM_METAX_HC_DOWN_OPT",
+        )
+    )

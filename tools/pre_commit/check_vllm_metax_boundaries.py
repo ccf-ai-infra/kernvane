@@ -50,7 +50,7 @@ def _list_files(repo_root: Path, subdir: str, *, suffix: str | None = None) -> s
 
 
 def count_vllm_metax_imports(py_path: Path) -> int:
-    """Count AST import statements referencing ``vllm_metax`` in a Python file."""
+    """Count static and string-literal dynamic imports of ``vllm_metax``."""
     tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
     count = 0
     for node in ast.walk(tree):
@@ -62,7 +62,37 @@ def count_vllm_metax_imports(py_path: Path) -> int:
             mod = node.module or ""
             if mod == "vllm_metax" or mod.startswith("vllm_metax."):
                 count += 1
+        elif isinstance(node, ast.Call) and _is_dynamic_import_call(node):
+            count += 1
     return count
+
+
+def _is_vllm_metax_module_name(node: ast.AST | None) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and (node.value == "vllm_metax" or node.value.startswith("vllm_metax."))
+    )
+
+
+def _is_dynamic_import_call(node: ast.Call) -> bool:
+    func = node.func
+    is_import_helper = (
+        isinstance(func, ast.Attribute) and func.attr in {"import_module", "__import__"}
+    ) or (isinstance(func, ast.Name) and func.id in {"import_module", "__import__"})
+    if not is_import_helper:
+        return False
+    target = node.args[0] if node.args else None
+    if target is None:
+        target = next(
+            (
+                keyword.value
+                for keyword in node.keywords
+                if keyword.arg in {"name", "module"}
+            ),
+            None,
+        )
+    return _is_vllm_metax_module_name(target)
 
 
 def scan_engine_vllm_metax_imports(repo_root: Path) -> dict[str, int]:

@@ -377,6 +377,13 @@ def get_requirements() -> list[str]:
         requirements = modified_requirements
     else:
         raise ValueError("Unsupported platform, please use CUDA.")
+    # Coordinated builds pin all three wheels to the same checkout.
+    kernel_version = os.environ.get("KERNVANE_KERNELS_VERSION")
+    requirements.append(
+        f"kernvane-kernels=={Version(kernel_version)}"
+        if kernel_version
+        else "kernvane-kernels"
+    )
     return requirements
 
 

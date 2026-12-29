@@ -85,21 +85,11 @@ def gemma_rmsnorm_int8_quant_c550(
     return _TARGET.gemma_rmsnorm_int8_quant_c550(x, weight, float(eps))
 
 
-def _any_w9_decode_fusion_enabled() -> bool:
-    return bool(
-        metax_envs.VLLM_METAX_GDN_FUSE_QKVZ_BA
-        or metax_envs.VLLM_METAX_QSA_FUSE_QKV_INDEX
-        or metax_envs.VLLM_METAX_MOE_FUSE_SHARED_GATE
-        or metax_envs.VLLM_METAX_HC_UP_W8A8
-        or metax_envs.VLLM_METAX_HC_DOWN_OPT
-    )
-
-
 def is_w9_full_decode_ctx() -> bool:
     """Return True only when an opt-in decode linear fusion is enabled AND the
     current step is a pure-decode FULL CUDAGraph warmup/capture/replay (never
     PIECEWISE or prefill)."""
-    if not _any_w9_decode_fusion_enabled() or torch.compiler.is_compiling():
+    if not metax_envs.any_w9_decode_fusion_enabled() or torch.compiler.is_compiling():
         return False
     from vllm.config.compilation import CUDAGraphMode
     from vllm.forward_context import (
@@ -133,7 +123,7 @@ def prepare_w9_decode_weights(root_module: torch.nn.Module | None) -> None:
     """
     if (
         root_module is None
-        or not _any_w9_decode_fusion_enabled()
+        or not metax_envs.any_w9_decode_fusion_enabled()
         or torch.cuda.is_current_stream_capturing()
     ):
         return
