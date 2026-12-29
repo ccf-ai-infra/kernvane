@@ -5,6 +5,8 @@
 from pathlib import Path
 import py_compile
 
+from vllm_metax.ops._build import MASKED_MHA_CSRC
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -63,7 +65,8 @@ def test_dynamic_block_size_slot_mapping_math():
 
 
 def test_v8_kernel_prefetch_and_tile_causal_fastpath():
-    cu = (
+    cu = MASKED_MHA_CSRC.read_text()
+    assert cu == (
         REPO_ROOT / "packages/kernvane-kernels/csrc/attention/masked_mha_ctk64.cu"
     ).read_text()
     assert "load_mask_words<" in cu
