@@ -695,16 +695,15 @@ __global__ void fast_kda_megakernel_3in1_v2_kernel(
   }
 
   const int64_t proj_dim = static_cast<int64_t>(H) * 128;
-  if (hw_id == 0) {
+  if (hw_id < 2) {
+    // Q and K share one wave64. Select disjoint channels and destinations
+    // before the loop so both halfwaves execute the same convolution.
+    auto& dst = hw_id == 0 ? s_q : s_k;
+    const int64_t ch = hw_id * proj_dim + static_cast<int64_t>(i_h) * 128;
     run_conv1d_4ch_vec<IS_SPEC, CS_SD_LAYOUT, true>(
-        qkv_raw, conv_state, conv_w, s_q, bos, seq_len, stride_qkv_t, conv_idx,
-        i_t0, stride_cs_seq, stride_cs_dim, stride_cs_tok,
-        static_cast<int64_t>(i_h) * 128 + k_off, k_off, scale);
-  } else if (hw_id == 1) {
-    run_conv1d_4ch_vec<IS_SPEC, CS_SD_LAYOUT, true>(
-        qkv_raw, conv_state, conv_w, s_k, bos, seq_len, stride_qkv_t, conv_idx,
-        i_t0, stride_cs_seq, stride_cs_dim, stride_cs_tok,
-        proj_dim + static_cast<int64_t>(i_h) * 128 + k_off, k_off, 1.0f);
+        qkv_raw, conv_state, conv_w, dst, bos, seq_len, stride_qkv_t, conv_idx,
+        i_t0, stride_cs_seq, stride_cs_dim, stride_cs_tok, ch + k_off, k_off,
+        hw_id == 0 ? scale : 1.0f);
   } else if (hw_id == 2) {
     run_conv1d_4ch_vec<IS_SPEC, CS_SD_LAYOUT, false>(
         qkv_raw, conv_state, conv_w, s_v, bos, seq_len, stride_qkv_t, conv_idx,
