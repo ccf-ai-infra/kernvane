@@ -8,6 +8,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+from vllm_metax import register
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -123,10 +125,13 @@ def test_ratchet_requires_and_supports_shrinking(tmp_path: Path) -> None:
 def test_dynamic_import_literals_are_counted(tmp_path: Path) -> None:
     checker = _load_checker()
     repo = _make_mini_repo(tmp_path)
+    # Even a literal import of the actual platform entry point bypasses
+    # plugin discovery and must be rejected by the engine boundary.
+    platform_module, _ = register().rsplit(".", 1)
     (repo / "engine" / "vllm" / "dynamic.py").write_text(
         "import importlib\n"
         "importlib.import_module('vllm_metax.ops.legacy')\n"
-        "importlib.import_module(name='vllm_metax.platform')\n"
+        f"importlib.import_module(name={platform_module!r})\n"
         "__import__('vllm_metax')\n"
         "importlib.import_module('other')\n",
         encoding="utf-8",
