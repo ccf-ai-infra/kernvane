@@ -63,10 +63,7 @@ def test_csrc_exports_and_wiring_present() -> None:
     assert 'm.def("fast_moe_align_block_size"' in cu
     assert 'm.def("fast_mhc_post_mma_sk64"' in cu
     # Verify 64-bit indexing for large mixed batches (up to T=65535)
-    assert (
-        "static_cast<size_t>(t) * H * 576" in cu
-        or "static_cast<size_t>(t) * H * q_head_stride" in cu
-    )
+    assert "(static_cast<size_t>(my_t) * H + my_h) * q_head_stride" in cu
     assert "static_cast<size_t>(t) * topk" in cu
 
     flashmla_src = (
@@ -74,10 +71,8 @@ def test_csrc_exports_and_wiring_present() -> None:
     ).read_text(encoding="utf-8")
     assert "try_sparse_mla_int8_decode" in flashmla_src
 
-    perf_init = (
-        REPO_ROOT / "vllm_metax/patch/enhancement/performance/__init__.py"
-    ).read_text(encoding="utf-8")
-    assert "from . import fast_moe_align" in perf_init
+    engine_ops = (REPO_ROOT / "engine/vllm/_custom_ops.py").read_text(encoding="utf-8")
+    assert "try_fast_moe_align_block_size" in engine_ops
 
     mhc_tl = (
         REPO_ROOT / "vllm_metax/model_executor/kernels/mhc/tilelang.py"
@@ -290,110 +285,38 @@ def test_fast_moe_align_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     assert dispatched == [(288, 16)]
 
 
-def test_fast_mhc_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
-    comb = _FakeCudaTensor((24, 16), torch.float32)
-    res = _FakeCudaTensor((24, 4, 4096), torch.bfloat16)
-    post = _FakeCudaTensor((24, 4), torch.float32)
-    x = _FakeCudaTensor((24, 4096), torch.bfloat16)
-    fn = _FakeCudaTensor((24, 4, 4096), torch.float32)
-
+@pytest.mark.parametrize(
+    ("m", "h", "hc", "mix", "dtype", "flatten", "valid"),
+    [
+        (0, 4096, 4, 24, torch.float32, True, False),
+        (1, 4096, 4, 24, torch.float32, True, True),
+        (24, 4096, 4, 24, torch.float32, True, True),
+        (64, 4096, 4, 24, torch.float32, True, True),
+        (65, 4096, 4, 24, torch.float32, True, True),
+        (256, 5120, 4, 24, torch.float32, True, True),
+        (257, 4096, 4, 24, torch.float32, True, False),
+        (24, 2048, 4, 24, torch.float32, True, False),
+        (24, 4096, 2, 24, torch.float32, True, False),
+        (24, 4096, 4, 16, torch.float32, True, False),
+        (24, 4096, 4, 24, torch.bfloat16, True, False),
+        (24, 4096, 4, 24, torch.float32, False, False),
+    ],
+)
+def test_fast_mhc_guard_matrix(m, h, hc, mix, dtype, flatten, valid) -> None:
+    fn_shape = (mix, hc * h) if flatten else (mix, hc, h)
     assert (
         dop.can_use_fast_mhc_post_mma_sk64(
-            comb,
-            res,
-            post,
-            x,
-            fn,
-            num_tokens=24,
-            hc_mult=4,
-            hidden_size=4096,
-            mix_size=24,
+            _FakeCudaTensor((m, hc * hc), torch.float32),
+            _FakeCudaTensor((m, hc, h), torch.bfloat16),
+            _FakeCudaTensor((m, hc), torch.float32),
+            _FakeCudaTensor((m, h), torch.bfloat16),
+            _FakeCudaTensor(fn_shape, dtype),
+            num_tokens=m,
+            hc_mult=hc,
+            hidden_size=h,
+            mix_size=mix,
         )
-        is True
-    )
-    assert (
-        dop.can_use_fast_mhc_post_mma_sk64(
-            comb,
-            res,
-            post,
-            x,
-            fn,
-            num_tokens=64,
-            hc_mult=4,
-            hidden_size=4096,
-            mix_size=24,
-        )
-        is True
-    )
-    assert (
-        dop.can_use_fast_mhc_post_mma_sk64(
-            comb,
-            res,
-            post,
-            x,
-            fn,
-            num_tokens=65,
-            hc_mult=4,
-            hidden_size=4096,
-            mix_size=24,
-        )
-        is False
-    )
-    assert (
-        dop.can_use_fast_mhc_post_mma_sk64(
-            comb,
-            res,
-            post,
-            x,
-            fn,
-            num_tokens=0,
-            hc_mult=4,
-            hidden_size=4096,
-            mix_size=24,
-        )
-        is False
-    )
-    assert (
-        dop.can_use_fast_mhc_post_mma_sk64(
-            comb,
-            res,
-            post,
-            x,
-            fn,
-            num_tokens=24,
-            hc_mult=2,
-            hidden_size=4096,
-            mix_size=24,
-        )
-        is False
-    )
-    assert (
-        dop.can_use_fast_mhc_post_mma_sk64(
-            comb,
-            res,
-            post,
-            x,
-            fn,
-            num_tokens=24,
-            hc_mult=4,
-            hidden_size=2048,
-            mix_size=24,
-        )
-        is False
-    )
-    assert (
-        dop.can_use_fast_mhc_post_mma_sk64(
-            comb,
-            res,
-            post,
-            x,
-            _FakeCudaTensor((24, 4, 4096), torch.bfloat16),
-            num_tokens=24,
-            hc_mult=4,
-            hidden_size=4096,
-            mix_size=24,
-        )
-        is False
+        is valid
     )
 
 
@@ -504,7 +427,7 @@ def test_gpu_all_three_kernels_parity() -> None:
         x = torch.randn(m, 4096, device="cuda", dtype=torch.bfloat16) * 0.5
         fn = torch.randn(24, 4, 4096, device="cuda", dtype=torch.float32) * 0.1
 
-        yp, rp, res_out = ext.fast_mhc_post_mma_sk64(comb, res, post, x, fn)
+        yp, rp, res_out = ext.fast_mhc_post_mma_sk64(comb, res, post, x, fn.flatten(1))
 
         res_f = res.float()
         x_f = x.float()

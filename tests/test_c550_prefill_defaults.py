@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import py_compile
 from pathlib import Path
 
@@ -14,12 +13,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_prefill_ops():
-    mod_path = REPO_ROOT / "vllm_metax/ops/c550_prefill_ops.py"
-    spec = importlib.util.spec_from_file_location("c550_prefill_ops", mod_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    from vllm_metax.ops import c550_prefill_ops
+
+    return c550_prefill_ops
 
 
 PREFILL_ENV_VARS = (
@@ -128,7 +124,7 @@ def test_masked_int8_max_ctx_parsing(monkeypatch):
 
 def test_call_sites_wired_and_compile():
     files = {
-        "vllm_metax/ops/c550_prefill_ops.py": [
+        "packages/kernvane-kernels/kernvane_kernels/ops/c550_prefill_ops.py": [
             "DEFAULT_PREFILL_MASKED_INT8_MAX_CTX = 32768",
         ],
         "vllm_metax/models/glm5next/metax/ops/third_party/kda/kernels.py": [
@@ -141,8 +137,13 @@ def test_call_sites_wired_and_compile():
         "vllm_metax/model_executor/layers/fused_moe/experts/triton_moe.py": [
             "is_fast_moe_sum_enabled()",
         ],
-        "vllm_metax/patch/enhancement/performance/mla_int8_masked_prefill.py": [
+        "engine/vllm/model_executor/layers/attention/mla_attention.py": [
             "is_prefill_masked_int8_bitmap_enabled()",
+            "current_platform.try_prefill_int8_masked_mla(",
+        ],
+        "vllm_metax/platform.py": [
+            "def try_prefill_int8_masked_mla(",
+            "_kernvane_prefill_int8_masked_serving",
         ],
         "vllm_metax/model_executor/layers/attention/mla_attention.py": [
             "is_prefill_masked_int8_bitmap_enabled()",

@@ -19,9 +19,9 @@ from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionMetadataBuilder,
@@ -907,6 +907,33 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
                 layer.impl._v_scale_cache = None
 
 
+@triton.jit
+def _copy_kv_blocks_kernel(blocks, indices, row_words, TILE: tl.constexpr):
+    pair = tl.program_id(1)
+    src = tl.load(indices + 2 * pair)
+    dst = tl.load(indices + 2 * pair + 1)
+    cols = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)
+    mask = cols < row_words
+    data = tl.load(blocks + src * row_words + cols, mask=mask, other=0)
+    tl.store(blocks + dst * row_words + cols, data, mask=mask)
+
+
+def _can_batch_kv_block_copies(
+    srcs: tuple[int, ...], dsts: tuple[int, ...], num_blocks: int
+) -> bool:
+    # Parallel stores need unique destinations and must never clobber a
+    # source before it is read. Leave negative indexing to PyTorch as well.
+    targets = set(dsts)
+    return (
+        len(targets) == len(dsts)
+        and targets.isdisjoint(srcs)
+        and min(srcs) >= 0
+        and min(dsts) >= 0
+        and max(srcs) < num_blocks
+        and max(dsts) < num_blocks
+    )
+
+
 def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
@@ -926,11 +953,25 @@ def copy_kv_cache_blocks_inplace(
         if len(dsts_set) == len(pairs) and srcs_set.isdisjoint(dsts_set):
             direct_pairs = pairs
 
-    indices_np = (
-        None
-        if direct_pairs is not None
-        else np.array(kv_cache_block_copies, dtype=np.int64)
-    )
+    use_batched = False
+    indices_cpu: np.ndarray | torch.Tensor | None = None
+    if (
+        fast_copy
+        and 8 < len(kv_cache_block_copies) <= 1024
+        and os.environ.get("VLLM_METAX_BATCHED_KV_COPY", "0") == "1"
+        and HAS_TRITON
+        and current_platform.is_maca()
+    ):
+        # Convert two columns instead of parsing each named tuple in NumPy.
+        srcs, dsts = zip(*kv_cache_block_copies)
+        use_batched = _can_batch_kv_block_copies(srcs, dsts, num_blocks)
+        # Fill the H2D staging buffer directly, avoiding a pageable copy.
+        indices_cpu = torch.empty(
+            (len(srcs), 2), device="cpu", dtype=torch.int64, pin_memory=PIN_MEMORY
+        )
+        indices_cpu.numpy().T[:] = srcs, dsts
+    elif direct_pairs is None:
+        indices_cpu = np.array(kv_cache_block_copies, dtype=np.int64)
     indices: torch.Tensor | None = None
     seen: set[tuple[torch.device, int]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
@@ -944,10 +985,12 @@ def copy_kv_cache_blocks_inplace(
 
         if direct_pairs is None:
             if indices is None:
-                assert indices_np is not None
-                indices = async_tensor_h2d(indices_np, device=cache.device)
+                assert indices_cpu is not None
+                if isinstance(indices_cpu, torch.Tensor):
+                    indices = indices_cpu.to(cache.device, non_blocking=True)
+                else:
+                    indices = async_tensor_h2d(indices_cpu, device=cache.device)
             assert cache.device == indices.device
-            src, dst = indices.unbind(dim=1)
 
         kernel_blocks_per_block, remainder = divmod(cache.shape[0], num_blocks)
         assert remainder == 0, (
@@ -963,6 +1006,26 @@ def copy_kv_cache_blocks_inplace(
             if storage_key in copied_storages:
                 continue
             copied_storages.add(storage_key)
+            if (
+                use_batched
+                and cache.is_cuda
+                and scheduler_block_stride > 0
+                and scheduler_block_stride % 8 == 0
+                and storage.data_ptr() % 8 == 0
+            ):
+                # Copy from the storage base, even if the first layer view
+                # starts inside a packed row. No gathered data is allocated.
+                assert indices is not None
+                base = torch.empty(0, dtype=torch.int64, device=cache.device)
+                base.set_(storage)
+                tile = 2048
+                row_words = scheduler_block_stride // 8
+                grid = (triton.cdiv(row_words, tile), len(kv_cache_block_copies))
+                with torch.cuda.device(cache.device):
+                    _copy_kv_blocks_kernel[grid](
+                        base, indices, row_words, TILE=tile, num_warps=4
+                    )
+                continue
             blocks = torch.empty(0, dtype=torch.uint8, device=cache.device)
             blocks.set_(storage)
             blocks = blocks.view(num_blocks, -1)
@@ -976,7 +1039,11 @@ def copy_kv_cache_blocks_inplace(
             # per block copy); direct copy_ issues a single D2D memcpyAsync.
             for s_idx, d_idx in direct_pairs:
                 blocks[d_idx].copy_(blocks[s_idx])
-        elif (
+            continue
+
+        assert indices is not None
+        src, dst = indices.unbind(dim=1)
+        if (
             fast_copy
             and blocks.ndim == 2
             and blocks.dtype == torch.uint8

@@ -89,7 +89,10 @@ def test_derive_op_policies_and_save_roundtrip(tmp_path: Path) -> None:
                 "rows=1,cols=16384,topk=2048": {"backend": "fallback", "speedup": 0.91},
                 "rows=1,cols=32768,topk=2048": {"backend": "native", "speedup": 1.45},
                 "rows=16,cols=131072,topk=2048": {"backend": "native", "speedup": 2.10},
-                "rows=32,cols=131072,topk=2048": {"backend": "fallback", "speedup": 0.88},
+                "rows=32,cols=131072,topk=2048": {
+                    "backend": "fallback",
+                    "speedup": 0.88,
+                },
             }
         },
         "kda_decode_fused": {

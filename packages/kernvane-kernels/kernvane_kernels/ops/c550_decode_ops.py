@@ -182,15 +182,18 @@ def get_decode_ops_ext() -> Any | None:
                     stale_fallback = mod
                 continue
         _EXT = mod
+        logger.info("C550 decode: prebuilt %s", mod_name)
         return _EXT
 
     if build_helper is not None:
         cached = _try_load_cached_decode_ext(build_helper)
         if cached is not None:
             _EXT = cached
+            logger.info("C550 decode: source cache %s", cached.__file__)
             return _EXT
 
     _EXT = stale_fallback
+    logger.info("C550 decode: %s", "stale prebuilt" if _EXT is not None else "fallback")
     return _EXT
 
 
@@ -753,6 +756,12 @@ def can_use_fast_mhc_post_mma_sk64(
         and hc_mult == 4
         and hidden_size in (4096, 5120)
         and mix_size == 24
+        and comb_res_mix.shape
+        in ((num_tokens, hc_mult**2), (num_tokens, hc_mult, hc_mult))
+        and residual_in.shape == (num_tokens, hc_mult, hidden_size)
+        and post_layer_mix.shape == (num_tokens, hc_mult)
+        and x_in.shape == (num_tokens, hidden_size)
+        and fn.shape == (mix_size, hc_mult * hidden_size)
         and comb_res_mix.is_cuda
         and residual_in.is_cuda
         and post_layer_mix.is_cuda

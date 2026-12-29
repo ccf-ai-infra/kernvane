@@ -113,3 +113,33 @@ def test_legacy_vllm_metax_shims_share_native_implementations() -> None:
     assert adapter._EXT_CACHE is c550_qwen4_ops._EXT_CACHE
     assert callable(adapter.is_w9_full_decode_ctx)
     assert callable(adapter.prepare_w9_decode_weights)
+
+
+def test_cache_keys_survive_native_source_moves(monkeypatch, tmp_path):
+    monkeypatch.setattr(c550_build, "CSRC_DIR", tmp_path)
+    for old, new in (
+        ("c550_decode_ops.cu", "c550/c550_decode_ops.cu"),
+        ("c550_moe_kda_ops.cu", "c550/c550_moe_kda_ops.cu"),
+        ("c550_int8_paged_mqa.cu", "c550/c550_int8_paged_mqa.cu"),
+        ("c550_prefill_ops.cu", "c550/c550_prefill_ops.cu"),
+        ("attention/mla/masked_mha_ctk64.cu", "attention/masked_mha_ctk64.cu"),
+    ):
+        source, migrated = tmp_path / old, tmp_path / new
+        for path in (source, migrated):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("int kernel_v1;")
+        old_key = c550_build.compute_sources_sha256([source])
+        assert c550_build.compute_sources_sha256([migrated]) == old_key
+        migrated.write_text("int kernel_v2;")
+        assert c550_build.compute_sources_sha256([migrated]) != old_key
+
+
+def test_qwen4_jit_hash_invalidates_on_nested_header_change(tmp_path):
+    src = tmp_path / "op.cu"
+    src.write_text('#include "op.cuh"')
+    (tmp_path / "op.cuh").write_text('#include "common.cuh"')
+    header = tmp_path / "common.cuh"
+    header.write_text("#define TILE 16")
+    before = c550_qwen4_ops._source_hash(src)
+    header.write_text("#define TILE 32")
+    assert c550_qwen4_ops._source_hash(src) != before

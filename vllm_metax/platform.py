@@ -901,7 +901,22 @@ class MacaPlatformBase(Platform):
         return bool(mx_envs.VLLM_METAX_TARGET_LM_HEAD_INT8)
 
     @classmethod
+    def get_oot_draft_argmax_kernels(cls) -> tuple[Any | None, Any | None]:
+        """Optional (fused INT8 LM-head argmax, BF16 logits argmax) kernels."""
+        try:
+            from kernvane_kernels.ops.c550_qwen4_ops import get_qwen4_c550_ops
+        except ImportError:
+            return None, None
+        ext = get_qwen4_c550_ops()
+        return (
+            getattr(ext, "int8_lm_head_argmax_16x128_c550", None),
+            getattr(ext, "argmax_bf16_vocab_c550", None),
+        )
+
+    @classmethod
     def prepare_oot_decode_weights(cls, model: torch.nn.Module | None) -> None:
+        if model is None or not mx_envs.any_w9_decode_fusion_enabled():
+            return
         try:
             from vllm_metax.ops.c550_qwen4_ops import prepare_w9_decode_weights
         except ImportError:

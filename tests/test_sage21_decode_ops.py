@@ -213,18 +213,12 @@ def test_general_gate_linear_mma_contract() -> None:
     cu = (CSRC_DIR / "c550/c550_decode_ops.cu").read_text(encoding="utf-8")
     assert "fused_gate_linear_fp32_mma_v3_kernel" in cu
     assert "fused_gate_reduce_sk_kernel" in cu
-    assert "if (M >= 8 && (K % 256 == 0) && (K >= 2048))" in cu
+    assert "if (M >= 4 && (K % 256 == 0) && (K >= 2048))" in cu
 
-    patch_mod = (
-        REPO_ROOT / "vllm_metax/patch/enhancement/performance/gate_linear_mma.py"
+    router = (
+        REPO_ROOT / "engine/vllm/model_executor/layers/fused_moe/router/gate_linear.py"
     ).read_text(encoding="utf-8")
-    assert "try_gate_linear_fp32" in patch_mod
-    assert "GateLinear.forward = _kernvane_gate_linear_forward" in patch_mod
-
-    perf_init = (
-        REPO_ROOT / "vllm_metax/patch/enhancement/performance/__init__.py"
-    ).read_text(encoding="utf-8")
-    assert "from . import gate_linear_mma" in perf_init
+    assert "try_gate_linear_fp32" in router
 
 
 def test_universal_fused_ops_contract(monkeypatch: pytest.MonkeyPatch) -> None:

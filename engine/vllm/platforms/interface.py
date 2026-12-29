@@ -1612,6 +1612,11 @@ class Platform:
         return False
 
     @classmethod
+    def get_oot_draft_argmax_kernels(cls) -> tuple[Any | None, Any | None]:
+        """Optional (fused INT8 LM-head argmax, BF16 logits argmax) kernels."""
+        return None, None
+
+    @classmethod
     def prepare_oot_decode_weights(cls, model: torch.nn.Module | None) -> None:
         """Optionally pre-pack model weights before decode graph capture."""
         return None

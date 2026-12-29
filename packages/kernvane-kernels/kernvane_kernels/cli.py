@@ -50,7 +50,8 @@ _ALL_OPS = (
 
 
 def _build_c550_decode_ops(install: bool):
-    return c550_build.build_decode_ops_ext(install=install)
+    ext = c550_build.build_decode_ops_ext(install=install)
+    return c550_build.DECODE_OPS_DEFAULT_SO if install else Path(ext.__file__)
 
 
 def _build_c550_moe_kda_ops(install: bool):
@@ -243,6 +244,13 @@ def main(argv: list[str] | None = None) -> None:
         payload = {
             "arch": arch_dict,
             "dispatch_table": str(policy_path) if policy_path else None,
+            "jit_only": [
+                "c550_qwen4_ops",
+                "c550_qsa_prefill_ops",
+                "c550_qsa_decode_ops",
+                "c550_gdn_prefill_ops",
+                "masked_mha_ctk64",
+            ],
             "ops": {
                 mod.OP_NAME: {
                     "prebuilt": bool(

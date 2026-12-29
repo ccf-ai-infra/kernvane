@@ -578,6 +578,9 @@ class KernvaneTest(unittest.TestCase):
                     b"kernels-wheel"
                 )
             else:
+                self.assertEqual(
+                    env["KERNVANE_KERNELS_VERSION"], info["kernels_version"]
+                )
                 (staged / "vllm_metax-0.33.0+test.whl").write_bytes(b"metax-wheel")
 
         with (

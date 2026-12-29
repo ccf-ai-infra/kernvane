@@ -34,7 +34,12 @@ kernvane-kernels info
 `build --all` also prebuilds the four C550 libraries listed above. The
 Qwen4/QSA/GDN C550 extensions are JIT-built on first use because they are
 discovered through the `c550_qwen4_ops` loader rather than installed next to
-the Python operation modules.
+the Python operation modules. Run `kernvane-kernels info` to distinguish
+prebuildable ops from `jit_only` extensions. The five relocated decode, MoE/KDA,
+paged MQA, prefill and masked MHA sources retain their pre-migration cache
+keys. For parity comparisons, use identical toolchains and either freshly
+build both sides or isolate both caches; a missing decode extension selects
+a different implementation.
 
 ```python
 import kernvane_kernels as kk

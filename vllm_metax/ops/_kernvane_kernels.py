@@ -30,7 +30,8 @@ def ensure_kernvane_kernels_on_path() -> None:
 
 def require_kernvane_kernels() -> ModuleType:
     """Fail fast with an actionable error when the kernel wheel is missing."""
-    return load_kernvane_submodule("kernvane_kernels")
+    # Older wheels have the top-level package but lack the migrated runtime.
+    return load_kernvane_submodule("kernvane_kernels.runtime.c550_build")
 
 
 def load_kernvane_submodule(module_name: str) -> ModuleType:

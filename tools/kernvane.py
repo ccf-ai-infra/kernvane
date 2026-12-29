@@ -311,6 +311,7 @@ def build(output, jobs=None, provider=None, runtime_id=None):
             | {
                 "VLLM_TARGET_DEVICE": "cuda",
                 "SETUPTOOLS_SCM_PRETEND_VERSION": info["backend_version_base"],
+                "KERNVANE_KERNELS_VERSION": info["kernels_version"],
             },
             check=True,
         )

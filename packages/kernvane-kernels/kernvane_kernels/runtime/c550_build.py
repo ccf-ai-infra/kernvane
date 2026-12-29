@@ -32,6 +32,18 @@ PREFILL_OPS_DEFAULT_SO = OPS_DIR / "_c550_prefill_ops.so"
 MASKED_MHA_CSRC = CSRC_DIR / "attention" / "masked_mha_ctk64.cu"
 
 
+# Cache names are part of the on-disk ABI: moving a translation unit must
+# not change whether a previously built extension is available at runtime.
+# Only alias the five exact moves. Contents and local includes remain hashed.
+_CACHE_SOURCE_NAMES = {
+    "c550/c550_decode_ops.cu": "c550_decode_ops.cu",
+    "c550/c550_moe_kda_ops.cu": "c550_moe_kda_ops.cu",
+    "c550/c550_int8_paged_mqa.cu": "c550_int8_paged_mqa.cu",
+    "c550/c550_prefill_ops.cu": "c550_prefill_ops.cu",
+    "attention/masked_mha_ctk64.cu": "attention/mla/masked_mha_ctk64.cu",
+}
+
+
 def collect_local_includes(
     src_path: Path,
     extra_include_dirs: Sequence[Path] = (),
@@ -96,6 +108,7 @@ def compute_sources_sha256(
             rel = path.relative_to(CSRC_DIR).as_posix()
         except ValueError:
             rel = path.name
+        rel = _CACHE_SOURCE_NAMES.get(rel, rel)
         hasher.update(rel.encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(path.read_bytes())
