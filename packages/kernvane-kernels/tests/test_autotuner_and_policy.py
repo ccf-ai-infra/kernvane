@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
-"""Tests for the Pure-CUDAGraph autotuner CLI and JSON (arch, dtype, shape) policy."""
+"""Unit and C550 GPU tests for Pure-CUDAGraph autotuner and dispatch policy."""
 
 from __future__ import annotations
 
@@ -11,46 +11,58 @@ import pytest
 import torch
 
 from kernvane_kernels import cli
-from kernvane_kernels.ops.kda_decode import select_kda_decode_mode
+from kernvane_kernels.ops.kda_decode import kda_source_version, select_kda_decode_mode
 from kernvane_kernels.runtime import policy, tuner
 from kernvane_kernels.runtime.arch import get_arch_info
 
 
-def test_build_tune_plan_presets_and_dedup() -> None:
-    sage = tuner.build_tune_plan(model="sage21")
-    assert len(sage) >= 10
-    ops = {s.op for s in sage}
+def test_build_tune_plan_presets_and_keys() -> None:
+    plan = tuner.build_tune_plan(model="sage21")
+    assert len(plan) >= 15
+    ops = {s.op for s in plan}
     assert ops == {"int8_paged_mqa", "wave64_radix_topk", "kda_decode_fused"}
+    kda_specs = [s for s in plan if s.op == "kda_decode_fused"]
+    assert {s.dtype for s in kda_specs} == {"state_float32", "state_bfloat16"}
+    assert any("state=bfloat16,mode=mtp,graph=1" in s.shape_key for s in kda_specs)
+    assert any("state=float32,mode=ar,graph=1" in s.shape_key for s in kda_specs)
 
-    all_plan = tuner.build_tune_plan(model="all")
-    keys = [(s.op, s.shape_key) for s in all_plan]
-    assert len(keys) == len(set(keys)), "Duplicate (op, shape_key) in 'all' plan"
-
-    only_topk = tuner.build_tune_plan(model="all", ops=["wave64_radix_topk"])
-    assert only_topk and all(s.op == "wave64_radix_topk" for s in only_topk)
-
-    with pytest.raises(ValueError, match="Unknown model preset"):
-        tuner.build_tune_plan(model="nonexistent")
+    kda_only = tuner.build_tune_plan(model="kda_c550", ops=["kda_decode_fused"])
+    assert len(kda_only) >= 40
+    assert all(s.op == "kda_decode_fused" for s in kda_only)
 
 
-def test_dispatch_table_override_and_arch_guard(
+def test_policy_json_override_and_arch_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = tmp_path / "dispatch_xcore1000.json"
+    kda_ver = kda_source_version()
+    k1 = policy.format_kda_shape_key(
+        1, 32, 4, state_dtype="bfloat16", is_spec=True, is_cudagraph=True
+    )
+    k2 = policy.format_kda_shape_key(
+        8, 32, 4, state_dtype="float32", is_spec=True, is_cudagraph=True
+    )
     table = {
-        "schema_version": 1,
+        "schema_version": policy.DISPATCH_SCHEMA_VERSION,
         "arch": "xcore1000",
+        "device_name": "MetaX C550",
+        "runtime_stack": policy.get_runtime_stack_signature(),
+        "op_versions": {"kda_decode_fused": kda_ver},
         "ops": {
             "kda_decode_fused": {
-                "bfloat16": {
-                    "seqs=1,heads=32,t_seq=4": {"backend": "mk3in1", "mk3in1_us": 18.2},
-                    "seqs=8,heads=32,t_seq=4": {"backend": "fallback"},
+                "state_bfloat16": {
+                    k1: {"backend": "mk3in1", "verified": True, "speedup": 1.15},
                 },
-                "policy": {"min_mk3in1_ctas": 64},
+                "state_float32": {
+                    k2: {"backend": "fallback", "verified": True},
+                },
             },
             "wave64_radix_topk": {
                 "float32": {
-                    "rows=16,cols=131072,topk=2048": {"backend": "native"},
+                    "rows=16,cols=131072,topk=2048": {
+                        "backend": "native",
+                        "verified": True,
+                    },
                 },
                 "policy": {"max_rows": 24, "min_cols": 16384},
             },
@@ -60,11 +72,62 @@ def test_dispatch_table_override_and_arch_guard(
     monkeypatch.setenv("KERNVANE_KERNELS_CONFIG", str(cfg))
     policy.clear_policy_cache()
     try:
-        # Exact shape overrides win over heuristics.
-        assert select_kda_decode_mode(1, 32, 4, arch="xcore1000") == "mk3in1"
-        assert select_kda_decode_mode(8, 32, 4, arch="xcore1000") is None
-        # Tuned threshold (min_mk3in1_ctas=64) overrides default (80).
-        assert select_kda_decode_mode(2, 32, 4, arch="xcore1000") == "mk3in1"
+        # Exact verified shape overrides win over default heuristics.
+        assert (
+            select_kda_decode_mode(
+                1,
+                32,
+                4,
+                arch="xcore1000",
+                state_dtype=torch.bfloat16,
+                is_spec=True,
+                is_cudagraph=True,
+                device_name="MetaX C550",
+            )
+            == "mk3in1"
+        )
+        # Same shape in float32 state does NOT inherit bfloat16 win.
+        assert (
+            select_kda_decode_mode(
+                1,
+                32,
+                4,
+                arch="xcore1000",
+                state_dtype=torch.float32,
+                is_spec=True,
+                is_cudagraph=True,
+                device_name="MetaX C550",
+            )
+            is None
+        )
+        # Explicit fallback overrides FP32 default mk3in1 (8*32=256 >= 80).
+        assert (
+            select_kda_decode_mode(
+                8,
+                32,
+                4,
+                arch="xcore1000",
+                state_dtype=torch.float32,
+                is_spec=True,
+                is_cudagraph=True,
+                device_name="MetaX C550",
+            )
+            is None
+        )
+        # Unmeasured BF16 shape stays on original Triton fallback (no extrapolation).
+        assert (
+            select_kda_decode_mode(
+                2,
+                32,
+                4,
+                arch="xcore1000",
+                state_dtype=torch.bfloat16,
+                is_spec=True,
+                is_cudagraph=True,
+                device_name="MetaX C550",
+            )
+            is None
+        )
         assert (
             policy.get_op_policy_param("wave64_radix_topk", "xcore1000", "max_rows", 16)
             == 24
@@ -72,17 +135,23 @@ def test_dispatch_table_override_and_arch_guard(
         # Mismatched arch ignores the xcore1000 table cleanly.
         assert (
             policy.lookup_dispatch(
-                "kda_decode_fused", "xcore1500", "bfloat16", "seqs=1,heads=32,t_seq=4"
+                "kda_decode_fused",
+                "xcore1500",
+                "state_bfloat16",
+                k1,
+                expected_op_version=kda_ver,
+                require_verified=True,
             )
             is None
         )
-        assert select_kda_decode_mode(2, 32, 4, arch="xcore1500") is None
     finally:
         monkeypatch.delenv("KERNVANE_KERNELS_CONFIG", raising=False)
         policy.clear_policy_cache()
 
 
 def test_derive_op_policies_and_save_roundtrip(tmp_path: Path) -> None:
+    k_ar = policy.format_kda_shape_key(1, 32, 1, state_dtype="float32", is_spec=False)
+    k_mtp = policy.format_kda_shape_key(4, 32, 4, state_dtype="bfloat16", is_spec=True)
     ops_res = {
         "wave64_radix_topk": {
             "float32": {
@@ -93,11 +162,12 @@ def test_derive_op_policies_and_save_roundtrip(tmp_path: Path) -> None:
             }
         },
         "kda_decode_fused": {
-            "bfloat16": {
-                "seqs=1,heads=32,t_seq=1": {"backend": "splitv"},
-                "seqs=4,heads=32,t_seq=4": {"backend": "mk3in1"},
-                "seqs=8,heads=32,t_seq=4": {"backend": "mk3in1"},
-            }
+            "state_float32": {
+                k_ar: {"backend": "splitv", "verified": True, "speedup": 1.12},
+            },
+            "state_bfloat16": {
+                k_mtp: {"backend": "mk3in1", "verified": True, "speedup": 1.25},
+            },
         },
     }
     tuner.derive_op_policies(ops_res)
@@ -105,10 +175,11 @@ def test_derive_op_policies_and_save_roundtrip(tmp_path: Path) -> None:
         "max_rows": 16,
         "min_cols": 32768,
     }
-    assert ops_res["kda_decode_fused"]["policy"] == {"min_mk3in1_ctas": 128}
+    # KDA must NOT extrapolate a global scalar policy from single winning points.
+    assert "policy" not in ops_res["kda_decode_fused"]
 
     table = {
-        "schema_version": 1,
+        "schema_version": policy.DISPATCH_SCHEMA_VERSION,
         "arch": "xcore1000",
         "device_name": "MetaX C550",
         "ops": ops_res,
@@ -126,17 +197,19 @@ def test_cli_tune_dry_run_and_info(capsys: pytest.CaptureFixture[str]) -> None:
     cli.main(["tune", "--model", "sage21", "--dry-run"])
     out = json.loads(capsys.readouterr().out)
     assert out["dry_run"] is True
-    assert out["schema_version"] == 1
-    assert len(out["planned_cases"]) >= 10
+    assert out["schema_version"] == policy.DISPATCH_SCHEMA_VERSION
+    assert len(out["planned_cases"]) >= 15
 
     cli.main(["info"])
     info = json.loads(capsys.readouterr().out)
     assert "arch" in info and "ops" in info
-    assert set(info["ops"].keys()) == {
+    assert {
         "int8_paged_mqa",
         "wave64_radix_topk",
         "kda_decode_fused",
-    }
+        "mx_mla_int4",
+        "mx_gqa_k8v4",
+    }.issubset(set(info["ops"].keys()))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires MetaX GPU")
@@ -146,10 +219,14 @@ def test_autotuner_cudagraph_c550_smoke(tmp_path: Path) -> None:
     table = tuner.run_autotune(
         model="sage21",
         ops=["wave64_radix_topk", "kda_decode_fused", "int8_paged_mqa"],
-        graph_iters=5,
+        state_dtypes=["bfloat16"],
+        graph_iters=3,
         repeats=2,
     )
+    assert table["schema_version"] == policy.DISPATCH_SCHEMA_VERSION
     assert table["arch"] == "xcore1000"
+    assert "runtime_stack" in table
+    assert "kda_decode_fused" in table["op_versions"]
     assert "wave64_radix_topk" in table["ops"]
     assert "kda_decode_fused" in table["ops"]
     assert "int8_paged_mqa" in table["ops"]

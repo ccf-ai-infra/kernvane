@@ -5,14 +5,20 @@
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 from pathlib import Path
 
 import torch
 
 from kernvane_kernels.runtime.arch import get_arch_info
-from kernvane_kernels.runtime.jit import KernelLibrary, resolve_csrc_root
+from kernvane_kernels.runtime.jit import (
+    KernelLibrary,
+    compute_source_hash,
+    resolve_csrc_root,
+)
 from kernvane_kernels.runtime.policy import (
     debug_reject,
+    format_int8_paged_mqa_shape_key,
     is_op_enabled,
     lookup_dispatch,
 )
@@ -59,6 +65,14 @@ LIBRARY = KernelLibrary(
     prebuilt_path=_PREBUILT,
     configure_fn=_configure,
 )
+
+
+@lru_cache(maxsize=1)
+def int8_paged_mqa_source_version() -> str:
+    """Return cached recursive SHA-256 hash of int8_paged_mqa native sources."""
+    if _CSRC.is_file():
+        return compute_source_hash(_CSRC, (_COMMON_INC,))
+    return "prebuilt"
 
 
 def can_use_int8_paged_mqa_logits(
@@ -115,11 +129,30 @@ def can_use_int8_paged_mqa_logits(
     ):
         return debug_reject(OP_NAME, "shape_bounds")
 
+    is_cg = (
+        bool(torch.cuda.is_current_stream_capturing())
+        if torch.cuda.is_available()
+        else False
+    )
+    padded_kv = int(kv_cache.stride(0)) > int(kv_cache.shape[1] * kv_cache.shape[3])
+    shape_key = format_int8_paged_mqa_shape_key(
+        num_heads,
+        batch_size,
+        next_n,
+        max_model_len,
+        varlen=(indices is not None),
+        padded_kv_stride=padded_kv,
+        clean_logits=False,
+        is_cudagraph=is_cg,
+    )
     override = lookup_dispatch(
         OP_NAME,
         arch.family,
         "int8",
-        f"H={num_heads},B={batch_size},next_n={next_n},L={max_model_len}",
+        shape_key,
+        expected_op_version=int8_paged_mqa_source_version(),
+        expected_device_name=arch.device_name,
+        require_verified=True,
     )
     if override is not None and override.get("backend") == "fallback":
         return debug_reject(OP_NAME, "autotune_fallback")

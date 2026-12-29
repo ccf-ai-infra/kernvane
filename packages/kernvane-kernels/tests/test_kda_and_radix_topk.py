@@ -32,9 +32,11 @@ def test_kda_decode_routing_policy() -> None:
     assert kk.select_kda_decode_mode(4, 8, 1) == "splitv"
     assert kk.select_kda_decode_mode(1, 8, 4) is None
     assert kk.select_kda_decode_mode(4, 8, 4) is None
-    assert kk.select_kda_decode_mode(1, 8, 4, state_dtype=torch.bfloat16) == "mk3in1"
-    assert kk.select_kda_decode_mode(4, 8, 4, state_dtype=torch.bfloat16) == "mk3in1"
-    assert kk.select_kda_decode_mode(12, 8, 4, state_dtype=torch.bfloat16) == "mk3in1"
+    # Issue #99: without an exact verified dispatch entry, BF16 state must keep
+    # the original Triton path (None) rather than blindly routing to mk3in1.
+    assert kk.select_kda_decode_mode(1, 8, 4, state_dtype=torch.bfloat16) is None
+    assert kk.select_kda_decode_mode(4, 8, 4, state_dtype=torch.bfloat16) is None
+    assert kk.select_kda_decode_mode(12, 8, 4, state_dtype=torch.bfloat16) is None
     assert kk.select_kda_decode_mode(0, 8, 1) is None
     assert kk.select_kda_decode_mode(1, 8, 9) is None
 
@@ -194,9 +196,9 @@ def test_c550_kda_decode_noncontig_conv_idx() -> None:
 @pytest.mark.parametrize(
     "n_seqs,t_seq,is_spec,mode",
     [
-        (1, 1, False, None),
-        (1, 4, True, None),
-        (2, 4, True, None),
+        (1, 1, False, "mk3in1"),
+        (1, 4, True, "mk3in1"),
+        (2, 4, True, "mk3in1"),
         (1, 1, False, "splitv"),
         (2, 4, True, "splitv"),
         (12, 4, True, "mk3in1"),

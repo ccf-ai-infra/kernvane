@@ -5,15 +5,21 @@
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 from pathlib import Path
 
 import torch
 
 from kernvane_kernels.runtime.arch import get_arch_info
-from kernvane_kernels.runtime.jit import KernelLibrary, resolve_csrc_root
+from kernvane_kernels.runtime.jit import (
+    KernelLibrary,
+    compute_source_hash,
+    resolve_csrc_root,
+)
 from kernvane_kernels.runtime.policy import (
     debug_reject,
-    get_op_policy_param,
+    dtype_name,
+    format_kda_shape_key,
     is_op_enabled,
     lookup_dispatch,
 )
@@ -168,31 +174,70 @@ LIBRARY = KernelLibrary(
 )
 
 
+@lru_cache(maxsize=1)
+def kda_source_version() -> str:
+    """Return cached recursive SHA-256 hash of KDA native sources."""
+    if _CSRC.is_file():
+        return compute_source_hash(_CSRC, (_COMMON_INC,))
+    return "prebuilt"
+
+
 def select_kda_decode_mode(
     num_seqs: int,
     num_heads: int,
     t_seq: int,
     *,
     arch: str = "xcore1000",
-    state_dtype: torch.dtype | None = None,
+    state_dtype: torch.dtype | str | None = None,
+    is_spec: bool | None = None,
+    is_cudagraph: bool = True,
+    device_name: str | None = None,
 ) -> str | None:
-    """Host-metadata-only CUDAGraph-safe routing policy with JSON overrides."""
+    """Host-metadata-only CUDAGraph-safe exact-match routing policy.
+
+    Looks up an exact, verified, version-bound dispatch entry keyed by
+    (state_dtype, num_seqs, num_heads, t_seq, AR/MTP, Graph/Eager).
+    Never extrapolates a global threshold from single winning points.
+    On missing/stale/unverified tables or unmeasured shapes, falls back to the
+    pre-#94 baseline dispatch (BF16 state -> original Triton path).
+    """
     if num_seqs <= 0 or num_heads <= 0 or t_seq <= 0 or t_seq > MAX_T_SEQ:
         return None
-    shape_key = f"seqs={num_seqs},heads={num_heads},t_seq={t_seq}"
-    override = lookup_dispatch(OP_NAME, arch, "bfloat16", shape_key)
+    sd = dtype_name(state_dtype)
+    if sd not in ("float32", "bfloat16"):
+        return None
+    spec_flag = (t_seq > 1) if is_spec is None else bool(is_spec)
+    shape_key = format_kda_shape_key(
+        num_seqs,
+        num_heads,
+        t_seq,
+        state_dtype=sd,
+        is_spec=spec_flag,
+        is_cudagraph=is_cudagraph,
+    )
+    override = lookup_dispatch(
+        OP_NAME,
+        arch,
+        f"state_{sd}",
+        shape_key,
+        expected_op_version=kda_source_version(),
+        expected_device_name=device_name,
+        require_verified=True,
+    )
     if override is not None:
         backend = override.get("backend")
         if backend in ("mk3in1", "splitv"):
             return str(backend)
         if backend == "fallback":
             return None
-    min_ctas = int(
-        get_op_policy_param(OP_NAME, arch, "min_mk3in1_ctas", MIN_MK3IN1_CTAS)
-    )
-    if num_seqs * num_heads >= min_ctas or state_dtype == torch.bfloat16:
+
+    # Pre-#94 safe default dispatch: never blindly route unmeasured BF16 state
+    # shapes to mk3in1 without a verified dispatch entry.
+    if sd == "bfloat16":
+        return None
+    if num_seqs * num_heads >= MIN_MK3IN1_CTAS:
         return "mk3in1"
-    if t_seq == 1:
+    if t_seq == 1 and not spec_flag:
         return "splitv"
     return None
 
@@ -227,8 +272,16 @@ def can_use_kda_decode_fused(
     arch = get_arch_info(qkv_raw.device)
     if not arch.is_xcore1000:
         return debug_reject(OP_NAME, "requires_xcore1000")
+    is_cg = bool(torch.cuda.is_current_stream_capturing())
     mode = force_mode or select_kda_decode_mode(
-        num_seqs, num_heads, t_seq, arch=arch.family, state_dtype=h_state.dtype
+        num_seqs,
+        num_heads,
+        t_seq,
+        arch=arch.family,
+        state_dtype=h_state.dtype,
+        is_spec=is_spec,
+        is_cudagraph=is_cg,
+        device_name=arch.device_name,
     )
     if mode is None:
         return debug_reject(OP_NAME, "outside_win_envelope")
@@ -328,8 +381,16 @@ def try_kda_decode_fused(
         return debug_reject(OP_NAME, "library_unavailable_or_stale")
 
     arch = get_arch_info(qkv_raw.device)
+    is_cg = bool(torch.cuda.is_current_stream_capturing())
     mode = force_mode or select_kda_decode_mode(
-        num_seqs, num_heads, t_seq, arch=arch.family, state_dtype=h_state.dtype
+        num_seqs,
+        num_heads,
+        t_seq,
+        arch=arch.family,
+        state_dtype=h_state.dtype,
+        is_spec=is_spec,
+        is_cudagraph=is_cg,
+        device_name=arch.device_name,
     )
     state_is_bf16 = 1 if h_state.dtype == torch.bfloat16 else 0
     stream = torch.cuda.current_stream(qkv_raw.device).cuda_stream
