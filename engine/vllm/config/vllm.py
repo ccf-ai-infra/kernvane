@@ -801,7 +801,11 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
-        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+        from vllm.v1.spec_decode.dynamic.utils import (
+            adaptive_k_enabled,
+            build_dynamic_sd_schedule_lookup,
+            get_adaptive_k_config,
+        )
 
         dense_schedule = build_dynamic_sd_schedule_lookup(
             speculative_config.num_speculative_tokens_per_batch_size,
@@ -809,11 +813,20 @@ class VllmConfig:
             vllm_num_speculative_tokens=self.num_speculative_tokens,
         )
         # By ascending batch size, so each query length keeps its widest batch.
-        return {
+        query_lens = {
             k + num_new_sampled_tokens: batch_size
             for batch_size, k in enumerate(dense_schedule)
             if batch_size > 0
         }
+        if adaptive_k_enabled() and self.num_speculative_tokens >= 2:
+            adapt_tiers, adapt_max_bs, *_ = get_adaptive_k_config(
+                self.num_speculative_tokens
+            )
+            capped_adapt_bs = min(adapt_max_bs, max_num_seqs)
+            for ak in adapt_tiers:
+                q = ak + num_new_sampled_tokens
+                query_lens[q] = max(query_lens.get(q, 0), capped_adapt_bs)
+        return query_lens
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
         """Request counts of the FULL graphs of one-token draft decodes (see

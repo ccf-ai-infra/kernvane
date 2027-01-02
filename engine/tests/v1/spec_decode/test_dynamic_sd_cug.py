@@ -471,15 +471,16 @@ def test_dynamic_sd_high_tier_graph_pruning_is_opt_in(monkeypatch, flag, expecte
         "get_pp_group",
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
+    vllm_config = _create_vllm_config_for_dsd(
+        max_num_seqs=16,
+        max_spec_tokens=4,
+        num_spec_per_batch_size=[(1, 8, 4), (9, 16, 3)],
+    )
     manager = gpu_cudagraph_utils.CudaGraphManager(
-        vllm_config=_create_vllm_config_for_dsd(
-            max_num_seqs=16,
-            max_spec_tokens=4,
-            num_spec_per_batch_size=[(1, 8, 4), (9, 16, 3)],
-        ),
+        vllm_config=vllm_config,
         device=torch.device("cpu"),
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-        decode_query_len=5,
+        decode_query_lens=VllmConfig.get_decode_cudagraph_query_lens(vllm_config, 5),
     )
     manager._graphs_captured = True
     desc = manager.dispatch(
@@ -489,3 +490,41 @@ def test_dynamic_sd_high_tier_graph_pruning_is_opt_in(monkeypatch, flag, expecte
     assert desc.uniform_token_count == 4
     assert desc.num_reqs == expected_reqs
     assert desc.num_tokens == 4 * expected_reqs
+
+
+def test_adaptive_k_populates_decode_cudagraph_query_lens_and_dispatches_full(
+    monkeypatch,
+):
+    """Adaptive-K tiers above the static schedule must be captured as FULL decode graphs."""
+    monkeypatch.setenv("VLLM_METAX_ADAPTIVE_K", "1")
+    monkeypatch.setenv("VLLM_METAX_ADAPTIVE_K_TIERS", "3,4,7")
+    monkeypatch.setenv("VLLM_METAX_ADAPTIVE_K_MAX_BS", "8")
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    vllm_config = _create_vllm_config_for_dsd(
+        max_num_seqs=16,
+        max_spec_tokens=7,
+        num_spec_per_batch_size=[(1, 4, 4), (5, 16, 3)],
+    )
+    query_lens = VllmConfig.get_decode_cudagraph_query_lens(vllm_config, 8)
+    assert query_lens == {4: 16, 5: 8, 8: 8}
+
+    manager = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens=query_lens,
+    )
+    manager._graphs_captured = True
+    for num_reqs, qlen in [(1, 8), (4, 8), (8, 8), (8, 5), (1, 4)]:
+        desc = manager.dispatch(
+            num_reqs=num_reqs,
+            num_tokens=num_reqs * qlen,
+            uniform_token_count=qlen,
+            num_active_loras=0,
+        )
+        assert desc.cg_mode == CUDAGraphMode.FULL, (num_reqs, qlen, desc)
+        assert desc.uniform_token_count == qlen

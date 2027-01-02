@@ -2204,11 +2204,12 @@ def _mamba_hybrid_postprocess_metax(
                 max(num_sampled, 1),
             )
 
+    prefix_caching = getattr(self, "prefix_caching", getattr(self, "_align_mode", False))
     if self.recoverssm is not None:
         self.recoverssm.commit_step(
             num_sampled,
             idx_mapping,
-            state_indices=(self._mamba_state_idx_gpu if self._align_mode else None),
+            state_indices=(self._mamba_state_idx_gpu if prefix_caching else None),
             num_accepted_tokens=self.num_accepted_tokens_gpu,
         )
 
@@ -2231,7 +2232,7 @@ def _mamba_hybrid_postprocess_metax(
     )
 
     if (
-        self._align_mode
+        prefix_caching
         and num_computed_tokens is not None
         and self._mamba_ctx is not None
     ):

@@ -202,7 +202,6 @@ def chunk_scaled_dot_kkt_fwd(
     if (
         K == 128
         and BT == 64
-        and not _CAST_DOT_TO_K_DTYPE
         and os.environ.get("VLLM_METAX_GDN_C550_PREFILL_TUNE", "1") != "0"
     ):
         _chunk_scaled_dot_kkt_fwd_kernel_direct[(NT, B * H)](

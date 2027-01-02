@@ -379,31 +379,33 @@ class CudaGraphManager:
                 and speculative_config.uses_dynamic_speculative_decoding()
                 and self.vllm_config.num_speculative_tokens >= 1
             ):
-                num_new_sampled_tokens_per_step = (
-                    self.decode_query_len - self.vllm_config.num_speculative_tokens
+                dense_schedule = build_dynamic_sd_schedule_lookup(
+                    speculative_config.num_speculative_tokens_per_batch_size,
+                    vllm_max_batch_size=self.max_num_reqs,
+                    vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
                 )
+                adapt_tiers: tuple[int, ...] = ()
+                adapt_max_bs = 0
+                if (
+                    adaptive_k_enabled()
+                    and self.vllm_config.num_speculative_tokens >= 2
+                ):
+                    adapt_tiers, adapt_max_bs, *_ = get_adaptive_k_config(
+                        self.vllm_config.num_speculative_tokens
+                    )
+                max_sched_k = max(
+                    max(dense_schedule[1:], default=0),
+                    max(adapt_tiers, default=0),
+                )
+                num_new_sampled_tokens_per_step = self.decode_query_len - max_sched_k
                 if num_new_sampled_tokens_per_step > 0:
-                    adapt_tiers: tuple[int, ...] = ()
-                    adapt_max_bs = 0
-                    if (
-                        adaptive_k_enabled()
-                        and self.vllm_config.num_speculative_tokens >= 2
-                    ):
-                        adapt_tiers, adapt_max_bs, *_ = get_adaptive_k_config(
-                            self.vllm_config.num_speculative_tokens
+                    for ak in adapt_tiers:
+                        q = ak + num_new_sampled_tokens_per_step
+                        decode_max_reqs[q] = min(
+                            max(decode_max_reqs.get(q, 0), adapt_max_bs),
+                            self.max_num_reqs,
                         )
-                        for ak in adapt_tiers:
-                            q = ak + num_new_sampled_tokens_per_step
-                            decode_max_reqs[q] = min(
-                                max(decode_max_reqs.get(q, 0), adapt_max_bs),
-                                self.max_num_reqs,
-                            )
                     if dynamic_sd_graph_pruning_enabled():
-                        dense_schedule = build_dynamic_sd_schedule_lookup(
-                            speculative_config.num_speculative_tokens_per_batch_size,
-                            vllm_max_batch_size=self.max_num_reqs,
-                            vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
-                        )
                         min_sched_bs_by_qlen: dict[int, int] = {}
                         for bs, num_spec in enumerate(dense_schedule[1:], 1):
                             qlen = num_spec + num_new_sampled_tokens_per_step

@@ -594,7 +594,7 @@ SERVE_PROFILES: dict[str, dict[str, object]] = {
             ),
             (
                 ("--prefix-cache-retention-interval",),
-                ["--prefix-cache-retention-interval", "1280"],
+                ["--prefix-cache-retention-interval", "1024"],
             ),
             (("--async-scheduling", "--no-async-scheduling"), ["--async-scheduling"]),
             (
@@ -668,7 +668,7 @@ SERVE_PROFILES: dict[str, dict[str, object]] = {
             ),
             (
                 ("--prefix-cache-retention-interval",),
-                ["--prefix-cache-retention-interval", "1280"],
+                ["--prefix-cache-retention-interval", "1024"],
             ),
             (("--async-scheduling", "--no-async-scheduling"), ["--async-scheduling"]),
             (
@@ -791,11 +791,11 @@ def apply_serve_profile(
                     f"Profile {profile_name!r} requires integer "
                     f"--prefix-cache-retention-interval (got {ret!r})."
                 ) from exc
-            if ret_int < 0 or (ret_int % 1280) != 0:
+            if ret_int < 0 or (ret_int % 1024) != 0:
                 raise ValueError(
                     f"Profile {profile_name!r} requires --prefix-cache-retention-interval "
-                    f"to be a non-negative multiple of the 1280-token Mamba-aligned "
-                    f"block size (got {ret!r}; valid examples: 0, 1280, 5120, 10240)."
+                    f"to be a non-negative multiple of the 1024-token Mamba-aligned "
+                    f"block size (got {ret!r}; valid examples: 0, 1024, 4096, 8192)."
                 )
 
     if mooncake_dram_gb is not None:

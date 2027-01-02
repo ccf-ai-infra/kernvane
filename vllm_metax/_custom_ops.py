@@ -113,6 +113,19 @@ def cp_gather_indexer_k_quant_cache(
         )
 
 
+def _grouped_topk_supports_is_padding() -> bool:
+    op = getattr(torch.ops._moe_C, "grouped_topk", None)
+    if op is None:
+        return False
+    try:
+        return len(op.default._schema.arguments) >= 9
+    except Exception:
+        return False
+
+
+_GROUPED_TOPK_SUPPORTS_IS_PADDING = _grouped_topk_supports_is_padding()
+
+
 def grouped_topk(
     scores: torch.Tensor,
     num_expert_group: int,
@@ -143,7 +156,19 @@ def grouped_topk(
             scores.new_empty((0, topk), dtype=torch.float32),
             scores.new_empty((0, topk), dtype=torch.int32),
         )
-    return torch.ops._moe_C.grouped_topk(
+    if _GROUPED_TOPK_SUPPORTS_IS_PADDING:
+        return torch.ops._moe_C.grouped_topk(
+            scores,
+            num_expert_group,
+            topk_group,
+            topk,
+            renormalize,
+            routed_scaling_factor,
+            bias,
+            scoring_func,
+            is_padding,
+        )
+    topk_values, topk_indices = torch.ops._moe_C.grouped_topk(
         scores,
         num_expert_group,
         topk_group,
@@ -152,8 +177,12 @@ def grouped_topk(
         routed_scaling_factor,
         bias,
         scoring_func,
-        is_padding,
     )
+    if is_padding is not None:
+        mask = is_padding.unsqueeze(-1)
+        topk_values = topk_values.masked_fill(mask, 0.0)
+        topk_indices = topk_indices.masked_fill(mask, -1)
+    return topk_values, topk_indices
 
 
 def sgl_fused_moe_gate_opt(
