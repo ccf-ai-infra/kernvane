@@ -3,10 +3,12 @@
 """Guarded preflights and temporary instance-local compute bindings."""
 
 import math
+import os
 
 import torch
 
 from live_graph import SIZES, require
+from vllm_compat import find_rms_norm
 
 BF = torch.bfloat16
 MISSING = object()
@@ -86,15 +88,21 @@ class Binding:
     def __init__(self, worker, s, site):
         self.s = s
         self.site = site
-        layer = worker.get_model().model.layers[0]
         self.attr = "forward"
         self.weight = None
         self.seen = set()
         if site == "rms":
-            self.target = layer.input_layernorm
+            self.target = find_rms_norm(
+                worker.get_model(),
+                site_path=os.getenv("KERNVANE_DEV_SITE_PATH"),
+            )
             self.weight = self.target.weight
             self.eps = self.target.variance_epsilon
-            require(self.weight.shape == (4096,), "unexpected RMS width")
+            require(
+                self.weight.ndim == 1 and self.weight.shape[0] == 4096,
+                f"unexpected RMS width: {tuple(self.weight.shape)}",
+            )
+            self.width = int(self.weight.shape[0])
         else:
             raise ValueError("unknown binding")
         if self.weight is not None:
@@ -130,7 +138,7 @@ class Binding:
         require(
             x.ndim == 2
             and x.shape[0] in SIZES
-            and x.shape[1] == 4096
+            and x.shape[1] == self.width
             and x.dtype == BF
             and x.is_contiguous(),
             "unexpected X",
@@ -148,7 +156,7 @@ class Binding:
         gen = torch.Generator(device=s.device).manual_seed(740)
         checks = []
         for m in SIZES:
-            x = torch.randn((m, 4096), device=s.device, dtype=BF, generator=gen)
+            x = torch.randn((m, self.width), device=s.device, dtype=BF, generator=gen)
             checks.append(
                 guarded(
                     self.original(x),

@@ -10,6 +10,7 @@ from live_graph import State, STOCK, SIZES, check_mode, require
 from edit_sites import Binding
 from native_sites import LocalCompute
 from resident_worker import ResidentGuard
+from vllm_compat import find_rms_norm
 
 
 @contextmanager
@@ -72,14 +73,9 @@ class TPWorker(ResidentGuard):
         validate_sites(sites, native, retain_stock)
         self._dev_moe = tuple(sites) == ("moe_sum",)
         if self._dev_moe:
-            hf = self.vllm_config.model_config.hf_config
             require(
-                hf.model_type == "qwen3_moe"
-                and hf.hidden_size == 2048
-                and hf.num_experts == 128
-                and hf.num_experts_per_tok == 8
-                and not self.vllm_config.parallel_config.enable_expert_parallel,
-                "requires TP-only Qwen3 MoE 128x8",
+                not self.vllm_config.parallel_config.enable_expert_parallel,
+                "requires TP-only MoE without expert parallel",
             )
         self._dev_graph = s = TrialState(self)
         s.sites = tuple(sites)
@@ -88,7 +84,12 @@ class TPWorker(ResidentGuard):
             == (os.environ["KERNVANE_DEV_REUSE_CAPTURE_STREAM"] == "1"),
             "wrong flag",
         )
-        layer = self.get_model().model.layers[0].input_layernorm
+        layer = find_rms_norm(
+            self.get_model(),
+            site_path=os.getenv("KERNVANE_DEV_SITE_PATH")
+            if tuple(sites) == ("rms",)
+            else None,
+        )
         from native_artifacts import NativeObjects
         from stock_graph import StockGraph
         from vllm.compilation.counter import compilation_counter

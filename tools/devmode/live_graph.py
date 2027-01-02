@@ -10,9 +10,10 @@ from collections import Counter
 
 import torch
 
+from vllm_compat import check_model_mode_invariants, find_mlp_target
+
 
 SIZES = (1, 2, 4, 8)
-SITE = "model.layers.0.mlp"
 STOCK = "stock"
 
 
@@ -33,30 +34,7 @@ def graph_signature(m):
 
 
 def check_mode(w):
-    c = w.vllm_config
-    p = c.parallel_config
-    r = w.model_runner
-    require(
-        getattr(w, "use_v2_model_runner", True)
-        and int(c.compilation_config.mode) == 0
-        and c.compilation_config.cudagraph_mode.name == "FULL_DECODE_ONLY"
-        and not c.cache_config.enable_prefix_caching
-        and c.speculative_config is None
-        and not c.lora_config
-        and not c.kv_transfer_config
-        and not p.enable_dbo
-        and p.world_size == p.tensor_parallel_size
-        and p.data_parallel_size == 1
-        and c.model_config.hf_config.model_type
-        == ("qwen3_moe" if getattr(w, "_dev_moe", False) else "qwen3")
-        and not r.model_state.supports_mm_inputs,
-        "requires isolated V2 Qwen3 TP FULL_DECODE_ONLY",
-    )
-    require(
-        r.execute_model_state is None
-        and not r.block_tables.redirect_writes_to_null_block,
-        "runner has an outstanding step or redirected writes",
-    )
+    check_model_mode_invariants(w)
 
 
 def non_null_cache(r):
@@ -79,20 +57,11 @@ class State:
         self.runner = r = w.model_runner
         self.manager = m = r.cudagraph_manager
         self.signature = graph_signature(m)
-        self.layer = w.get_model().get_submodule(SITE)
-        if getattr(w, "_dev_moe", False):
-            require(
-                type(self.layer).__name__ == "Qwen3MoeSparseMoeBlock", "expected MoE"
-            )
-            self.base = self.layer.experts
-        else:
-            self.base = self.layer.act_fn
-            require(
-                type(self.base).__name__ in ("SiluAndMul", "MacaSiluAndMul")
-                and not list(self.base.parameters())
-                and not list(self.base.buffers()),
-                f"stateful or unexpected activation: {type(self.base)}",
-            )
+        self.layer, self.base = find_mlp_target(
+            w.get_model(),
+            moe=getattr(w, "_dev_moe", False),
+            site_path=os.getenv("KERNVANE_DEV_MLP_PATH"),
+        )
         self.device = next(w.get_model().parameters()).device
         self.hits = torch.zeros(1, device=self.device, dtype=torch.int32)
         self.version = STOCK

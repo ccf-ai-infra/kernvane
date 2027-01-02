@@ -4,10 +4,12 @@
 
 import ctypes as ct
 import math
+import os
 
 import torch
 from edit_sites import Binding, MISSING, BF, guarded, pages
 from live_graph import SIZES, require
+from vllm_compat import find_attention, find_local_gemm, find_moe_sum_target
 
 
 def bind_launch(cache, site, lib, digest):
@@ -140,49 +142,60 @@ class LocalCompute(Binding):
         self.site = site
         self.seen = set()
         self.attr = "forward"
-        self.tp = tp = worker.vllm_config.parallel_config.tensor_parallel_size
-        require(tp in (4, 8), "unsupported TP")
-        layer = worker.get_model().model.layers[0]
+        self.tp = worker.vllm_config.parallel_config.tensor_parallel_size
+        model = worker.get_model()
+        site_path = os.getenv("KERNVANE_DEV_SITE_PATH")
         if site == "gemm":
-            self.proj = layer.self_attn.o_proj
-            self.target = self.proj.quant_method
-            self.attr = "_gemm_impl"
+            self.proj, self.target, self.attr = find_local_gemm(
+                model, site_path=site_path
+            )
             self.weight = self.proj.weight
             require(
-                self.weight.shape == (4096, 4096 // tp)
+                self.weight.ndim == 2
+                and self.weight.shape[0] == 4096
+                and self.weight.shape[1] in (512, 1024)
                 and self.weight.dtype == BF
                 and self.weight.is_contiguous()
-                and self.proj.bias is None,
-                "expected local BF16 O projection",
+                and getattr(self.proj, "bias", None) is None,
+                f"expected local BF16 projection matching native_gemm ABI: "
+                f"{tuple(self.weight.shape)}",
             )
+            self.out_features, self.in_features = map(int, self.weight.shape)
         elif site == "attn":
-            self.layer = layer.self_attn.attn
-            self.target = t = self.layer.impl
+            self.layer, t = find_attention(model, site_path=site_path)
+            self.target = t
             self.scale = float(t.scale)
+            self.num_heads = int(t.num_heads)
+            self.num_kv_heads = int(t.num_kv_heads)
+            self.head_size = int(t.head_size)
             require(
-                type(t).__name__ == "FlashAttentionImpl"
-                and t.num_heads == 32 // tp
-                and t.num_kv_heads == 8 // tp
-                and t.head_size == 128
+                self.num_heads in (4, 8)
+                and self.num_kv_heads > 0
+                and self.num_heads == 4 * self.num_kv_heads
+                and self.head_size == 128
                 and t.dcp_world_size == 1
                 and worker.vllm_config.model_config.max_model_len == 256
                 and t.alibi_slopes is None
                 and t.sliding_window == (-1, -1)
                 and not t.logits_soft_cap
-                and math.isclose(self.scale, 128**-0.5, rel_tol=1e-6),
-                "expected short GQA decode",
+                and math.isclose(
+                    self.scale, self.head_size**-0.5, rel_tol=1e-6
+                ),
+                "expected short GQA decode matching native_attn ABI",
             )
         elif site == "moe_sum":
-            mlp = layer.mlp
-            method = mlp.experts.routed_experts.quant_method
-            self.target = method.moe_kernel.fused_experts
+            mlp, self.target = find_moe_sum_target(model, site_path=site_path)
             self.attr = "moe_sum"
+            hf = getattr(worker.vllm_config.model_config, "hf_config", None)
+            self.topk = int(getattr(hf, "num_experts_per_tok", 8))
+            self.hidden_size = int(getattr(hf, "hidden_size", 2048))
             require(
-                type(self.target).__name__ == "TritonExperts"
-                and not mlp.enable_eplb
-                and mlp.shared_expert is None
-                and mlp.n_routed_experts == 128,
-                f"unsupported routed experts: {type(self.target).__name__}",
+                not getattr(mlp, "enable_eplb", False)
+                and getattr(mlp, "shared_expert", None) is None
+                and self.topk == 8
+                and self.hidden_size == 2048,
+                f"unsupported routed experts for native_moe_sum ABI: "
+                f"topk={self.topk}, hidden={self.hidden_size}",
             )
         else:
             raise ValueError("unknown local operator")
@@ -197,13 +210,25 @@ class LocalCompute(Binding):
         if self.site == "attn":
             return self.attention(*a, **kw)
         if self.site == "gemm":
-            layer, x, w, bias = a
-            require(
-                layer is self.proj and w is self.weight and bias is None and not kw,
-                "wrong projection",
-            )
+            if self.attr == "apply":
+                layer = a[0]
+                x = a[1]
+                bias = a[2] if len(a) > 2 else kw.get("bias")
+                if layer is not self.proj:
+                    return self.original(*a, **kw)
+                w = layer.weight
+                require(
+                    w is self.weight and bias is None and set(kw).issubset({"bias"}),
+                    "wrong projection",
+                )
+            else:
+                layer, x, w, bias = a
+                require(
+                    layer is self.proj and w is self.weight and bias is None and not kw,
+                    "wrong projection",
+                )
             self.seen.add(x.shape[0])
-            y = x.new_empty((x.shape[0], 4096))
+            y = x.new_empty((x.shape[0], self.out_features))
             self.s.impl.run(x, w, y, self.s.hits)
             return y
         x, out, *extra = a
@@ -233,7 +258,7 @@ class LocalCompute(Binding):
             and meta.max_query_len == 1
             and output_scale is None
             and output_block_scale is None
-            and query.shape[1] == 32 // self.tp,
+            and query.shape[1] == self.num_heads,
             "unexpected decode query",
         )
         self.seen.add(query.shape[0])
@@ -256,17 +281,25 @@ class LocalCompute(Binding):
         for m in SIZES:
             if self.site == "gemm":
                 x = torch.randn(
-                    (m, 4096 // self.tp), device=s.device, dtype=BF, generator=gen
+                    (m, self.in_features), device=s.device, dtype=BF, generator=gen
                 )
-                ref = self.original(self.proj, x, self.weight, None)
+                if self.attr == "apply":
+                    ref = self.original(self.proj, x, None)
+                else:
+                    ref = self.original(self.proj, x, self.weight, None)
                 row = guarded(
                     ref,
                     [x, self.weight],
                     lambda out, h: s.impl.run(x, self.weight, out, h),
                 )
             elif self.site == "moe_sum":
-                x = torch.randn((m, 8, 2048), device=s.device, dtype=BF, generator=gen)
-                ref = x.new_empty((m, 2048))
+                x = torch.randn(
+                    (m, self.topk, self.hidden_size),
+                    device=s.device,
+                    dtype=BF,
+                    generator=gen,
+                )
+                ref = x.new_empty((m, self.hidden_size))
                 self.original(x, ref)
                 row = guarded(ref, [x], lambda out, h: s.impl.run(x, out, h))
             else:
@@ -278,10 +311,10 @@ class LocalCompute(Binding):
         s = self.s
         args, ref = pages(s.device, gen, m, self.scale)
         q, kv, tab, lens = args
-        h = 32 // self.tp
+        h = self.num_heads
         args = (
             q[:, :h],
-            kv[:, : h // 4].transpose(1, 2).contiguous().transpose(1, 2),
+            kv[:, : self.num_kv_heads].transpose(1, 2).contiguous().transpose(1, 2),
             tab,
             lens,
         )
