@@ -99,12 +99,14 @@ if TYPE_CHECKING:
     VLLM_METAX_HC_UP_W8A8: bool = False
     VLLM_METAX_HC_DOWN_OPT: bool = False
     VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC: bool = False
+    VLLM_METAX_MRV2_SYNC_GRAPH_BEFORE_EAGER: bool = True
+    VLLM_METAX_SINGLE_CLIENT_INFLIGHT_LB: bool = False
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Installation Time Env Vars ==================
     # Target device of vLLM, supporting [cuda (by default),
     # rocm, neuron, cpu]
-    "VLLM_TARGET_DEVICE": lambda: os.getenv("VLLM_TARGET_DEVICE", "cuda"),
+    "VLLM_TARGET_DEVICE": lambda: os.getenv("VLLM_TARGET_DEVICE", "cuda").lower(),
     # Maximum number of compilation jobs to run in parallel.
     # By default this is the number of CPUs
     "MAX_JOBS": lambda: os.getenv("MAX_JOBS", None),
@@ -472,6 +474,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # https://github.com/ccf-ai-infra/kernvane/issues/77).
     "VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC": lambda: (
         os.getenv("VLLM_METAX_ALLOW_PIECEWISE_CUDAGRAPH_WITH_ASYNC", "0") == "1"
+    ),
+    # Wait for a preceding FULL graph replay before submitting a non-FULL
+    # (eager/PIECEWISE) DP batch. Keeps multi-node MCCL mixed graph/eager
+    # submissions from overlapping a FULL replay's host/proxy work.
+    "VLLM_METAX_MRV2_SYNC_GRAPH_BEFORE_EAGER": lambda: bool(
+        int(os.environ.get("VLLM_METAX_MRV2_SYNC_GRAPH_BEFORE_EAGER", "1"))
+    ),
+    # Use exact in-flight base scores for internal DP routing with one frontend.
+    "VLLM_METAX_SINGLE_CLIENT_INFLIGHT_LB": lambda: (
+        os.environ.get("VLLM_METAX_SINGLE_CLIENT_INFLIGHT_LB", "0") == "1"
     ),
     # =================== Debug Env Vars ==================
     # if set, use vllm's fused_moe implementation instead of maca's one for debugging and comparison

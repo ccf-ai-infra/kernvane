@@ -37,7 +37,7 @@ def check_mode(w):
     p = c.parallel_config
     r = w.model_runner
     require(
-        w.use_v2_model_runner
+        getattr(w, "use_v2_model_runner", True)
         and int(c.compilation_config.mode) == 0
         and c.compilation_config.cudagraph_mode.name == "FULL_DECODE_ONLY"
         and not c.cache_config.enable_prefix_caching

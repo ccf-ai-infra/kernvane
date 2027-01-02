@@ -30,13 +30,14 @@ from vllm_metax.models.deepseek_v2 import (
     DeepseekV32IndexerCache,
     yarn_get_mscale,
 )
-from vllm.model_executor.utils import maybe_disable_graph_partition
+from vllm.model_executor.utils import maybe_disable_graph_partition, refill_derived
 from vllm_metax.models.glm5next.metax.ops.kpool_compress import fwht128_quant_fp8
 from vllm_metax.models.glm5next.sparse_indexer import MacaSparseAttnIndexerKpool
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm_metax.v1.attention.backends.mla.indexer import MacaGlm5NextIndexerBackend
-from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 from vllm_metax.models.glm5next.metax.kpool_int8 import (
     fwht128_quant_int8,
 )
@@ -111,9 +112,8 @@ class Glm5NextIndexerCache(DeepseekV32IndexerCache):
 
     The indexer shares one block with the co-located MLA (a single
     ``MLAAttentionSpec`` / block_table), so ``block_size`` is the model-wide
-    ``cache_config.block_size``. DeepGEMM's paged-MQA kernel takes 32- or
-    64-state pages (only 64 on SM120), which ``Glm5NextIndexerBackend``
-    declares as its kernel block sizes.
+    ``cache_config.block_size``. ``MacaGlm5NextIndexerBackend`` declares
+    64 stored states per kernel page to match native paged MQA.
     """
 
     def __init__(
@@ -131,14 +131,17 @@ class Glm5NextIndexerCache(DeepseekV32IndexerCache):
         assert index_kpool > 1, "Glm5NextIndexerCache expects index_kpool > 1"
         self._index_kpool = index_kpool
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig):
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
         from dataclasses import replace
 
-        spec = super().get_kv_cache_spec(vllm_config)
+        layer_config = super().get_kv_cache_config(vllm_config)
         # ``tokens_per_state`` is the KV-spec representation of kpool
         # compression in the current cache-layout API.
-        assert isinstance(spec, MLAAttentionSpec)
-        return replace(spec, tokens_per_state=self._index_kpool)
+        assert isinstance(layer_config.spec, MLAAttentionSpec)
+        return replace(
+            layer_config,
+            spec=replace(layer_config.spec, tokens_per_state=self._index_kpool),
+        )
 
     def get_attn_backend(self):
         return MacaGlm5NextIndexerBackend
@@ -175,7 +178,7 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
         assert index_kpool > 1, "Glm5NextTailCache expects index_kpool > 1"
         self._index_kpool = index_kpool
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig):
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
         # The two head slots form [K, gate score] in the generic
         # [block, head, state, content] cache view.
         # Drafts are stashed before acceptance. With a one-pool ring, the
@@ -189,7 +192,7 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
             f"({self.cache_config.block_size}) must be a multiple of the "
             f"tail ring ({ring})"
         )
-        return CircularBufferSpec(
+        spec = AttentionSpec(
             block_size=ring,
             num_kv_heads=2,
             head_size=self.head_dim,
@@ -199,6 +202,7 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
             # rank owning a pool can compress it.
             dcp_sharded=False,
         )
+        return CircularBufferManager.layer_config(spec)
 
     def get_attn_backend(self):
         # metax modification
@@ -370,6 +374,17 @@ class Indexer(nn.Module):
             tail_cache=self.tail_cache,
         )
 
+    def process_weights_after_loading(self) -> None:
+        """Build the fp32 head-gate projection from the loaded weights; reloads
+        refill it in place."""
+        wp = (
+            self.wk_weights_proj.weight.data[self.head_dim :, :]
+            .t()
+            .contiguous()
+            .float()
+        )
+        refill_derived(self, "_wp_fp32", wp)
+
     def forward(
         self, hidden_states: torch.Tensor, qr: torch.Tensor, positions, rotary_emb
     ) -> torch.Tensor:
@@ -377,7 +392,7 @@ class Indexer(nn.Module):
         q = q.view(-1, self.n_head, self.head_dim)
 
         # Compute the head gate in fp32; bf16 error can change near-tie pool
-        # rankings on long-context tasks. Cache it after weights are loaded.
+        # rankings on long-context tasks. Built after weights are loaded.
         kw, _ = self.wk_weights_proj(hidden_states)
         k = kw[:, : self.head_dim]
         weights: torch.Tensor | None = None
@@ -502,6 +517,7 @@ class Glm5NextMLAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         input_size: int | None = None,
         skip_rope: bool | None = False,
+        shardq_eligible: bool = False,
     ) -> None:
         super().__init__()
 
@@ -677,6 +693,7 @@ class Glm5NextMLAAttention(nn.Module):
             prefix,
             skip_topk=False,
             fuse_qkv_rmsnorm=True,
+            shardq_eligible=shardq_eligible,
         )
         mla_layer = self.mla_attn.mla_attn
         if self.indexer is not None and getattr(

@@ -44,7 +44,7 @@ class KernvaneTest(unittest.TestCase):
         self.assertTrue(info["engine_version"].endswith(marker))
         self.assertTrue(info["backend_version_base"].endswith(f"{marker}.precompiled"))
         self.assertTrue(info["kernels_version"].endswith(f"+{marker}"))
-        self.assertEqual(info["lock"]["engine"]["ref"], "v0.33.0")
+        self.assertEqual(info["lock"]["engine"]["ref"], "v0.35.0")
 
     def test_build_rejects_non_linux(self):
         with patch.object(kernvane.sys, "platform", "darwin"):

@@ -10,6 +10,10 @@
 #       writeback (zero extra FP32 buffer, zero VGPR spill on C550).
 #
 # Affected versions: vLLM 0.32.0 (5df63a7203cd) / 0.33.0, reviewed 2026-12-10.
+# Reviewed against: vLLM v0.35.0 (4cc0dd4cb95e7cbe783e2532778520cfda95b914).
+#
+# Remove at: Upstream autotuning selects configurations within MACA shared-memory
+#     limits and supports fused direct-scatter + deterministic FP16 SR.
 # -----------------------------------------------------------------------------
 
 # This file contains code copied from the flash-linear-attention project.
@@ -105,13 +109,21 @@ def _store_state_tile_sr(
         "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
         "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "STORE_CHECKPOINT": lambda args: args.get("checkpoint_offsets") is not None,
         "HAS_INITIAL_STATE_INDICES": lambda args: args.get("h0_indices") is not None,
         "HAS_FINAL_STATE_INDICES": lambda args: args.get("ht_indices") is not None,
         "HAS_SEQ_LENS": lambda args: args.get("seq_lens") is not None,
         "HAS_CHECKPOINT": lambda args: args.get("ckpt_offsets") is not None,
     }
 )
-@triton.jit(do_not_specialize=["T", "layer_id"])
+@triton.jit(
+    do_not_specialize=["T", "layer_id"],
+    do_not_specialize_on_alignment=[
+        "cu_seqlens",
+        "chunk_offsets",
+        "checkpoint_offsets",
+    ],
+)
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
     v,
@@ -124,6 +136,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     ht,
     cu_seqlens,
     chunk_offsets,
+    checkpoint_state,
+    checkpoint_offsets,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -137,6 +151,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     STORE_FINAL_STATE: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    STORE_CHECKPOINT: tl.constexpr,
     USE_EXP2: tl.constexpr,
     # Optional MetaX fused direct-scatter & deterministic SR arguments:
     h0_indices=None,
@@ -186,16 +201,23 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_h4 = tl.zeros([BV, 64], dtype=tl.float32)
 
     # calculate offset
-    h += ((boh * H + i_h) * V * K).to(tl.int64)
-    v += ((bos * H + i_h) * V).to(tl.int64)
-    k += ((bos * Hg + i_h // (H // Hg)) * K).to(tl.int64)
-    w += ((bos * H + i_h) * K).to(tl.int64)
+    # Cast before multiplying: the products overflow int32 for long batches.
+    h += (boh * H + i_h).to(tl.int64) * V * K
+    v += (bos * H + i_h).to(tl.int64) * V
+    k += (bos * Hg + i_h // (H // Hg)).to(tl.int64) * K
+    w += (bos * H + i_h).to(tl.int64) * K
     if SAVE_NEW_VALUE:
-        v_new += ((bos * H + i_h) * V).to(tl.int64)
+        v_new += (bos * H + i_h).to(tl.int64) * V
     stride_v = H * V
     stride_h = H * V * K
     stride_k = Hg * K
     stride_w = H * K
+    if STORE_CHECKPOINT:
+        # The state after o_c tokens is the one entering chunk o_c / BT. Only
+        # offsets on a chunk boundary strictly inside the sequence are stored.
+        o_c = tl.load(checkpoint_offsets + i_n).to(tl.int32)
+        i_c = tl.where((o_c > 0) & (o_c % BT == 0) & (o_c < T), o_c // BT, -1)
+        checkpoint_state = checkpoint_state + i_nh.to(tl.int64) * V * K
 
     # load initial state
     o_v = i_v * BV + tl.arange(0, BV)
@@ -252,24 +274,37 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         ckpt_chunk = tl.full((), -1, tl.int64)
 
     # main recurrence
-    for i_t in tl.range(NT):
+    for i_t in range(NT):
         o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
         m_t = o_t < T
-        p_h1 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k1[None, :]
+        p_h1 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k1[None, :]  # type: ignore[attr-defined]
         m_h1 = m_v[:, None] & m_k1[None, :]
         tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
         if K > 64:
-            p_h2 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k2[None, :]
+            p_h2 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k2[None, :]  # type: ignore[attr-defined]
             m_h2 = m_v[:, None] & m_k2[None, :]
             tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
         if K > 128:
-            p_h3 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k3[None, :]
+            p_h3 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k3[None, :]  # type: ignore[attr-defined]
             m_h3 = m_v[:, None] & m_k3[None, :]
             tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), mask=m_h3)
         if K > 192:
-            p_h4 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k4[None, :]
+            p_h4 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k4[None, :]  # type: ignore[attr-defined]
             m_h4 = m_v[:, None] & m_k4[None, :]
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
+        if STORE_CHECKPOINT and i_t == i_c:
+            # From the fp32 accumulator, unlike h.
+            p_c = checkpoint_state + o_v[:, None] * K + o_k1[None, :]
+            tl.store(p_c, b_h1.to(p_c.dtype.element_ty), mask=m_h1)
+            if K > 64:
+                p_c = checkpoint_state + o_v[:, None] * K + o_k2[None, :]
+                tl.store(p_c, b_h2.to(p_c.dtype.element_ty), mask=m_h2)
+            if K > 128:
+                p_c = checkpoint_state + o_v[:, None] * K + o_k3[None, :]
+                tl.store(p_c, b_h3.to(p_c.dtype.element_ty), mask=m_h3)
+            if K > 192:
+                p_c = checkpoint_state + o_v[:, None] * K + o_k4[None, :]
+                tl.store(p_c, b_h4.to(p_c.dtype.element_ty), mask=m_h4)
 
         p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
         b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
@@ -393,7 +428,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                         USE_SR=USE_SR,
                     )
 
-        last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
+        last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1  # type: ignore[attr-defined]
         if USE_G:
             b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
             p_g = g + bos * H + i_h + o_t * H
@@ -565,6 +600,8 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
     use_exp2: bool = False,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     B, T, Hg, K = k.shape
     V = u.shape[-1]
@@ -594,6 +631,7 @@ def chunk_gated_delta_rule_fwd_h(
         and ctx is not None
         and output_final_state
         and gk is None
+        and checkpoint_offsets is None
         and ctx["ssm_state"] is not None
         and ctx["state_indices"] is not None
         and ctx["has_initial_state"] is not None
@@ -644,6 +682,7 @@ def chunk_gated_delta_rule_fwd_h(
     if (
         ctx is not None
         and output_final_state
+        and checkpoint_offsets is None
         and ctx["ssm_state"] is not None
         and ctx["state_indices"] is not None
         and ctx["has_initial_state"] is not None
@@ -730,6 +769,8 @@ def chunk_gated_delta_rule_fwd_h(
             ht=ssm_state,
             cu_seqlens=cu_seqlens,
             chunk_offsets=chunk_offsets,
+            checkpoint_state=None,
+            checkpoint_offsets=None,
             T=T,
             H=H,
             Hg=Hg,
@@ -767,7 +808,7 @@ def chunk_gated_delta_rule_fwd_h(
 
     from vllm_metax.ops.c550_gdn_prefill_vseg import try_chunk_delta_h_standalone_c550
 
-    if try_chunk_delta_h_standalone_c550(
+    if checkpoint_offsets is None and try_chunk_delta_h_standalone_c550(
         k=k,
         w=w,
         u=u,
@@ -815,6 +856,8 @@ def chunk_gated_delta_rule_fwd_h(
         ht=final_state,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
         T=T,
         H=H,
         Hg=Hg,

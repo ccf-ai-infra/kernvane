@@ -718,6 +718,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
         max_seq_len = common_attn_metadata.max_seq_len
+        if envs.VLLM_BATCH_INVARIANT:
+            max_seq_len = self.model_config.max_model_len
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
@@ -1733,7 +1735,7 @@ class FlashAttentionImpl(AttentionImpl):
         # and value[:num_actual_tokens] because the reshape_and_cache_flash
         # op uses the slot_mapping's shape to determine the number of
         # actual tokens.
-        # NOTE(metax): Older precompiled kernels can hang for sub-warp heads.
+        # NOTE(metax): mcoplib kernels can hang for sub-warp heads.
         cache_writer = (
             triton_reshape_and_cache_flash
             if mx_envs.USE_PRECOMPILED_KERNEL and self.head_size < 32

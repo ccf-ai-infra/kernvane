@@ -44,7 +44,6 @@ LEGACY_PATCH_ALLOWLIST: frozenset[str] = frozenset(
         "vllm_metax/patch/enhancement/performance/mooncake_early_ready_loader.py",
         "vllm_metax/patch/enhancement/performance/packed_moe_adapter.py",
         "vllm_metax/patch/enhancement/performance/pp_batch_balance.py",
-        "vllm_metax/patch/enhancement/performance/speculative_decode_perf.py",
         "vllm_metax/patch/enhancement/static_eplb/__init__.py",
         "vllm_metax/patch/enhancement/static_eplb/placement.py",
         "vllm_metax/patch/enhancement/static_eplb/recorder.py",

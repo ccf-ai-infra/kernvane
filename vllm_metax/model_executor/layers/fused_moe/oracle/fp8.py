@@ -50,7 +50,7 @@ def _get_priority_backends(
 
 
 def convert_to_fp8_moe_kernel_format(
-    fp8_backend: Fp8MoeBackend,
+    experts_cls: type[mk.FusedMoEExperts] | None,
     # TODO(bnell): replace layer with weight_block_size
     layer: RoutedExperts,
     w13: torch.Tensor,
@@ -59,7 +59,20 @@ def convert_to_fp8_moe_kernel_format(
     w2_scale: torch.Tensor,
     w13_input_scale: torch.Tensor | None,
     w2_input_scale: torch.Tensor | None,
+    *,
+    fp8_backend: Fp8MoeBackend | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if experts_cls is None:
+        raise ValueError("No FP8 MoE experts were selected for weight conversion.")
+    prepare = getattr(experts_cls, "prepare_fp8_weights", None)
+    if prepare is not None:
+        return prepare(
+            layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
+        )
+    # NOTE(metax): Local expert classes do not yet expose the release-0.35 hook;
+    # retain the verified backend-specific DeepGEMM layout conversion.
+    if fp8_backend is None:
+        return w13, w2, w13_scale, w2_scale
     block_quant = hasattr(layer, "weight_block_size")
     if fp8_backend in [Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM]:
         assert block_quant
@@ -192,7 +205,7 @@ def select_fp8_moe_backend(
     # if not ideal. Once we unify TP + DP/EP, we can select P/F first.
     activation_format = (
         mk.FusedMoEActivationFormat.BatchedExperts
-        if config.moe_parallel_config.use_batched_activation_format
+        if config.use_batched_activation_format
         else mk.FusedMoEActivationFormat.Standard
     )
 

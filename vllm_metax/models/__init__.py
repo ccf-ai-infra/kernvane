@@ -56,6 +56,11 @@ def register_model():
     )
 
     ModelRegistry.register_model(
+        "Step5ForCausalLM", "vllm_metax.models.step5:Step5ForCausalLM"
+    )
+    ModelRegistry.register_model("Step5MTP", "vllm_metax.models.step5:Step5MTP")
+
+    ModelRegistry.register_model(
         "Qwen4ExpForCausalLM", "vllm_metax.models.qwen4_exp:Qwen4ExpForCausalLM"
     )
 
@@ -107,7 +112,8 @@ def register_model():
     )
 
     ModelRegistry.register_model(
-        "Glm5NextMTPModel", "vllm_metax.models.glm5next.common.mtp:Glm5NextMTP"
+        "Glm5NextMTPModel",
+        "vllm_metax.models.glm5next:Glm5NextMTP",
     )
 
     # NOTE(metax): Own the complete NVIDIA-derived MiniMax model and draft paths.

@@ -138,6 +138,10 @@ def with_mxsml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
 class MacaPlatformBase(Platform):
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
+        from vllm_metax.models.step5 import is_step5_model
+
+        if is_step5_model(vllm_config):
+            return "vllm_metax.models.step5.kv_cache_config.Step5KVCacheConfigBuilder"
         return "vllm_metax.v1.core.kv_cache_config_builder.MacaKVCacheConfigBuilder"
 
     _enum = PlatformEnum.OOT
@@ -183,6 +187,12 @@ class MacaPlatformBase(Platform):
     @classmethod
     def manual_seed_all(cls, seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
+
+    @classmethod
+    def get_cuda_runtime_major(cls) -> int:
+        """Major `torch.version.cuda` version, or `0` if undetermined."""
+        major = (torch.version.cuda or "0").split(".", 1)[0]
+        return int(major) if major.isdigit() else 0
 
     @classmethod
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
@@ -347,6 +357,13 @@ class MacaPlatformBase(Platform):
                 "vllm::mx_sparse_attn_indexer_int8"
             )
             compilation_config._attention_ops.append("vllm::mx_deepseek_v4_attention")
+
+        from vllm_metax.models.step5 import is_step5_model
+
+        if is_step5_model(vllm_config):
+            from vllm_metax.models.step5.config import configure_step5
+
+            configure_step5(vllm_config)
 
         # -------------------------------------------------------
         # NOTE(metax): Piecewise CUDAGraph replay (BreakableCUDAGraph /
@@ -581,7 +598,7 @@ class MacaPlatformBase(Platform):
                     names,
                     selected_backend.name,
                 )
-        logger.info_once(
+        logger.debug_once(
             "Using %s attention backend out of potential backends: %s.",
             selected_backend.name,
             "["
@@ -612,7 +629,7 @@ class MacaPlatformBase(Platform):
                 f"Backend {backend} is not supported for vit attention. "
                 f"Supported backends are: {cls.get_supported_vit_attn_backends()}"
             )
-            logger.info_once(f"Using backend {backend} for vit attention")
+            logger.debug_once(f"Using backend {backend} for vit attention")
             return backend
 
         # TODO(Hank) Need to check which is better between
@@ -621,7 +638,8 @@ class MacaPlatformBase(Platform):
 
         backend_class = AttentionBackendEnum.FLASH_ATTN.get_class()
         if (
-            backend_class.supports_dtype(dtype)
+            backend_class.supports_head_size(head_size)
+            and backend_class.supports_dtype(dtype)
             and get_flash_attn_version(head_size=head_size) is not None
         ):
             return AttentionBackendEnum.FLASH_ATTN
@@ -665,6 +683,10 @@ class MacaPlatformBase(Platform):
     @classmethod
     def get_static_graph_wrapper_cls(cls) -> str:
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
+
+    @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.cuda.is_current_stream_capturing()
 
     @classmethod
     def stateless_init_device_torch_dist_pg(
@@ -743,7 +765,8 @@ class MacaPlatformBase(Platform):
         return True
 
     @classmethod
-    def is_integrated_gpu(cls, device_id: int = 0) -> bool:
+    @cache
+    def is_integrated_gpu(cls, device_id: int | None = 0) -> bool:
         return bool(torch.cuda.get_device_properties(device_id).is_integrated)
 
     @classmethod
@@ -800,10 +823,26 @@ class MacaPlatformBase(Platform):
     @classmethod
     def validate_environ(cls, hard_fail: bool) -> None:
         """Validate upstream and MetaX environment variables."""
+        from vllm_metax.models.step5.envs import environment_variables as step5_envs
+
         known_variables = envs.environment_variables.keys() | set(
             mx_envs.environment_variables
         )
-        for name in os.environ:
+        known_variables.update(step5_envs)
+        for name, value in os.environ.items():
+            if name == "VLLM_USE_V2_MODEL_RUNNER":
+                if value != "1":
+                    raise ValueError(
+                        f"VLLM_USE_V2_MODEL_RUNNER={value} is no longer supported: "
+                        "Model Runner V1 has been removed. Unset this variable."
+                    )
+                logger.warning(
+                    "VLLM_USE_V2_MODEL_RUNNER=1 is redundant and can be unset: "
+                    "Model Runner V1 has been removed."
+                )
+                continue
+            if hint := envs.removed_environment_variables.get(name):
+                raise ValueError(f"{name} has been removed. {hint}")
             if name.startswith("VLLM_") and name not in known_variables:
                 if hard_fail:
                     raise ValueError(

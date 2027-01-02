@@ -190,10 +190,12 @@ def _mamba_config_post_init_metax(self: MambaConfig) -> None:
 
 
 # -----------------------------------------------------------------------------
-# 3. MambaBase.get_kv_cache_spec: num_speculative_blocks=0 under WY_SPEC_BLKS0
+# 3. MambaBase.get_kv_cache_config: num_speculative_blocks=0 under WY_SPEC_BLKS0
 # -----------------------------------------------------------------------------
 
-_ORIG_MAMBA_BASE_GET_KV_CACHE_SPEC = _mamba_abstract_mod.MambaBase.get_kv_cache_spec
+_ORIG_MAMBA_BASE_GET_KV_CACHE_CONFIG = (
+    _mamba_abstract_mod.MambaBase.get_kv_cache_config
+)
 
 
 def _is_supported_gdn_spec_blks0_layer(layer: Any) -> bool:
@@ -233,25 +235,30 @@ def _wy_covers_scheduler_limits(vllm_config: Any) -> bool:
 
 @patch(
     "vllm.model_executor.layers.mamba.abstract",
-    "MambaBase.get_kv_cache_spec",
+    "MambaBase.get_kv_cache_config",
 )
-def _mamba_base_get_kv_cache_spec_metax(
-    self: Any, vllm_config: Any
-) -> KVCacheSpec | None:
-    spec = _ORIG_MAMBA_BASE_GET_KV_CACHE_SPEC(self, vllm_config)
+def _mamba_base_get_kv_cache_config_metax(self: Any, vllm_config: Any) -> Any:
+    cfg = _ORIG_MAMBA_BASE_GET_KV_CACHE_CONFIG(self, vllm_config)
     if (
-        isinstance(spec, MambaSpec)
-        and spec.num_speculative_blocks > 0
+        cfg is not None
+        and isinstance(getattr(cfg, "spec", None), MambaSpec)
+        and getattr(cfg.manager_config.params, "num_speculative_blocks", 0) > 0
         and _is_supported_gdn_spec_blks0_layer(self)
         and metax_envs.VLLM_METAX_GDN_MTP_TRITON
         and wy_spec_blks0_enabled()
-        and vllm_config.cache_config.mamba_cache_mode == "align"
+        and getattr(vllm_config.cache_config, "enable_prefix_caching", False)
+        and not getattr(vllm_config.cache_config, "use_replayssm", False)
         and _wy_covers_scheduler_limits(vllm_config)
     ):
         from dataclasses import replace
 
-        return replace(spec, num_speculative_blocks=0)
-    return spec
+        return replace(
+            cfg,
+            manager_config=cfg.manager_config.replace_params(
+                num_speculative_blocks=0
+            ),
+        )
+    return cfg
 
 
 # -----------------------------------------------------------------------------

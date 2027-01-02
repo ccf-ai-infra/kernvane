@@ -3,45 +3,19 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Model-local MiniMax preprocessing across installed MACA operator ABIs."""
 
+from functools import cache
+
 import torch
 
 # Import upstream registrations before inspecting the actually selected binary.
 from vllm import _custom_ops as _ops  # noqa: F401
 
-# NOTE(metax): Fail early for an unknown native ABI rather than retrying a
-# possibly mutating operator after a TypeError in the token execution path.
-_ARGUMENTS = tuple(
-    argument.name
-    for argument in torch.ops._C.fused_minimax_m3_qknorm_rope_kv_insert.default._schema.arguments
-)
-_HAS_KV_SCALES = _ARGUMENTS[-2:] == ("kv_k_scale", "kv_v_scale")
-_BASE_ARGUMENTS = (
-    "qkv",
-    "q_norm_weight",
-    "k_norm_weight",
-    "cos_sin_cache",
-    "positions",
-    "num_heads",
-    "num_kv_heads",
-    "rotary_dim",
-    "eps",
-    "index_q_norm_weight",
-    "index_k_norm_weight",
-    "num_index_heads",
-    "slot_mapping",
-    "index_slot_mapping",
-    "kv_cache",
-    "index_cache",
-    "block_size",
-    "q_out",
-    "index_q_out",
-    "kv_cache_dtype",
-    "skip_index_branch",
-    "q_fp8_out",
-    "q_fp8_scale",
-)
-if _ARGUMENTS not in (_BASE_ARGUMENTS, _BASE_ARGUMENTS + ("kv_k_scale", "kv_v_scale")):
-    raise RuntimeError(f"Unsupported MiniMax preprocessing ABI: {_ARGUMENTS}")
+
+@torch.compiler.assume_constant_result
+@cache
+def _supports_write_qkv() -> bool:
+    op = torch.ops._C.fused_minimax_m3_qknorm_rope_kv_insert.default
+    return op._schema.arguments[-1].name == "write_qkv"
 
 
 def fused_minimax_m3_qknorm_rope_kv_insert(
@@ -70,6 +44,7 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
     q_fp8_scale: float = 1.0,
     kv_k_scale: torch.Tensor | None = None,
     kv_v_scale: torch.Tensor | None = None,
+    write_qkv: bool = True,
 ) -> None:
     """Fused MiniMax-M3 attention pre-processing (in-place).
 
@@ -106,6 +81,10 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
     ``[index_q | index_k]`` tail, but the kernel only processes the main q/k/v
     branches and main KV cache. This is used by MiniMax-M3 index-topk reuse
     layers that consume top-k block ids selected by an earlier sparse layer.
+
+    ``write_qkv=False`` requires ``q_fp8_out`` without ``q_out``. It skips the
+    in-place q/k/index writes while still producing FP8 q, gathered index_q and
+    cache updates for callers that consume only those outputs.
     """
     args = (
         qkv,
@@ -131,21 +110,14 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
         skip_index_branch,
         q_fp8_out,
         q_fp8_scale,
+        kv_k_scale,
+        kv_v_scale,
     )
-    # NOTE(metax): MCOPLIB 0.4.14 exposes the pre-NVFP4-KV 23-argument ABI;
-    # source kernels expose v0.32's 25 arguments. Inspect the loaded operator,
-    # not the package version or USE_PRECOMPILED_KERNEL preference.
-    if _HAS_KV_SCALES:
-        torch.ops._C.fused_minimax_m3_qknorm_rope_kv_insert(
-            *args, kv_k_scale, kv_v_scale
-        )
+    op = torch.ops._C.fused_minimax_m3_qknorm_rope_kv_insert
+    if _supports_write_qkv():
+        op(*args, write_qkv)
+    elif write_qkv:
+        # NOTE(metax): Older mcoplib kernels always write QKV in place.
+        op(*args)
     else:
-        if (
-            kv_k_scale is not None
-            or kv_v_scale is not None
-            or kv_cache_dtype == "nvfp4"
-        ):
-            raise ValueError(
-                "The loaded MiniMax kernel does not support NVFP4 KV scales"
-            )
-        torch.ops._C.fused_minimax_m3_qknorm_rope_kv_insert(*args)
+        raise NotImplementedError("The installed MiniMax M3 kernel always writes QKV")

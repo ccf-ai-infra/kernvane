@@ -13,11 +13,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm_metax.model_executor.layers.indexer_topk import get_indexer_topk
-from vllm.model_executor.layers.sparse_attn_indexer import (
-    PrefillRowShard,
-    _merge_dcp_topk_global,
-    _reserve_row_shard_exchange_transient,
-)
+from vllm.model_executor.layers.sparse_attn_indexer import _merge_dcp_topk_global
 from vllm_metax.models.glm5next.common.sparse_indexer import (
     RADIX_TOPK_WORKSPACE_SIZE,
     _build_decode_scatter_indices,
@@ -37,6 +33,7 @@ from vllm.platforms import current_platform
 from vllm_metax.utils.deep_gemm import has_deep_gemm
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import (
+    STR_DTYPE_TO_TORCH_DTYPE,
     LayerNameType,
     _resolve_layer_name,
 )
@@ -74,6 +71,8 @@ def _merge_dcp_topk_global_kpool(
     dcp_world_size: int,
     cp_interleave: int,
     row_starts: torch.Tensor | None = None,
+    logits_dtype: torch.dtype = torch.float32,
+    num_positions: int | None = None,
 ) -> None:
     if dcp_world_size <= 1:
         return
@@ -96,6 +95,8 @@ def _merge_dcp_topk_global_kpool(
         dcp_world_size,
         cp_interleave,
         row_starts=row_starts,
+        logits_dtype=logits_dtype,
+        num_positions=num_positions,
     )
 
 
@@ -184,6 +185,7 @@ def sparse_attn_indexer_kpool(
     dcp_world_size: int = 1,
     cp_kv_cache_interleave_size: int = 1,
     paged_decode_mla_layer: str | None = None,
+    logits_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     forward_context = get_forward_context()
     # careful! this will be None in dummy run
@@ -237,7 +239,6 @@ def sparse_attn_indexer_kpool(
 
         # The dummy run returns before exchange_topk executes, so reserve its
         # worst-case transient for the memory profile.
-        _reserve_row_shard_exchange_transient(topk_indices_buffer, hidden_states.device)
 
         return topk_indices_buffer
 
@@ -313,7 +314,7 @@ def sparse_attn_indexer_kpool(
                 )
                 # Persist each request's incomplete prefill pool so decode can
                 # finish it, including after PD transfer. Tail slots use
-                # ``pos % kpool`` within the request's tail block. Processing
+                # ``pos % ring_size`` within the request's tail block. Processing
                 # only the batch's trailing tokens would miss all but the last
                 # request in a multi-request prefill.
                 if tail_kv_cache is not None and tail_prefix is not None:
@@ -396,13 +397,15 @@ def sparse_attn_indexer_kpool(
             _pos = positions[num_decode_tokens:num_tokens].to(torch.int32)
             _buf = topk_indices_buffer[num_decode_tokens:num_tokens]
             _fill_causal_indices(_buf, _pos)
-        # Short prefills score nothing locally; suppress the shard there.
-        row_shard = None
-        if not short_prefill:
-            row_shard = PrefillRowShard.from_metadata(
-                prefill_metadata, num_decode_tokens
-            )
-
+        # Under ShardQ the chunks index the shardq_gather_indices tokens.
+        prefill_q, prefill_q_scale = q_quant, q_scale
+        prefill_weights, prefill_positions = weights, positions
+        if (indices := prefill_metadata.shardq_gather_indices) is not None:
+            prefill_q, prefill_weights = q_quant[indices], weights[indices]
+            if q_scale is not None:
+                prefill_q_scale = q_scale[indices]
+            if positions is not None:
+                prefill_positions = positions[indices]
         # Get the full shared workspace buffers once (will allocate on first use).
         # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
         # MXFP4 (head_dim/2 bytes packed + head_dim/MXFP4_BLOCK_SIZE ue8m0
@@ -421,73 +424,38 @@ def sparse_attn_indexer_kpool(
         )
         chunks = prefill_metadata.chunks if not short_prefill else ()
         select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
-        # When TP row-sharding with kpool > 1, exchange the compact
-        # [rows, select_k] pool IDs (kpool x smaller) via AllGather BEFORE
-        # expanding locally into [rows, topk_tokens + kpool - 1].
-        defer_kpool_expand = (
-            row_shard is not None
-            and index_kpool > 1
-            and positions is not None
-            and hasattr(row_shard, "exchange_rows")
-        )
-        local_pool_topk: torch.Tensor | None = (
-            torch.full(
-                (row_shard.stop - row_shard.start, select_k),
-                -1,
-                dtype=torch.int32,
-                device=q_quant.device,
-            )
-            if defer_kpool_expand and row_shard is not None
-            else None
-        )
-        for chunk_idx, chunk in enumerate(chunks):
+        for chunk in chunks:
             # Under DCP this rank only gathers the pools it owns.
             assert chunk.local_cu_seq_lens is not None
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
 
+            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
+                if use_bf16_cache:
+                    gather_paged_k_bf16(
+                        kv_cache,
+                        k_quant,
+                        chunk.block_table,
+                        chunk.local_cu_seq_lens,
+                    )
+                else:
+                    mx_ops.cp_gather_indexer_k_quant_cache(
+                        kv_cache,
+                        k_quant,
+                        k_scale,
+                        chunk.block_table,
+                        chunk.local_cu_seq_lens,
+                    )
+
             row_start, row_end = chunk.token_start, chunk.token_end
             cu_seqlen_ks, cu_seqlen_ke = chunk.cu_seqlen_ks, chunk.cu_seqlen_ke
-            narrowed = row_shard.narrow(chunk) if row_shard is not None else None
-            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
-                need_kv_gather = True
-                if row_shard is not None:
-                    need_kv_gather = narrowed is not None
-                    if not need_kv_gather:
-                        # A following chunk with skip_kv_gather=True reuses
-                        # this gather buffer, so keep gathering if any chunk in
-                        # the same gather group overlaps this rank's shard.
-                        for next_idx in range(chunk_idx + 1, len(chunks)):
-                            next_chunk = chunks[next_idx]
-                            if not next_chunk.skip_kv_gather:
-                                break
-                            if row_shard.narrow(next_chunk) is not None:
-                                need_kv_gather = True
-                                break
-                if need_kv_gather:
-                    if use_bf16_cache:
-                        gather_paged_k_bf16(
-                            kv_cache,
-                            k_quant,
-                            chunk.block_table,
-                            chunk.cu_seq_lens,
-                        )
-                    else:
-                        mx_ops.cp_gather_indexer_k_quant_cache(
-                            kv_cache,
-                            k_quant,
-                            k_scale,
-                            chunk.block_table,
-                            chunk.cu_seq_lens,
-                        )
 
-            if row_shard is not None:
-                if narrowed is None:
-                    continue
-                row_start, row_end, cu_seqlen_ks, cu_seqlen_ke = narrowed
-
-            q_slice = q_quant[row_start:row_end]
-            q_scale_slice = q_scale[row_start:row_end] if q_scale is not None else None
+            q_slice = prefill_q[row_start:row_end]
+            q_scale_slice = (
+                prefill_q_scale[row_start:row_end]
+                if prefill_q_scale is not None
+                else None
+            )
             # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
             # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
             if use_fp4_cache:
@@ -503,16 +471,7 @@ def sparse_attn_indexer_kpool(
             # kpool: logits are pool-granular (compress_ratio == index_kpool),
             # so topk selects pools. We pick topk_tokens // kpool pools then
             # expand each pool back to its kpool constituent tokens.
-            if (
-                defer_kpool_expand
-                and local_pool_topk is not None
-                and row_shard is not None
-            ):
-                pool_topk = local_pool_topk[
-                    row_start - row_shard.start : row_end - row_shard.start
-                ]
-                topk_dst = pool_topk
-            elif index_kpool > 1:
+            if index_kpool > 1:
                 pool_topk = torch.empty(
                     (num_rows, select_k), dtype=torch.int32, device=q_slice.device
                 )
@@ -523,6 +482,18 @@ def sparse_attn_indexer_kpool(
             k_len = int(k_quant_cast.shape[0])
             if chunk.local_total_seq_lens == 0 or k_len == 0:
                 topk_dst.fill_(-1)
+                logits = q_slice.new_empty((num_rows, 0), dtype=torch.float32)
+                _merge_dcp_topk_global_kpool(
+                    logits,
+                    topk_dst,
+                    select_k,
+                    dcp_rank,
+                    dcp_world_size,
+                    pool_cp_interleave,
+                    row_starts=cu_seqlen_ks,
+                    logits_dtype=logits_dtype,
+                    num_positions=max_pool_len,
+                )
             else:
                 # Cap the transient FP32 MQA logits buffer to ~1 GiB (256M elems)
                 # so 16K-token prefill chunks at 256K-512K context do not OOM
@@ -542,7 +513,7 @@ def sparse_attn_indexer_kpool(
                         if q_scale_slice is not None
                         else None
                     )
-                    sub_w = weights[row_start + q_off : row_start + q_end]
+                    sub_w = prefill_weights[row_start + q_off : row_start + q_end]
                     sub_ks = cu_seqlen_ks[q_off:q_end]
                     sub_ke = cu_seqlen_ke[q_off:q_end]
                     sub_dst = topk_dst[q_off:q_end]
@@ -554,6 +525,7 @@ def sparse_attn_indexer_kpool(
                         sub_ks,
                         sub_ke,
                         clean_logits=False,
+                        logits_dtype=logits_dtype,
                     )
                     torch.ops._C.top_k_per_row_prefill(
                         logits,
@@ -574,15 +546,17 @@ def sparse_attn_indexer_kpool(
                         dcp_world_size,
                         pool_cp_interleave,
                         row_starts=sub_ks,
+                        logits_dtype=logits_dtype,
+                        num_positions=max_pool_len,
                     )
                     del logits
 
-            if index_kpool > 1 and not defer_kpool_expand:
-                if positions is not None:
+            if index_kpool > 1:
+                if prefill_positions is not None:
                     # Fused expand-pools + append-tail directly into
                     # topk_indices_buffer from int32 pool_topk (avoids int64
                     # cast, temporary [rows, 2051] allocation, and extra copy).
-                    q_seq = positions[row_start:row_end].to(torch.int32) + 1
+                    q_seq = prefill_positions[row_start:row_end].to(torch.int32) + 1
                     out_cols = topk_tokens + index_kpool - 1
                     kpool_ops.expand_pools_and_append_tail(
                         pool_topk,
@@ -599,25 +573,6 @@ def sparse_attn_indexer_kpool(
                     topk_indices_buffer[row_start:row_end, : expanded.shape[-1]] = (
                         expanded
                     )
-
-        if defer_kpool_expand and local_pool_topk is not None and row_shard is not None:
-            assert positions is not None
-            full_pool_topk = row_shard.exchange_rows(local_pool_topk)
-            end = row_shard.num_decode_tokens + sum(row_shard.sizes)
-            q_seq_all = positions[row_shard.num_decode_tokens : end].to(torch.int32) + 1
-            out_cols = topk_tokens + index_kpool - 1
-            kpool_ops.expand_pools_and_append_tail(
-                full_pool_topk,
-                q_seq_all,
-                index_kpool,
-                out=topk_indices_buffer[row_shard.num_decode_tokens : end, :out_cols],
-            )
-        elif row_shard is not None:
-            # The k-pool expansion appends the request's incomplete tail
-            # (index_kpool - 1 entries) after the logical top-k history; those
-            # columns are part of the attention index and are exchanged too.
-            row_shard.exchange_topk(topk_indices_buffer, topk_tokens + index_kpool - 1)
-
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
         assert decode_metadata is not None
@@ -705,7 +660,7 @@ def sparse_attn_indexer_kpool(
             # Paged tail cache replaces the transient _DECODE_TAIL ring. Group
             # the tail group's token-granular slot_mapping per-request, mirroring
             # dec_slot / dec_pos, so the kernel gets each request's current-token
-            # tail slot (block * kpool + pos % kpool).
+            # tail slot (block * ring_size + pos % ring_size).
             if tail_meta is not None:
                 assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
             if tail_meta is None or tail_kv_cache is None:
@@ -802,11 +757,10 @@ def sparse_attn_indexer_kpool(
         # seq_lens is always 2D: (B, next_n) for native spec decode, (B, 1)
         # otherwise. deep_gemm fp8_fp4_paged_mqa_logits requires 2D context_lens;
         # the downstream topk kernels accept both 1D and 2D.
-        padded_q_quant_cast = (
-            padded_q_quant_decode_tokens.view(torch.int8)
-            if use_fp4_cache
-            else padded_q_quant_decode_tokens
-        )
+        if padded_q_scale is not None:
+            raise NotImplementedError(
+                "Scaled MXFP4 queries require FP8/FP4 paged logits dispatch"
+            )
 
         decode_max_pool_len = (
             min(max_pool_len, decode_metadata.block_table.shape[1] * 64)
@@ -823,9 +777,7 @@ def sparse_attn_indexer_kpool(
             else None
         )
         logits = _paged_mqa_logits_by_dtype(
-            # --------------------------------------
-            # Note(Metax): fp8_paged_mqa_logits only support fp8
-            padded_q_quant_cast,
+            padded_q_quant_decode_tokens,
             kv_cache,
             padded_weights[:num_padded_tokens],
             seq_lens,
@@ -834,6 +786,7 @@ def sparse_attn_indexer_kpool(
             max_model_len=decode_max_pool_len,
             clean_logits=False,
             indices=varlen_indices,
+            logits_dtype=logits_dtype,
         )
         num_rows = logits.shape[0]
         # kpool: logits are pool-granular -> select topk_tokens//kpool pools,
@@ -866,6 +819,8 @@ def sparse_attn_indexer_kpool(
             dcp_rank,
             dcp_world_size,
             pool_cp_interleave,
+            logits_dtype=logits_dtype,
+            num_positions=max_pool_len,
         )
 
         if paged_decode is not None:
@@ -970,6 +925,13 @@ class SparseAttnIndexerKpool(CustomOp):
             if _cfg is not None
             else "auto"
         )
+        self.logits_dtype = (
+            STR_DTYPE_TO_TORCH_DTYPE[
+                _cfg.attention_config.resolve_indexer_logits_dtype("float32")
+            ]
+            if _cfg is not None
+            else torch.float32
+        )
         _parallel = _cfg.parallel_config if _cfg is not None else None
         self._parallel_config = _parallel
         self.dcp_world_size = 1
@@ -1065,6 +1027,8 @@ class SparseAttnIndexerKpool(CustomOp):
             self.dcp_rank,
             self.dcp_world_size,
             self.cp_kv_cache_interleave_size,
+            paged_decode_mla_layer=None,
+            logits_dtype=self.logits_dtype,
         )
 
 
@@ -1117,6 +1081,13 @@ class MacaSparseAttnIndexerKpool(SparseAttnIndexerKpool):
             _cfg.kernel_config.sparse_indexer_topk_backend
             if _cfg is not None
             else "auto"
+        )
+        self.logits_dtype = (
+            STR_DTYPE_TO_TORCH_DTYPE[
+                _cfg.attention_config.resolve_indexer_logits_dtype("float32")
+            ]
+            if _cfg is not None
+            else torch.float32
         )
         _parallel = _cfg.parallel_config if _cfg is not None else None
         self._parallel_config = _parallel
@@ -1190,5 +1161,6 @@ class MacaSparseAttnIndexerKpool(SparseAttnIndexerKpool):
             self.dcp_rank,
             self.dcp_world_size,
             self.cp_kv_cache_interleave_size,
-            self.paged_decode_mla_layer,
+            paged_decode_mla_layer=self.paged_decode_mla_layer,
+            logits_dtype=self.logits_dtype,
         )

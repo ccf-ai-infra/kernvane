@@ -107,8 +107,8 @@ class GatedResidual(nn.Module):
         if use_combine:
             self.input_mix_weight_down_block_inject = MergedColumnParallelLinear(
                 self.hyper_hidden_size,
-                [self.lora_rank, self.hc_count]
-                + ([self.pad_size] if self.pad_size else []),
+                [self.lora_rank, self.hc_count],
+                padding_size=self.pad_size,
                 bias=False,
                 params_dtype=config.params_dtype,
                 quant_config=None,
@@ -386,6 +386,24 @@ class GatedResidual(nn.Module):
             block_input = hc_up_gate_mix(lora, self.input_mix_weight_up.weight, xn)
         return hidden_states, block_input, injection
 
+    def _up_gate_mix(self, lora: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
+        """Up projection, sigmoid gate and gated mean over the HC streams."""
+        w_up = self.input_mix_weight_up.weight
+        if (
+            self.hc_count == 4
+            and self.hidden_size == 2048
+            and self.lora_rank == 256
+            and lora.shape[0] <= 128
+            and lora.dtype == torch.bfloat16
+            and xn.dtype == torch.bfloat16
+            and w_up.dtype == torch.bfloat16
+            and w_up.is_contiguous()
+            and lora.is_cuda
+        ):
+            return hc_up_gate_mix(lora, w_up, xn)
+        gate = self.input_mix_weight_up(lora)  # [M, D]
+        return hc_gate_mix(xn, gate, self.hc_count)
+
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -403,22 +421,7 @@ class GatedResidual(nn.Module):
         )
 
         lora, injection = self._down_and_inject(xn)
-        w_up = self.input_mix_weight_up.weight
-        if (
-            self.hc_count == 4
-            and self.hidden_size == 2048
-            and self.lora_rank == 256
-            and lora.shape[0] <= 128
-            and lora.dtype == torch.bfloat16
-            and xn.dtype == torch.bfloat16
-            and w_up.dtype == torch.bfloat16
-            and w_up.is_contiguous()
-            and lora.is_cuda
-        ):
-            block_input = hc_up_gate_mix(lora, w_up, xn)
-        else:
-            gate = self.input_mix_weight_up(lora)  # [M, D]
-            block_input = hc_gate_mix(xn, gate, self.hc_count)
+        block_input = self._up_gate_mix(lora, xn)
 
         return hidden_states, block_input, injection
 
@@ -456,22 +459,7 @@ class GatedResidual(nn.Module):
         )
 
         lora, injection = self._down_and_inject(xn)
-        w_up = self.input_mix_weight_up.weight
-        if (
-            self.hc_count == 4
-            and self.hidden_size == 2048
-            and self.lora_rank == 256
-            and lora.shape[0] <= 128
-            and lora.dtype == torch.bfloat16
-            and xn.dtype == torch.bfloat16
-            and w_up.dtype == torch.bfloat16
-            and w_up.is_contiguous()
-            and lora.is_cuda
-        ):
-            block_input = hc_up_gate_mix(lora, w_up, xn)
-        else:
-            gate = self.input_mix_weight_up(lora)  # [M, D]
-            block_input = hc_gate_mix(xn, gate, self.hc_count)
+        block_input = self._up_gate_mix(lora, xn)
 
         return hidden_states, block_input, injection
 
