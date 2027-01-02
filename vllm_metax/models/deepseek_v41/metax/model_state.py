@@ -363,17 +363,9 @@ class DeepseekV41ModelState(DefaultModelState):
                     device=self.device,
                 )
             self._warm_up_replay_kernels(input_batch, slot_mappings)
-        if (
-            self.pcp_size > 1
-            and self.decoder_replay_layers is not None
-            and self._replay_attn_groups is None
-        ):
-            # Initialize replay builders even for untrimmed warmup batches.
-            layers = self.decoder_replay_layers
-            self._replay_attn_groups = (
-                self._copy_attn_groups(attn_groups, layers.metadata_prefixes),
-                self._copy_attn_groups(attn_groups, {layers.first_swa_prefix}),
-            )
+        if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
+            # Builder init uploads to the device: build on the first (warmup) batch.
+            self._init_replay_attn_groups(attn_groups, kv_cache_config)
         window, cacheable_groups = self._replay
         replay_start: torch.Tensor | None = None
         if window or self.decoder_replay_layers is not None:
@@ -595,10 +587,8 @@ class DeepseekV41ModelState(DefaultModelState):
             input_batch, slot_mappings, kept_replay_start, kept_lens, num_padded
         )
         if self._replay_attn_groups is None:
-            self._replay_attn_groups = (
-                self._copy_attn_groups(attn_groups, layers.metadata_prefixes),
-                self._copy_attn_groups(attn_groups, {layers.first_swa_prefix}),
-            )
+            self._init_replay_attn_groups(attn_groups, kv_cache_config)
+        assert self._replay_attn_groups is not None
         replay_groups, first_swa_groups = self._replay_attn_groups
         attn_metadata = super().prepare_attn(
             kept_batch,
@@ -672,9 +662,10 @@ class DeepseekV41ModelState(DefaultModelState):
                 capture_desc=desc,
             )
 
+        if self.decoder_replay_layers is not None:
+            # profile_only captures use pre-KV-cache groups: rebuild the copies.
+            self._init_replay_attn_groups(attn_groups, kv_cache_config)
         if self.replay_cudagraphs is not None:
-            # profile_only captures use pre-KV-cache groups: drop the cache.
-            self._replay_attn_groups = None
             self.replay_cudagraphs.capture_replay_graphs(prepare, stream)
 
     def _kept_input_batch(
@@ -767,13 +758,32 @@ class DeepseekV41ModelState(DefaultModelState):
             return False, None
         return True, agreed[1]
 
+    def _init_replay_attn_groups(
+        self,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        layers = self.decoder_replay_layers
+        assert layers is not None
+        self._replay_attn_groups = (
+            self._copy_attn_groups(
+                attn_groups, kv_cache_config, layers.metadata_prefixes
+            ),
+            self._copy_attn_groups(
+                attn_groups, kv_cache_config, {layers.first_swa_prefix}
+            ),
+        )
+
     def _copy_attn_groups(
-        self, attn_groups: list[list[AttentionGroup]], prefixes: set[str]
+        self,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        prefixes: set[str],
     ) -> list[list[AttentionGroup]]:
         """Copies of the groups holding any of ``prefixes``, with builders of their
         own like a microbatch's: a builder keeps the metadata it built."""
         own_groups = []
-        for groups in attn_groups:
+        for groups, kv_cache_group in zip(attn_groups, kv_cache_config.kv_cache_groups):
             copies = []
             for group in groups:
                 if prefixes.isdisjoint(group.layer_names):
@@ -783,6 +793,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     self.vllm_config,
                     self.device,
                     group.kernel_block_size,
+                    kv_cache_group=kv_cache_group,
                 )
                 copies.append(copy)
             own_groups.append(copies)

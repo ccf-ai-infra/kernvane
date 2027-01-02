@@ -718,9 +718,11 @@ def _install_c550_dsv4_router(
     router = getattr(experts, "router", None)
     if router is None:
         return
+    from vllm.model_executor.layers.fused_moe.router.base_router import (
+        get_moe_padding_mask as _get_padding_mask,
+    )
     from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
         FusedTopKBiasRouter,
-        _get_padding_mask,
     )
 
     if not isinstance(router, FusedTopKBiasRouter):

@@ -230,6 +230,7 @@ _build/
 *.hip
 !csrc/attention/octave_rdna4/*.hip
 *_hip*
+!*_hip.py
 hip_compat.h
 
 # Benchmark dataset
